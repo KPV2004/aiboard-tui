@@ -1268,35 +1268,32 @@ fn draw_memory_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
 fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let typing = app.input_mode == InputMode::ChatInput;
     let (input_text, input_style) = if typing {
+        if app.input_select_all {
+            (
+                app.input_buffer.clone(),
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (app.input_with_cursor(), Style::default().fg(TEXT_PRIMARY))
+        }
+    } else if app.chat_draft.is_empty() {
         (
-            format!("> {}", app.input_with_cursor()),
-            Style::default()
-                .fg(TEXT_PRIMARY)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else if !app.chat_draft.is_empty() {
-        (
-            format!("[Draft] {}  (press i/Enter to resume)", app.chat_draft),
-            Style::default().fg(ACCENT_AMBER),
-        )
-    } else {
-        (
-            "Press `i` or `Enter` to type naturally or /help... (Shift+Enter / Ctrl+J newline)"
-                .to_string(),
+            "Press Enter to write a message".to_owned(),
             Style::default().fg(TEXT_MUTED),
         )
+    } else {
+        (app.chat_draft.clone(), Style::default().fg(ACCENT_AMBER))
     };
-    let input_lines: Vec<Line<'static>> = input_text
-        .split('\n')
-        .map(|l| Line::from(Span::styled(l.to_string(), input_style)))
-        .collect();
-    let input_inner_width = usize::from(area.width.saturating_sub(4)).max(16);
-    let input_visual_lines = visual_line_count(&input_lines, input_inner_width).max(1);
-    let max_input_inner = usize::from(area.height / 3).clamp(1, 6);
-    let shown_input_inner = input_visual_lines.min(max_input_inner);
+    let input_inner_width = usize::from(area.width.saturating_sub(4)).max(1);
+    let caret = typing.then_some(app.input_cursor);
+    let (input_lines, caret_row) =
+        wrap_chat_input(&input_text, input_style, input_inner_width, caret);
+    let max_input_inner = usize::from(area.height / 3).clamp(1, 8);
+    let shown_input_inner = input_lines.len().min(max_input_inner);
     let input_box_height = u16::try_from(shown_input_inner + 2).unwrap_or(3);
-    let input_scroll =
-        u16::try_from(input_visual_lines.saturating_sub(shown_input_inner)).unwrap_or(0);
 
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -1316,7 +1313,7 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let inner_width = usize::from(transcript_area.width.saturating_sub(4)).max(24);
     let mut lines: Vec<Line<'static>> = Vec::new();
 
-    if app.chat_messages.is_empty() && !app.is_chat_running() {
+    if app.chat_messages.is_empty() && !app.is_active_project_chat_running() {
         lines.push(Line::from(Span::styled(
             "Welcome to Project Control Chat!",
             Style::default()
@@ -1361,7 +1358,7 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
     }
 
-    if app.is_chat_running() {
+    if app.is_active_project_chat_running() {
         let elapsed = app.chat_elapsed_label();
         let activity = app.chat_activity_label();
         lines.push(Line::from(vec![
@@ -1423,7 +1420,7 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     };
     let scroll_hint = if app.chat_scroll.is_some() {
         "SCROLL (G bottom)"
-    } else if app.is_chat_running() {
+    } else if app.is_active_project_chat_running() {
         "LIVE"
     } else {
         "j/k scroll"
@@ -1443,29 +1440,66 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         draw_jobs_monitor_panel(frame, app, m_area);
     }
 
-    let input_title = if app.chat_attachments.is_empty() {
-        String::new()
+    let label = if !typing && !app.chat_draft.is_empty() {
+        " Draft "
     } else {
-        format!(
-            " 📎 {} ",
-            App::format_attachment_chips(&app.chat_attachments, 2)
-        )
+        " Message "
     };
     let mut input_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if typing { BORDER_FOCUS } else { BORDER_MUTED }))
-        .padding(Padding::horizontal(1));
-    if !input_title.is_empty() {
-        input_block = input_block
-            .title(input_title)
-            .title_style(Style::default().fg(ACCENT_CYAN));
+        .padding(Padding::horizontal(1))
+        .title(label)
+        .title_style(Style::default().fg(ACCENT_CYAN));
+    if !app.chat_attachments.is_empty() {
+        input_block = input_block.title_top(format!(
+            " 📎 {} ",
+            App::format_attachment_chips(&app.chat_attachments, 2)
+        ));
     }
-    let input_box = Paragraph::new(input_lines)
-        .wrap(Wrap { trim: false })
-        .scroll((input_scroll, 0))
-        .block(input_block);
+    let visible_rows = usize::from(input_block.inner(vertical[1]).height);
+    let first_input_row = (caret_row + 1)
+        .saturating_sub(visible_rows)
+        .min(input_lines.len());
+    let end = (first_input_row + visible_rows).min(input_lines.len());
+    let input_box = Paragraph::new(input_lines[first_input_row..end].to_vec()).block(input_block);
     frame.render_widget(input_box, vertical[1]);
+}
+
+fn wrap_chat_input(
+    text: &str,
+    style: Style,
+    width: usize,
+    caret: Option<usize>,
+) -> (Vec<Line<'static>>, usize) {
+    let mut rows = Vec::new();
+    let mut caret_row = 0;
+    let mut offset = 0;
+    for line in text.split('\n') {
+        let mut row = String::new();
+        let mut used = 0;
+        // Ratatui skips control characters. Keep one display character per source character
+        // so pasted tabs cannot move the caret out of the viewport.
+        let visible_line = line.replace(char::is_control, " ");
+        for grapheme in Line::from(visible_line).styled_graphemes(style) {
+            let columns = Span::raw(grapheme.symbol).width();
+            if used + columns > width && !row.is_empty() {
+                rows.push(Line::styled(std::mem::take(&mut row), style));
+                used = 0;
+            }
+            let next = offset + grapheme.symbol.chars().count();
+            if caret.is_some_and(|cursor| (offset..next).contains(&cursor)) {
+                caret_row = rows.len();
+            }
+            row.push_str(grapheme.symbol);
+            used += columns;
+            offset = next;
+        }
+        rows.push(Line::styled(row, style));
+        offset += 1;
+    }
+    (rows, caret_row)
 }
 
 fn draw_jobs_monitor_panel(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -1691,6 +1725,11 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ("u", "Rollback"),
             ("J/K", "Scroll"),
         ],
+        ActiveTab::Chat if app.input_mode == InputMode::ChatInput => &[
+            ("Enter", "Send"),
+            ("Shift+Enter/Ctrl+J", "New line"),
+            ("Tab/Esc", "Keep draft"),
+        ],
         ActiveTab::Chat => &[
             ("i/Enter", "Type"),
             ("M", "Jobs Monitor"),
@@ -1744,15 +1783,29 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
 fn draw_text_input_modal(frame: &mut Frame<'_>, app: &App, title: &str, hint: &str, accent: Color) {
     let area = centered_rect(60, 22, frame.area());
     frame.render_widget(Clear, area);
-    let content = vec![
-        Line::from(Span::styled(
+    let (text, style) = if app.input_select_all {
+        (
+            app.input_buffer.clone(),
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        (
             app.input_with_cursor(),
             Style::default()
                 .fg(TEXT_PRIMARY)
                 .add_modifier(Modifier::BOLD),
-        )),
+        )
+    };
+    let content = vec![
+        Line::from(Span::styled(text, style)),
         Line::from(""),
-        Line::from(Span::styled(hint, Style::default().fg(TEXT_MUTED))),
+        Line::from(Span::styled(
+            format!("{hint} · Ctrl+A select all"),
+            Style::default().fg(TEXT_MUTED),
+        )),
     ];
     let modal = Paragraph::new(content).block(theme::modal_block(title, accent));
     frame.render_widget(modal, area);
@@ -1762,12 +1815,12 @@ fn draw_task_editor(frame: &mut Frame<'_>, app: &App) {
     let (title, hint) = if app.input_mode == InputMode::EditTaskTitle {
         (
             " Edit Task · Title ",
-            "Enter next · Ctrl+U clear to start · Esc cancel",
+            "Enter next · Ctrl+A select all · Ctrl+U clear · Esc cancel",
         )
     } else {
         (
             " Edit Task · Description ",
-            "Enter save · Ctrl+U clear to start · Esc cancel",
+            "Enter save · Ctrl+A select all · Ctrl+U clear · Esc cancel",
         )
     };
     let area = centered_rect(80, 44, frame.area());
@@ -2308,6 +2361,43 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn chat_composer_keeps_multiline_draft_and_shows_caret_at_top() {
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_paste("START_THไทย\r\nsecond\nthird\n");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        app.handle_paste(&"long\tdraft line\n".repeat(12));
+        app.handle_paste("END_MARKER");
+        assert!(
+            app.input_buffer
+                .starts_with("START_THไทย\nsecond\nthird\n\n\n")
+        );
+        assert!(render_to_string(&app, 80, 24).contains("END_MARKER"));
+        assert!(render_to_string(&app, 80, 15).contains("END_MARKER"));
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL));
+        let screen = render_to_string(&app, 80, 24);
+        assert!(screen.contains("│START_THไทย"));
+        assert!(screen.contains("Ctrl+J"));
+        assert!(!screen.contains("END_MARKER"));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::End));
+        app.handle_key(key(KeyCode::Char('!')));
+        assert!(app.input_buffer.contains("\nsecond!\n"));
+        app.show_jobs_monitor = true;
+        app.jobs_monitor_focused = true;
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(!app.jobs_monitor_focused);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.input_with_cursor().contains("second!│"));
     }
 
     #[test]
