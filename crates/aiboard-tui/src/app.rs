@@ -356,6 +356,7 @@ pub struct App {
     pub output_follow_tail: bool,
     pub tick_count: u64,
     pub running_started: Option<Instant>,
+    pub chat_started: Option<Instant>,
     pub status_message: String,
     pub should_quit: bool,
     running_rx: Option<Receiver<RunnerMessage>>,
@@ -439,6 +440,7 @@ impl App {
             output_follow_tail: false,
             tick_count: 0,
             running_started: None,
+            chat_started: None,
             status_message: init_status,
             should_quit: false,
             running_rx: None,
@@ -468,6 +470,66 @@ impl App {
             .map(|t| t.elapsed().as_secs())
             .unwrap_or(0);
         format!("{:02}:{:02}", secs / 60, secs % 60)
+    }
+
+    pub fn chat_elapsed_secs(&self) -> u64 {
+        self.chat_started
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0)
+    }
+
+    pub fn chat_elapsed_label(&self) -> String {
+        let secs = self.chat_elapsed_secs();
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    }
+
+    pub fn pulse_bar(&self) -> &'static str {
+        const FRAMES: &[&str] = &[
+            "▰▱▱▱▱▱",
+            "▱▰▱▱▱▱",
+            "▱▱▰▱▱▱",
+            "▱▱▱▰▱▱",
+            "▱▱▱▱▰▱",
+            "▱▱▱▱▱▰",
+            "▱▱▱▱▰▱",
+            "▱▱▱▰▱▱",
+            "▱▱▰▱▱▱",
+            "▱▰▱▱▱▱",
+        ];
+        let idx = usize::try_from(self.tick_count / 2).unwrap_or(0) % FRAMES.len();
+        FRAMES[idx]
+    }
+
+    pub fn chat_activity_label(&self) -> String {
+        if !self.chat_streaming.is_empty() {
+            let line_count = self.chat_streaming.lines().count().max(1);
+            return format!("Streaming response · {line_count} line(s)");
+        }
+        let secs = self.chat_elapsed_secs();
+        match secs {
+            0..=2 => "Loading project context & Graph Memory...".to_string(),
+            3..=7 => "Analyzing request & available skills...".to_string(),
+            8..=15 => "Thinking & planning project actions...".to_string(),
+            16..=29 => "Reasoning deeply / executing agent tools...".to_string(),
+            _ => "Still working — waiting for agent response (press x to cancel)...".to_string(),
+        }
+    }
+
+    pub fn task_activity_label(&self) -> String {
+        if !self.live_output.is_empty() {
+            let line_count = self.live_output.lines().count().max(1);
+            return format!("Streaming output · {line_count} line(s)");
+        }
+        let secs = self
+            .running_started
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+        match secs {
+            0..=2 => "Loading task prompt, skill & Graph Memory...".to_string(),
+            3..=7 => "Inspecting workspace & planning steps...".to_string(),
+            8..=18 => "Thinking & executing agent tools...".to_string(),
+            _ => "Still working — waiting for task output (press x to cancel)...".to_string(),
+        }
     }
 
     pub fn active_output_text(&self) -> &str {
@@ -2381,6 +2443,7 @@ impl App {
                 };
                 let (tx, rx) = mpsc::channel();
                 self.chat_streaming.clear();
+                self.chat_started = Some(Instant::now());
                 self.chat_rx = Some(rx);
                 self.chat_cancel_flag = Some(cancel_flag);
                 self.status_message = format!("Chat AI ({}) is thinking...", self.chat_agent);
@@ -2435,6 +2498,7 @@ impl App {
         }) = finished
         {
             self.chat_cancel_flag = None;
+            self.chat_started = None;
             self.chat_streaming.clear();
             match outcome {
                 Ok(out) => {

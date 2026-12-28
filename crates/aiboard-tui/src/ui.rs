@@ -388,9 +388,11 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Cow::Borrowed(raw_output)
     } else if app.is_running() {
         Cow::Owned(format!(
-            "{} Agent is working... ({})\nStreaming output will appear here as soon as the first chunk arrives.",
+            "{} {}  {}\n{}  (press `x` to cancel)",
             app.spinner_frame(),
-            app.elapsed_label()
+            app.pulse_bar(),
+            app.elapsed_label(),
+            app.task_activity_label()
         ))
     } else if let Some(task) = app.selected_task() {
         let model_label = if task.model.is_empty() {
@@ -1261,18 +1263,41 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
 
     if app.is_chat_running() {
-        lines.push(Line::from(Span::styled(
-            format!(
-                " {} AI CONTROL ({}) — streaming... ",
-                app.spinner_frame(),
-                app.chat_agent
+        let elapsed = app.chat_elapsed_label();
+        let activity = app.chat_activity_label();
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(
+                    " {} AI CONTROL ({}) · {elapsed} ",
+                    app.spinner_frame(),
+                    app.chat_agent
+                ),
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(BORDER_LIVE)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Style::default()
-                .fg(SURFACE_MODAL)
-                .bg(BORDER_LIVE)
-                .add_modifier(Modifier::BOLD),
-        )));
-        if !app.chat_streaming.is_empty() {
+            Span::raw("  "),
+            Span::styled(app.pulse_bar(), Style::default().fg(ACCENT_CYAN)),
+            Span::raw(" "),
+            Span::styled(activity.clone(), Style::default().fg(ACCENT_CYAN)),
+        ]));
+        if app.chat_streaming.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("┃ ", Style::default().fg(BORDER_LIVE)),
+                Span::styled(
+                    format!("{} {activity}", app.spinner_frame()),
+                    Style::default().fg(TEXT_PRIMARY),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("┃ ", Style::default().fg(TEXT_MUTED)),
+                Span::styled(
+                    "Press `x` to cancel · You can switch tabs while it runs",
+                    Style::default().fg(TEXT_MUTED),
+                ),
+            ]));
+        } else {
             lines.extend(render_markdown(&app.chat_streaming, inner_width));
         }
     }
@@ -1362,15 +1387,25 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Span::styled(app.status_message.as_str(), Style::default().fg(ACCENT_RED)),
         ])
     } else if app.is_running() || app.is_chat_running() {
+        let (elapsed, activity) = if app.is_chat_running() {
+            (app.chat_elapsed_label(), app.chat_activity_label())
+        } else {
+            (app.elapsed_label(), app.task_activity_label())
+        };
         Line::from(vec![
             Span::styled(
-                format!(" {} ", app.spinner_frame()),
-                Style::default().fg(BORDER_LIVE),
+                format!(" {} {} ", app.spinner_frame(), app.pulse_bar()),
+                Style::default()
+                    .fg(BORDER_LIVE)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                app.status_message.as_str(),
-                Style::default().fg(TEXT_PRIMARY),
+                format!("{elapsed} · "),
+                Style::default()
+                    .fg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD),
             ),
+            Span::styled(activity, Style::default().fg(TEXT_PRIMARY)),
         ])
     } else if is_error_status(&app.status_message) {
         Line::from(vec![
@@ -2453,5 +2488,25 @@ mod tests {
         assert_eq!(app.filtered_proposals().len(), 0);
         app.handle_key(key(KeyCode::Char('f')));
         assert_eq!(app.filtered_proposals().len(), 1);
+    }
+
+    #[test]
+    fn thinking_pulse_and_activity_stage_animate_across_ticks() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+
+        let p0 = app.pulse_bar();
+        app.tick_count = 4;
+        let p4 = app.pulse_bar();
+        assert_ne!(p0, p4);
+
+        app.chat_started = Some(std::time::Instant::now());
+        assert!(
+            app.chat_activity_label()
+                .contains("Loading project context")
+        );
+        app.chat_streaming = "Line 1\nLine 2\n".to_string();
+        assert!(app.chat_activity_label().contains("Streaming response"));
     }
 }
