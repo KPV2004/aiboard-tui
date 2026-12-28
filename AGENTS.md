@@ -1,6 +1,6 @@
 # Agent Instructions
 
-Read `CONSTRAINTS.md` and `SPEC.md` before writing code. Do not weaken `CONSTRAINTS.md` to make a change pass.
+Read `CONSTRAINTS.md` and `README.md` before writing code. Do not weaken `CONSTRAINTS.md` to make a change pass.
 
 ## Workflow
 - Follow `adlc-loop` stages: Spec -> Plan -> Build (TDD) -> 3-Tier Verify (`adlc-gate`) -> Review & Human Approval -> Feedback Loop.

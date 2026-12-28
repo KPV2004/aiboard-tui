@@ -8,6 +8,10 @@
 ![Ratatui](https://img.shields.io/badge/Terminal-Ratatui-635BFF?style=flat-square)
 ![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57?style=flat-square)
 
+<br />
+
+<img src="docs/assets/aiboard-board.png" alt="AI Board Kanban TUI with projects sidebar and Markdown output preview" width="100%" />
+
 </div>
 
 ```text
@@ -52,6 +56,8 @@ Agent availability depends on the binaries on your `PATH`. AI Board stores its S
 Paths may be absolute or relative to the selected project. Repeated paths are added once. Attach an individual file with a comma in its name by entering its complete path on its own.
 
 In Chat you can also type `/attach docs/brief.md, notes/review notes.md`, use `/attachments` to see the list, and use `/clear-files` to clear it. Text attachments add bounded excerpts to the agent prompt. Binary attachments are referenced by path.
+
+<img src="docs/assets/aiboard-chat.png" alt="AI Board Project Control Chat with file attachments and automated task creation" width="100%" />
 
 ## Development
 
