@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -115,21 +117,78 @@ pub fn render_markdown(input: &str, max_width: usize) -> Vec<Line<'static>> {
     out
 }
 
+/// Hide protocol records and prompt context from the presentation without changing the transcript.
+pub fn visible_agent_output(source: &str) -> Cow<'_, str> {
+    const BLOCKS: [(&str, &str); 5] = [
+        ("<recent_chat_history>", "</recent_chat_history>"),
+        ("<previous_run_context", "</previous_run_context>"),
+        ("[RSI Graph Memory Context", "[End Memory Context]"),
+        ("[ACTIVE SKILL:", "[END ACTIVE SKILL]"),
+        ("[ATTACHED FILES]", "[END ATTACHED FILES]"),
+    ];
+    let mut visible = None;
+    let mut hidden_blocks = Vec::new();
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim().trim_start_matches("- ").trim();
+        if trimmed == "**Executed Project Actions:**"
+            && hidden_blocks
+                .last()
+                .is_some_and(|end| !source[offset..].contains(end))
+        {
+            hidden_blocks.clear();
+        }
+        let mut hidden = !hidden_blocks.is_empty();
+        if let Some((_, end)) = BLOCKS.iter().find(|(start, _)| trimmed.starts_with(start)) {
+            hidden = true;
+            if !trimmed.contains(end) {
+                hidden_blocks.push(*end);
+            }
+        } else if hidden_blocks
+            .last()
+            .is_some_and(|end| trimmed.starts_with(end))
+        {
+            hidden_blocks.pop();
+        } else if trimmed.starts_with("[ACTION:") || trimmed.starts_with("[ASK_USER]") {
+            hidden = true;
+        }
+        if hidden {
+            visible.get_or_insert_with(|| source[..offset].to_owned());
+        } else if let Some(visible) = visible.as_mut() {
+            visible.push_str(line);
+        }
+        offset += line.len();
+    }
+    visible.map_or(Cow::Borrowed(source), Cow::Owned)
+}
+
 #[derive(Default)]
 pub struct OutputLayout {
     source: String,
     width: usize,
+    hide_context: bool,
     lines: Vec<Line<'static>>,
 }
 
 impl OutputLayout {
-    pub fn rows(&mut self, source: &str, width: usize) -> &[Line<'static>] {
-        if self.width != width || self.source != source {
+    pub fn rows(&mut self, source: &str, width: usize, hide_context: bool) -> &[Line<'static>] {
+        if self.width != width || self.source != source || self.hide_context != hide_context {
             self.source.clear();
             self.source.push_str(source);
             self.width = width;
+            self.hide_context = hide_context;
             self.lines.clear();
-            for line in render_markdown(source, width) {
+            let text = if hide_context {
+                visible_agent_output(source)
+            } else {
+                Cow::Borrowed(source)
+            };
+            let text = if text.trim().is_empty() && !source.trim().is_empty() {
+                "Technical context hidden"
+            } else {
+                text.as_ref()
+            };
+            for line in render_markdown(text, width) {
                 if line.width() <= width {
                     self.lines.push(line);
                 } else {
@@ -434,6 +493,18 @@ fn parse_inline_spans(line: &str) -> Vec<Span<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_filter_handles_nested_blocks_and_a_partial_run() {
+        let raw = "Answer\n<recent_chat_history>\n<recent_chat_history>\nnested\n</recent_chat_history>\nouter\n</recent_chat_history>\nError: actual failure\n<previous_run_context attempt=\"1\">\npartial chunk";
+        assert_eq!(visible_agent_output(raw), "Answer\nError: actual failure\n");
+        let recovered = format!("{raw}\n**Executed Project Actions:**\n- Created task");
+        assert!(visible_agent_output(&recovered).contains("Created task"));
+        assert!(matches!(
+            visible_agent_output("Plain reply"),
+            Cow::Borrowed(_)
+        ));
+    }
 
     #[test]
     fn renders_thai_markdown_table_with_unicode_borders() {

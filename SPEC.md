@@ -47,6 +47,23 @@ Add a safe, bounded **Goal-Driven RSI Mode** (inner-loop autonomous goal executi
 - **AC11 (Chat Sub-Agents & Terminal Jobs):** `/term`, `/subagent`, `/jobs`, `/kill`, `[ACTION:SPAWN_SUBAGENT]`, and confirmation-gated `[ACTION:RUN_TERM]` spawn/manage parallel background jobs without blocking the TUI and kill process groups cleanly.
 - **AC12 (Live Jobs Monitor UI):** `5 Chat` renders a toggleable (`M`) Live Jobs Monitor panel showing active/completed `SUB` and `TERM` jobs, elapsed time, live output tail, and kill/scroll controls.
 
+### Short-term context for Chat and task retries
+
+- Tasks created by the Chat agent persist a brief with the goal, agreed constraints, and completion checks in the task description. Existing five-field task actions still work.
+- Retries include the prior outcome, exit code, retry reason, and a bounded tail from the saved log. Use the stored excerpt when the log is unavailable.
+- Chat clarification answers use the project that originated the question, including its working directory, model settings, and history. Keep the active project's attachments out of a reply to another project.
+
+### Context visibility
+
+- Chat and Task Output hide prompt context sections and protocol directives by default. Keep the assistant's answer, action summaries, and errors visible.
+- Press `v` while browsing Chat or viewing task output to see the raw content. Running Chat and tasks show progress. Open the raw view for incremental CLI output.
+
+### Chat composer
+
+- Preserve newline keys and multiline clipboard text while composing. Enter sends.
+- Up, Down, Home, and End navigate the draft. Keep the caret visible when the draft grows beyond the composer viewport.
+- Tab or Esc returns focus to the transcript and keeps the draft. Show composer shortcuts while typing.
+
 ## Non-Goals
 
 - OS-level container / `sandbox-exec` isolation (deferred to v2; v1 documents the same-UID workstation threat model).

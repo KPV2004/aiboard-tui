@@ -11,7 +11,7 @@ use ratatui::widgets::{
 
 use crate::app::{ActiveTab, App, BoardFocus, InputMode, PROPOSAL_CATEGORIES};
 use crate::jobs::JobStatus;
-use crate::markdown::render_markdown;
+use crate::markdown::{render_markdown, visible_agent_output};
 use crate::theme::{
     self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_MAGENTA, ACCENT_PRIMARY, ACCENT_RED,
     BORDER_DANGER, BORDER_FOCUS, BORDER_LIVE, BORDER_MUTED, SURFACE_CARD_ACTIVE, SURFACE_MODAL,
@@ -439,7 +439,11 @@ fn visual_line_count(lines: &[Line<'_>], width: usize) -> usize {
 
 fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let show_live = app.is_selected_task_running();
-    let raw_output = app.active_output_text();
+    let raw_output = if show_live {
+        ""
+    } else {
+        app.active_output_text()
+    };
     let detail_text = if !raw_output.is_empty() {
         Cow::Borrowed(raw_output)
     } else if show_live {
@@ -484,7 +488,7 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     let inner_width = usize::from(area.width.saturating_sub(4)).max(1);
     let mut layout = app.output_layout.borrow_mut();
-    let rendered_lines = layout.rows(&detail_text, inner_width);
+    let rendered_lines = layout.rows(&detail_text, inner_width, !raw_output.is_empty());
     let line_count = rendered_lines.len();
     let inner_height = usize::from(area.height.saturating_sub(2)).max(1);
     let auto_scroll = line_count.saturating_sub(inner_height);
@@ -1332,7 +1336,17 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ));
     } else {
         for msg in &app.chat_messages {
-            let is_err = msg.role != ChatRole::User && is_error_text(&msg.content);
+            let content = if app.show_raw_chat || msg.role == ChatRole::User {
+                Cow::Borrowed(msg.content.as_str())
+            } else {
+                visible_agent_output(&msg.content)
+            };
+            let is_err = msg.role != ChatRole::User && is_error_text(&content);
+            let content = if content.trim().is_empty() && !msg.content.trim().is_empty() {
+                "Technical details hidden · v to view"
+            } else {
+                content.as_ref()
+            };
             let (badge, color) = if is_err {
                 (" ✖ ERROR ", ACCENT_RED)
             } else {
@@ -1350,9 +1364,9 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             )));
             if is_err {
-                lines.extend(render_error_block(&msg.content));
+                lines.extend(render_error_block(content));
             } else {
-                lines.extend(render_markdown(&msg.content, inner_width));
+                lines.extend(render_markdown(content, inner_width));
             }
             lines.push(Line::from(""));
         }
@@ -1378,7 +1392,7 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Span::raw(" "),
             Span::styled(activity.clone(), Style::default().fg(ACCENT_CYAN)),
         ]));
-        if app.chat_streaming.is_empty() {
+        if !app.show_raw_chat || app.chat_streaming.is_empty() {
             lines.push(Line::from(vec![
                 Span::styled("┃ ", Style::default().fg(BORDER_LIVE)),
                 Span::styled(
@@ -1389,7 +1403,7 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
             lines.push(Line::from(vec![
                 Span::styled("┃ ", Style::default().fg(TEXT_MUTED)),
                 Span::styled(
-                    "Press `x` to cancel · You can switch tabs while it runs",
+                    "x cancel · Esc leaves typing · v raw output",
                     Style::default().fg(TEXT_MUTED),
                 ),
             ]));
@@ -1732,6 +1746,14 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ],
         ActiveTab::Chat => &[
             ("i/Enter", "Type"),
+            (
+                "v",
+                if app.show_raw_chat {
+                    "Clean view"
+                } else {
+                    "Raw output"
+                },
+            ),
             ("M", "Jobs Monitor"),
             ("h/l", "Focus"),
             ("j/k/G", "Scroll"),
@@ -2080,13 +2102,21 @@ fn draw_output_viewer_modal(frame: &mut Frame<'_>, app: &App) {
     let area = centered_rect(92, 88, frame.area());
     frame.render_widget(Clear, area);
 
-    let log = app.active_output_text();
-    let text = if log.is_empty() {
-        "(No output recorded for this task yet. Press `r` on the Board to run the agent.)"
-    } else {
-        log
-    };
     let show_live = app.input_mode == InputMode::ViewLiveOutput && app.is_running();
+    let log = app.active_output_text();
+    let text = if show_live && (!app.show_raw_output || log.is_empty()) {
+        Cow::Owned(format!(
+            "{} · {}\nPress v to switch output view.",
+            app.elapsed_label(),
+            app.task_activity_label()
+        ))
+    } else if log.is_empty() {
+        Cow::Borrowed(
+            "(No output recorded for this task yet. Press `r` on the Board to run the agent.)",
+        )
+    } else {
+        Cow::Borrowed(log)
+    };
     let is_err = !show_live && !log.is_empty() && is_error_text(log);
     let accent = if show_live {
         BORDER_LIVE
@@ -2100,7 +2130,7 @@ fn draw_output_viewer_modal(frame: &mut Frame<'_>, app: &App) {
     let inner_width = usize::from(inner.width).max(1);
     let inner_height = usize::from(inner.height);
     let mut layout = app.output_layout.borrow_mut();
-    let rows = layout.rows(text, inner_width);
+    let rows = layout.rows(&text, inner_width, !app.show_raw_output);
     let total_lines = rows.len().max(1);
     let last_scroll = rows.len().saturating_sub(inner_height.max(1));
     app.output_last_scroll.set(last_scroll);
@@ -2111,28 +2141,22 @@ fn draw_output_viewer_modal(frame: &mut Frame<'_>, app: &App) {
     };
     let current_line = scroll + 1;
 
+    let view = if app.show_raw_output {
+        "v clean"
+    } else {
+        "v raw"
+    };
     let title = if show_live {
         format!(
-            " {} Full Output Viewer [LIVE {}] · Line {}/{} · j/k PgUp/PgDn g/G Esc ",
-            app.spinner_frame(),
-            app.elapsed_label(),
-            current_line,
-            total_lines
+            " {} Full Output Viewer · {view} · {current_line}/{total_lines} · Esc ",
+            app.spinner_frame()
         )
     } else if app.can_approve_task() {
-        format!(
-            " Full Output Viewer · [a] Approve → Done · {current_line}/{total_lines} · Esc close "
-        )
+        format!(" Full Output Viewer · {view} · a Approve · {current_line}/{total_lines} ")
     } else if is_err {
-        format!(
-            " ✖ ERROR · Full Output Viewer · Line {}/{} · j/k PgUp/PgDn g/G Esc close ",
-            current_line, total_lines
-        )
+        format!(" ✖ ERROR · Full Output Viewer · {view} · {current_line}/{total_lines} ")
     } else {
-        format!(
-            " Full Output Viewer · Line {}/{} · j/k PgUp/PgDn g top G bottom Esc close ",
-            current_line, total_lines
-        )
+        format!(" Full Output Viewer · {view} · {current_line}/{total_lines} · Esc ")
     };
     let end = scroll.saturating_add(inner_height).min(rows.len());
     let viewer = Paragraph::new(rows[scroll..end].to_vec()).block(block.title(title));
@@ -2361,6 +2385,39 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn chat_and_task_output_hide_context_until_requested() {
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db = Database::open_in_memory().expect("db");
+        let payload = "<recent_chat_history>\nCHAT_CONTEXT_MARKER\n</recent_chat_history>\n<previous_run_context attempt=\"2\">\nRUN_CONTEXT_MARKER\n</previous_run_context>\n[ACTION:CREATE_TASK] TECHNICAL_ACTION_MARKER\nVisible reply and error details";
+        db.insert_chat_message(
+            aiboard_core::DEFAULT_PROJECT_ID,
+            ChatRole::Assistant,
+            payload,
+        )
+        .expect("chat");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('5')));
+        let summary = render_to_string(&app, 80, 24);
+        assert!(summary.contains("Visible reply and error details"));
+        assert!(!summary.contains("CHAT_CONTEXT_MARKER"));
+        assert!(!summary.contains("TECHNICAL_ACTION_MARKER"));
+        app.handle_key(key(KeyCode::Char('v')));
+        assert!(render_to_string(&app, 120, 40).contains("CHAT_CONTEXT_MARKER"));
+
+        app.handle_key(key(KeyCode::Char('1')));
+        app.selected_task_output = payload.to_string();
+        app.handle_key(key(KeyCode::Enter));
+        let summary = render_to_string(&app, 80, 24);
+        assert!(summary.contains("Visible reply and error details"));
+        assert!(!summary.contains("RUN_CONTEXT_MARKER"));
+        app.handle_key(key(KeyCode::Char('v')));
+        assert!(render_to_string(&app, 120, 40).contains("RUN_CONTEXT_MARKER"));
+        assert_eq!(app.selected_task_output, payload);
     }
 
     #[test]

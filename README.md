@@ -19,11 +19,11 @@ Backlog  →  In Progress  →  Review  →  Done
                 r              a
 ```
 
-Create tasks across several projects, run Claude Code, Codex, or Antigravity CLI, and inspect the output before approving work. Chat can turn a request and its attachments into task cards. Graph Memory stores project lessons, and RSI proposals give you a place to inspect suggested harness changes.
+Create tasks across several projects, run Claude Code, Codex, or Antigravity CLI, and inspect the output before approving work. Chat can turn a request and its attachments into task cards, spawn parallel sub-agents, or run terminal commands. Graph Memory stores project lessons, Goal-Driven RSI Mode iterates in isolated git worktrees until checks pass, and RSI proposals let you review harness changes before promoting them.
 
 ## Get started
 
-You need Git, Rust 1.96 or newer to build from source, and a terminal that supports keyboard input. Install and sign in to the agent CLI you want to use before running a task.
+You need Git, Rust 1.96 or newer to build from source (or download a prebuilt macOS Apple Silicon binary from [GitHub Releases](https://github.com/KPV2004/aiboard-tui/releases)), and a terminal that supports keyboard input. Install and sign in to the agent CLI you want to use before running a task.
 
 ```sh
 git clone https://github.com/KPV2004/aiboard-tui.git
@@ -32,20 +32,41 @@ cargo install --path crates/aiboard-tui --locked
 aiboard --root /path/to/your/project
 ```
 
-Agent availability depends on the binaries on your `PATH`. AI Board stores its SQLite database, run logs, and harness inside `.aiboard/` under the root you open.
+Agent availability depends on the binaries on your `PATH`. AI Board stores its SQLite database, run logs, worktrees, and harness inside `.aiboard/` under the root you open. Selected agent providers and models persist per project across restarts.
 
 ## Work on the board
 
 | Key | Action |
 | --- | --- |
 | `1`–`5` | Open Board, Metrics, Proposals, Memory, or Chat |
-| `n` / `e` | Create a task or edit its title and description |
+| `n` / `e` / `d` | Create, edit, or delete a task |
 | `r` / `x` | Run the selected task or cancel the active run |
-| `Enter` / `o` | View task output |
+| `Enter` / `o` | View task output (press `v` to toggle raw output/context) |
 | `a` | Approve a Review card from Board or its saved output |
-| `A` / `m` / `S` | Choose the agent, model, or skill |
-| `f` | Attach files from Board or Chat |
+| `G` / `V` / `p` | Create a Goal, open Goal Live Inspector, or pause/resume |
+| `A` / `m` / `S` | Choose the agent, model, or skill (persisted per project) |
+| `f` / `b` | Attach files or toggle the Projects sidebar |
 | `?` | Show keyboard shortcuts |
+
+## Goal-Driven RSI Mode
+
+Press `G` on **Board** (or type `/goal <objective> | <verify_cmd>` in **Chat**) to create a bounded autonomous Goal:
+
+- Runs each iteration inside an isolated git worktree (`.aiboard/worktrees/<goal_id>`) and verifies progress against your check command.
+- Protects `CONSTRAINTS.md`, `.aiboard/harness/`, and immutable eval suites with post-run integrity checks.
+- Press `V` to open the **Goal Live Inspector** for real-time worker output, changed files, iteration timeline, and Markdown summary.
+- Automatically classifies provider/CLI errors (`429` quota, `503` capacity, `401` auth, invalid model, network) and opens an interactive recovery modal with **Switch model**, **Switch agent**, **Retry**, **Pause**, or custom **Other** input.
+- Approving a verified Goal (`a`) commits and merges the worktree changes back into your main checkout, cleans up the worktree, and starts the next pending Goal automatically.
+- Also available headlessly via `aiboard goal <create|list|status|start|pause|resume|approve|reject|cancel|audit>`.
+
+## Write in Chat & Run Background Jobs
+
+Press `c` to open **Chat** and start typing:
+
+- **Multiline composer:** `Enter` sends; `Shift+Enter`, `Alt+Enter`, `Ctrl+Enter`, `Ctrl+J`, or `\` + `Enter` inserts a new line (Kitty keyboard protocol enabled for native macOS shortcuts). Multiline paste keeps its line breaks.
+- **Editing:** `Ctrl+A` / `Cmd+A` selects all text in any input box for one-key delete or replace. `Up`, `Down`, `Home`, and `End` navigate the draft; `Tab` or `Esc` returns to the transcript while keeping your draft.
+- **Short-term context & visibility:** Recent chat history is carried into Chat and Tasks, and task retries include the previous run's outcome and log tail. Internal context blocks and protocol directives are hidden by default — press `v` while browsing Chat or Task Output to inspect raw output.
+- **Parallel sub-agents & terminal runner:** Use `/subagent <label> | <prompt>`, `/term <cmd>`, `/jobs`, and `/kill <id>` directly, or let Chat AI propose them (terminal commands require your explicit confirmation). Press `M` in Chat to toggle the **Live Jobs Monitor** side panel.
 
 ## Attach several files
 
