@@ -109,8 +109,10 @@ pub struct RunRequest {
     pub cancel_flag: Arc<AtomicBool>,
 }
 
-pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 1800;
-pub const DEFAULT_CHAT_TIMEOUT_SECS: u64 = 900;
+/// Default task timeout in seconds (`0` disables timeout; cancel anytime with `x` / `Ctrl+C`).
+pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 0;
+/// Default chat timeout in seconds (`0` disables timeout; cancel anytime with `x` / `Ctrl+C`).
+pub const DEFAULT_CHAT_TIMEOUT_SECS: u64 = 0;
 
 /// Resolves a timeout duration from an optional environment variable (in seconds).
 /// Setting `0` disables the timeout (`Duration::ZERO`).
