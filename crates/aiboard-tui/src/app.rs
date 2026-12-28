@@ -3229,16 +3229,30 @@ impl App {
                 }
             }
             KeyCode::Enter
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                if key.modifiers.intersects(
+                    KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
+                ) =>
             {
+                self.insert_str_at_cursor("\n");
+            }
+            KeyCode::Char('\n') => {
                 self.insert_str_at_cursor("\n");
             }
             KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.insert_str_at_cursor("\n");
             }
             KeyCode::Enter => {
+                // Universal fallback (like Claude Code): trailing `\` + Enter inserts a newline
+                if !self.input_select_all && self.input_cursor > 0 {
+                    let prev_start = self.char_to_byte_idx(self.input_cursor - 1);
+                    let prev_end = self.char_to_byte_idx(self.input_cursor);
+                    if &self.input_buffer[prev_start..prev_end] == "\\" {
+                        self.input_buffer.drain(prev_start..prev_end);
+                        self.input_cursor -= 1;
+                        self.insert_str_at_cursor("\n");
+                        return;
+                    }
+                }
                 let text = self.input_buffer.trim().to_string();
                 if text.is_empty() {
                     return;
@@ -4469,6 +4483,16 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT));
         assert!(!app.input_select_all);
         assert_eq!(app.input_buffer, "N");
+
+        // 3. Chat newline works via Shift+Enter, Ctrl+J, and universal `\` + Enter
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.active_tab = ActiveTab::Chat;
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        app.insert_str_at_cursor("hello\\");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.input_buffer, "hello\n");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(app.input_buffer, "hello\n\n");
     }
 
     #[test]

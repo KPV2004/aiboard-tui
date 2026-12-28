@@ -30,6 +30,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -602,12 +603,21 @@ fn run_tui(project_root: PathBuf, db: Database) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    // Enable Kitty keyboard protocol disambiguation so Shift+Enter / Cmd+A work on modern macOS terminals.
+    let enhanced_keys = execute!(
+        stdout,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+    .is_ok();
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let run_result = run_event_loop(&mut terminal, &mut app);
 
     disable_raw_mode()?;
+    if enhanced_keys {
+        let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    }
     execute!(
         terminal.backend_mut(),
         DisableBracketedPaste,
@@ -643,6 +653,17 @@ fn run_event_loop(
                                     | KeyCode::PageUp
                                     | KeyCode::PageDown
                                     | KeyCode::Char('k' | 'j')
+                            ))
+                        || (key.kind == KeyEventKind::Repeat
+                            && app.input_mode == InputMode::ChatInput
+                            && matches!(
+                                key.code,
+                                KeyCode::Left
+                                    | KeyCode::Right
+                                    | KeyCode::Up
+                                    | KeyCode::Down
+                                    | KeyCode::Backspace
+                                    | KeyCode::Delete
                             )) =>
                 {
                     app.handle_key(key);
