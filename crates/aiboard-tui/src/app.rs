@@ -764,7 +764,12 @@ impl App {
                 | InputMode::AttachFileInput
                 | InputMode::AskUserOtherInput
         ) {
-            self.insert_str_at_cursor(pasted);
+            let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
+            self.insert_str_at_cursor(&normalized);
+            if self.input_mode == InputMode::ChatInput {
+                self.chat_draft = self.input_buffer.clone();
+                self.chat_draft_cursor = self.input_cursor;
+            }
         }
     }
 
@@ -3082,6 +3087,19 @@ impl App {
                     self.status_message =
                         "Chat draft preserved (press i/Enter/c to continue editing)".to_string();
                 }
+            }
+            KeyCode::Enter
+                if key.modifiers.contains(KeyModifiers::SHIFT)
+                    || key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.insert_str_at_cursor("\n");
+                self.chat_draft = self.input_buffer.clone();
+                self.chat_draft_cursor = self.input_cursor;
+            }
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.insert_str_at_cursor("\n");
+                self.chat_draft = self.input_buffer.clone();
+                self.chat_draft_cursor = self.input_cursor;
             }
             KeyCode::Enter => {
                 let text = self.input_buffer.trim().to_string();

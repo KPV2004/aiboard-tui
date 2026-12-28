@@ -1266,9 +1266,41 @@ fn draw_memory_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let typing = app.input_mode == InputMode::ChatInput;
+    let (input_text, input_style) = if typing {
+        (
+            format!("> {}", app.input_with_cursor()),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if !app.chat_draft.is_empty() {
+        (
+            format!("[Draft] {}  (press i/Enter to resume)", app.chat_draft),
+            Style::default().fg(ACCENT_AMBER),
+        )
+    } else {
+        (
+            "Press `i` or `Enter` to type naturally or /help... (Shift+Enter / Ctrl+J newline)"
+                .to_string(),
+            Style::default().fg(TEXT_MUTED),
+        )
+    };
+    let input_lines: Vec<Line<'static>> = input_text
+        .split('\n')
+        .map(|l| Line::from(Span::styled(l.to_string(), input_style)))
+        .collect();
+    let input_inner_width = usize::from(area.width.saturating_sub(4)).max(16);
+    let input_visual_lines = visual_line_count(&input_lines, input_inner_width).max(1);
+    let max_input_inner = usize::from(area.height / 3).clamp(1, 6);
+    let shown_input_inner = input_visual_lines.min(max_input_inner);
+    let input_box_height = u16::try_from(shown_input_inner + 2).unwrap_or(3);
+    let input_scroll =
+        u16::try_from(input_visual_lines.saturating_sub(shown_input_inner)).unwrap_or(0);
+
     let vertical = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(3)])
+        .constraints([Constraint::Min(6), Constraint::Length(input_box_height)])
         .split(area);
 
     let (transcript_area, monitor_area) = if app.show_jobs_monitor {
@@ -1411,25 +1443,6 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         draw_jobs_monitor_panel(frame, app, m_area);
     }
 
-    let typing = app.input_mode == InputMode::ChatInput;
-    let (input_text, input_style) = if typing {
-        (
-            format!("> {}", app.input_with_cursor()),
-            Style::default()
-                .fg(TEXT_PRIMARY)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else if !app.chat_draft.is_empty() {
-        (
-            format!("[Draft] {}  (press i/Enter to resume)", app.chat_draft),
-            Style::default().fg(ACCENT_AMBER),
-        )
-    } else {
-        (
-            "Press `i` or `Enter` to type naturally or /help...".to_string(),
-            Style::default().fg(TEXT_MUTED),
-        )
-    };
     let input_title = if app.chat_attachments.is_empty() {
         String::new()
     } else {
@@ -1448,8 +1461,10 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .title(input_title)
             .title_style(Style::default().fg(ACCENT_CYAN));
     }
-    let input_box =
-        Paragraph::new(Line::from(Span::styled(input_text, input_style))).block(input_block);
+    let input_box = Paragraph::new(input_lines)
+        .wrap(Wrap { trim: false })
+        .scroll((input_scroll, 0))
+        .block(input_block);
     frame.render_widget(input_box, vertical[1]);
 }
 
@@ -2752,5 +2767,13 @@ mod tests {
         let populated = render_to_string(&app, 120, 30);
         assert!(populated.contains(&id));
         assert!(populated.contains("monitor-ok"));
+
+        // Multi-line chat input auto-expands height and renders every line
+        app.handle_key(key(KeyCode::Char('i')));
+        app.handle_paste("First line\nSecond line\nThird line");
+        let multiline_view = render_to_string(&app, 120, 30);
+        assert!(multiline_view.contains("First line"));
+        assert!(multiline_view.contains("Second line"));
+        assert!(multiline_view.contains("Third line"));
     }
 }
