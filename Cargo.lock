@@ -48,7 +48,10 @@ version = "0.1.2"
 dependencies = [
  "aiboard-core",
  "aiboard-db",
+ "aiboard-memory",
+ "aiboard-runner",
  "chrono",
+ "serde_json",
  "similar",
  "tempfile",
  "thiserror 2.0.27",

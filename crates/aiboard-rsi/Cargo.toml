@@ -10,6 +10,7 @@ aiboard-db = { path = "../aiboard-db" }
 aiboard-memory = { path = "../aiboard-memory" }
 aiboard-runner = { path = "../aiboard-runner" }
 chrono.workspace = true
+serde_json.workspace = true
 similar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

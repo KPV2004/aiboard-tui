@@ -12,12 +12,17 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use aiboard_core::guardrails::GuardrailPolicy;
-use aiboard_core::{FailureTag, GoldenTask};
-use aiboard_db::Database;
+use aiboard_core::{DEFAULT_PROJECT_ID, FailureTag, Goal, GoalStatus, GoldenTask};
+use aiboard_db::{Database, GoalTransitionRequest};
 use aiboard_memory::GraphMemory;
 use aiboard_rsi::eval::run_shadow_eval;
 use aiboard_rsi::harness::{init_harness, rollback_harness};
+use aiboard_rsi::loop_engine::{
+    GoalControlFlags, GoalLoopEngine, approve_goal, ensure_not_worker_subprocess,
+    transition_goal_human,
+};
 use aiboard_rsi::retro::run_retrospective;
+use aiboard_runner::SubprocessRunner;
 use aiboard_runner::traces::import_adlc_traces;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -78,6 +83,70 @@ enum Commands {
         #[command(subcommand)]
         action: MemoryAction,
     },
+    /// Run and manage Goal-Driven RSI Mode (inner loop).
+    Goal {
+        #[command(subcommand)]
+        action: GoalAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GoalAction {
+    /// Create a new Goal-Driven RSI objective.
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        objective: String,
+        #[arg(long)]
+        verify_cmd: String,
+        #[arg(long)]
+        heldout_cmd: Option<String>,
+        #[arg(long, default_value = "agy")]
+        agent: String,
+        #[arg(long, default_value = "")]
+        model: String,
+        #[arg(long, default_value_t = 8)]
+        max_iterations: u32,
+    },
+    /// Run the single-verification RSI loop for a goal ID.
+    Run { goal_id: String },
+    /// Show status and verification history for a goal (or list all goals).
+    Status { goal_id: Option<String> },
+    /// Pause an active/pending goal.
+    Pause { goal_id: String },
+    /// Resume a paused goal (bumps resume_epoch).
+    Resume { goal_id: String },
+    /// Answer a clarification prompt (`AwaitingClarification`) and resume.
+    Answer {
+        goal_id: String,
+        #[arg(long)]
+        text: String,
+    },
+    /// Approve a goal in `AwaitingFinalSignOff` (requires matching state_version & tree_hash).
+    Approve {
+        goal_id: String,
+        #[arg(long)]
+        version: i64,
+        #[arg(long)]
+        tree_hash: String,
+        #[arg(long, default_value = "Approved via CLI")]
+        note: String,
+    },
+    /// Request changes on a goal in `AwaitingFinalSignOff` and return to Active.
+    RequestChanges {
+        goal_id: String,
+        #[arg(long)]
+        note: String,
+    },
+    /// Reject and fail a goal.
+    Reject {
+        goal_id: String,
+        #[arg(long, default_value = "Rejected via CLI")]
+        note: String,
+    },
+    /// Cancel a goal.
+    Cancel { goal_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -258,7 +327,260 @@ fn main() -> Result<()> {
                 Ok(())
             }
         },
+        Some(Commands::Goal { action }) => handle_goal_cli(&project_root, &db, action),
         None => run_tui(project_root, db),
+    }
+}
+
+fn handle_goal_cli(
+    project_root: &std::path::Path,
+    db: &Database,
+    action: GoalAction,
+) -> Result<()> {
+    match action {
+        GoalAction::Status { goal_id } => {
+            if let Some(id) = goal_id {
+                let goal = db
+                    .get_goal(&id)?
+                    .ok_or_else(|| anyhow::anyhow!("goal not found: {id}"))?;
+                println!(
+                    "Goal {} [{}] v{} epoch={} iter={}/{}",
+                    goal.id,
+                    goal.status.as_str(),
+                    goal.state_version,
+                    goal.resume_epoch,
+                    goal.current_iteration,
+                    goal.budget.max_iterations
+                );
+                println!("  Title:      {}", goal.title);
+                println!("  Verify cmd: {}", goal.verify_cmd);
+                if let Some(hash) = &goal.verified_tree_hash {
+                    println!("  Tree hash:  {hash}");
+                }
+                if let Some(q) = &goal.pending_question {
+                    println!("  Question:   {q}");
+                }
+                if let Some(r) = &goal.stop_reason {
+                    println!("  Stop:       {r}");
+                }
+                let vers = db.list_goal_verifications(&goal.id, goal.resume_epoch)?;
+                for v in vers {
+                    println!(
+                        "  - iter {}: pass={} sig={} {}",
+                        v.iteration_index, v.verify_passed, v.error_sig, v.summary
+                    );
+                }
+            } else {
+                let goals = db.list_goals_for_project(DEFAULT_PROJECT_ID)?;
+                if goals.is_empty() {
+                    println!("No goals registered.");
+                } else {
+                    for g in goals {
+                        println!(
+                            "- {} [{}] v{} iter={}/{} — {}",
+                            g.id,
+                            g.status.as_str(),
+                            g.state_version,
+                            g.current_iteration,
+                            g.budget.max_iterations,
+                            g.title
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        GoalAction::Create {
+            title,
+            objective,
+            verify_cmd,
+            heldout_cmd,
+            agent,
+            model,
+            max_iterations,
+        } => {
+            ensure_not_worker_subprocess()?;
+            let mut goal = Goal::new(
+                DEFAULT_PROJECT_ID,
+                title,
+                objective,
+                verify_cmd,
+                agent,
+                model,
+            );
+            goal.heldout_verify_cmd = heldout_cmd;
+            goal.budget.max_iterations = max_iterations;
+            goal.budget
+                .validate()
+                .map_err(|e| anyhow::anyhow!("invalid budget: {e}"))?;
+            db.insert_goal(&goal)?;
+            println!("Created goal {} ({})", goal.id, goal.title);
+            Ok(())
+        }
+        GoalAction::Run { goal_id } => {
+            ensure_not_worker_subprocess()?;
+            let runner = SubprocessRunner;
+            let final_goal = GoalLoopEngine::run_goal(
+                project_root,
+                db,
+                &goal_id,
+                &runner,
+                GoalControlFlags::default(),
+                |ev| println!("{ev:?}"),
+            )?;
+            println!(
+                "Goal {} stopped in status `{}` (v{}, tree={:?})",
+                final_goal.id,
+                final_goal.status.as_str(),
+                final_goal.state_version,
+                final_goal.verified_tree_hash
+            );
+            Ok(())
+        }
+        GoalAction::Pause { goal_id } => {
+            let g = db
+                .get_goal(&goal_id)?
+                .ok_or_else(|| anyhow::anyhow!("goal not found: {goal_id}"))?;
+            let updated = transition_goal_human(
+                db,
+                &GoalTransitionRequest {
+                    goal_id: &goal_id,
+                    expected_state_version: g.state_version,
+                    expected_tree_hash: None,
+                    new_status: GoalStatus::PausedUser,
+                    bump_resume_epoch: false,
+                    actor: "human",
+                    action: "pause",
+                    detail: "Paused via CLI",
+                },
+            )?;
+            println!("Paused {} (v{})", updated.id, updated.state_version);
+            Ok(())
+        }
+        GoalAction::Resume { goal_id } => {
+            let g = db
+                .get_goal(&goal_id)?
+                .ok_or_else(|| anyhow::anyhow!("goal not found: {goal_id}"))?;
+            let updated = transition_goal_human(
+                db,
+                &GoalTransitionRequest {
+                    goal_id: &goal_id,
+                    expected_state_version: g.state_version,
+                    expected_tree_hash: None,
+                    new_status: GoalStatus::Active,
+                    bump_resume_epoch: true,
+                    actor: "human",
+                    action: "resume",
+                    detail: "Resumed via CLI",
+                },
+            )?;
+            println!(
+                "Resumed {} (v{}, epoch={})",
+                updated.id, updated.state_version, updated.resume_epoch
+            );
+            Ok(())
+        }
+        GoalAction::Answer { goal_id, text } => {
+            let g = db
+                .get_goal(&goal_id)?
+                .ok_or_else(|| anyhow::anyhow!("goal not found: {goal_id}"))?;
+            let updated = transition_goal_human(
+                db,
+                &GoalTransitionRequest {
+                    goal_id: &goal_id,
+                    expected_state_version: g.state_version,
+                    expected_tree_hash: None,
+                    new_status: GoalStatus::Active,
+                    bump_resume_epoch: true,
+                    actor: "human",
+                    action: "answer",
+                    detail: &text,
+                },
+            )?;
+            println!(
+                "Recorded answer for {} (v{})",
+                updated.id, updated.state_version
+            );
+            Ok(())
+        }
+        GoalAction::Approve {
+            goal_id,
+            version,
+            tree_hash,
+            note,
+        } => {
+            let updated = approve_goal(db, &goal_id, version, &tree_hash, "human", &note)?;
+            println!(
+                "Approved {} -> {} (v{})",
+                updated.id,
+                updated.status.as_str(),
+                updated.state_version
+            );
+            Ok(())
+        }
+        GoalAction::RequestChanges { goal_id, note } => {
+            let g = db
+                .get_goal(&goal_id)?
+                .ok_or_else(|| anyhow::anyhow!("goal not found: {goal_id}"))?;
+            let updated = transition_goal_human(
+                db,
+                &GoalTransitionRequest {
+                    goal_id: &goal_id,
+                    expected_state_version: g.state_version,
+                    expected_tree_hash: None,
+                    new_status: GoalStatus::Active,
+                    bump_resume_epoch: true,
+                    actor: "human",
+                    action: "request_changes",
+                    detail: &note,
+                },
+            )?;
+            println!(
+                "Requested changes on {} (v{}, epoch={})",
+                updated.id, updated.state_version, updated.resume_epoch
+            );
+            Ok(())
+        }
+        GoalAction::Reject { goal_id, note } => {
+            let g = db
+                .get_goal(&goal_id)?
+                .ok_or_else(|| anyhow::anyhow!("goal not found: {goal_id}"))?;
+            let updated = transition_goal_human(
+                db,
+                &GoalTransitionRequest {
+                    goal_id: &goal_id,
+                    expected_state_version: g.state_version,
+                    expected_tree_hash: None,
+                    new_status: GoalStatus::Failed,
+                    bump_resume_epoch: false,
+                    actor: "human",
+                    action: "reject",
+                    detail: &note,
+                },
+            )?;
+            println!("Rejected {} (v{})", updated.id, updated.state_version);
+            Ok(())
+        }
+        GoalAction::Cancel { goal_id } => {
+            let g = db
+                .get_goal(&goal_id)?
+                .ok_or_else(|| anyhow::anyhow!("goal not found: {goal_id}"))?;
+            let updated = transition_goal_human(
+                db,
+                &GoalTransitionRequest {
+                    goal_id: &goal_id,
+                    expected_state_version: g.state_version,
+                    expected_tree_hash: None,
+                    new_status: GoalStatus::Cancelled,
+                    bump_resume_epoch: false,
+                    actor: "human",
+                    action: "cancel",
+                    detail: "Cancelled via CLI",
+                },
+            )?;
+            println!("Cancelled {} (v{})", updated.id, updated.state_version);
+            Ok(())
+        }
     }
 }
 

@@ -110,6 +110,7 @@ pub fn approve_and_promote(
     proposal_id: &str,
     decision_note: &str,
 ) -> Result<Option<HarnessVersion>, RsiError> {
+    crate::loop_engine::ensure_not_worker_subprocess()?;
     let mut proposal = db
         .get_proposal(proposal_id)?
         .ok_or_else(|| RsiError::ProposalNotFound(proposal_id.to_string()))?;

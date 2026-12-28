@@ -1,0 +1,776 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use aiboard_core::{
+    A2aVerdict, Goal, GoalStatus, GoalVerification, LoopGuardInput, LoopStopReason, RunStatus,
+    evaluate_loop_guards, new_id,
+};
+use aiboard_db::{Database, GoalAuditInput, GoalTransitionRequest};
+use aiboard_memory::{GraphMemory, MemoryAdmissionGate};
+use aiboard_runner::{
+    AgentCommandSpec, AgentRunner, RunRequest, VerificationRunner, check_post_run_integrity,
+    compute_protected_manifest, git_workspace_fingerprint,
+};
+use chrono::Utc;
+
+use crate::RsiError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalLoopEvent {
+    Started {
+        goal_id: String,
+        worktree: String,
+    },
+    Phase {
+        goal_id: String,
+        iteration: u32,
+        phase: String,
+    },
+    IterationVerified {
+        goal_id: String,
+        iteration: u32,
+        passed: bool,
+        summary: String,
+    },
+    Stopped {
+        goal_id: String,
+        status: GoalStatus,
+        reason: LoopStopReason,
+        detail: String,
+    },
+}
+
+pub fn ensure_not_worker_subprocess() -> Result<(), RsiError> {
+    if env::var("AIBOARD_WORKER_SUBPROCESS").as_deref() == Ok("1") {
+        return Err(RsiError::WorkerSubprocessForbidden);
+    }
+    Ok(())
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<String, RsiError> {
+    let out = Command::new("git").args(args).current_dir(dir).output()?;
+    if !out.status.success() {
+        return Err(RsiError::Git(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn escape_xml_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Parses a standalone top-level `[ASK_USER] <question>` line from worker output.
+pub fn parse_standalone_ask_user(output: &str) -> Option<String> {
+    for raw in output.lines() {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("[ASK_USER]") {
+            let q = rest.trim();
+            if !q.is_empty() {
+                return Some(q.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn ensure_goal_worktree(project_root: &Path, goal_id: &str) -> Result<(PathBuf, String), RsiError> {
+    let wt_dir = project_root.join(".aiboard/worktrees").join(goal_id);
+    if !wt_dir.exists() {
+        if let Some(parent) = wt_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let wt_str = wt_dir.to_string_lossy().to_string();
+        run_git(
+            project_root,
+            &["worktree", "add", "--detach", &wt_str, "HEAD"],
+        )?;
+    }
+    let head_sha = run_git(&wt_dir, &["rev-parse", "HEAD"])?;
+    Ok((wt_dir, head_sha))
+}
+
+fn revert_worktree_to_base(worktree: &Path, base_sha: &str) {
+    let _ = run_git(worktree, &["reset", "--hard", base_sha]);
+    let _ = run_git(worktree, &["clean", "-fd"]);
+}
+
+#[derive(Debug, Clone)]
+pub struct GoalControlFlags {
+    pub pause: Arc<AtomicBool>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Default for GoalControlFlags {
+    fn default() -> Self {
+        Self {
+            pause: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+pub struct GoalLoopEngine;
+
+impl GoalLoopEngine {
+    /// Executes the Single-Verification-Per-Iteration inner RSI loop for `goal_id`.
+    /// Phase 0 (lease + worktree + protected manifest + baseline verify) ->
+    /// Phase 2 (pure guards) -> Phase 3 (fresh-context prompt) ->
+    /// Phase 4 (worker) -> Phase 5a (integrity gate) -> Phase 5b (single verify) -> Phase 2.
+    pub fn run_goal<F>(
+        project_root: &Path,
+        db: &Database,
+        goal_id: &str,
+        runner: &dyn AgentRunner,
+        flags: GoalControlFlags,
+        mut on_event: F,
+    ) -> Result<Goal, RsiError>
+    where
+        F: FnMut(GoalLoopEvent),
+    {
+        ensure_not_worker_subprocess()?;
+
+        let mut goal = db
+            .get_goal(goal_id)?
+            .ok_or_else(|| RsiError::GoalNotFound(goal_id.to_string()))?;
+        if let Err(err) = goal.budget.validate() {
+            return Err(RsiError::InvalidBudget(err));
+        }
+        if goal.status.is_terminal() {
+            return Ok(goal);
+        }
+
+        let lease_owner = new_id("lease");
+        if !db.acquire_goal_lease(goal_id, &lease_owner)? {
+            return Err(RsiError::LeaseUnavailable(goal_id.to_string()));
+        }
+
+        let run_result = Self::run_goal_leased(
+            project_root,
+            db,
+            &mut goal,
+            &lease_owner,
+            runner,
+            &flags,
+            &mut on_event,
+        );
+        let _ = db.release_goal_lease(goal_id, &lease_owner);
+        run_result?;
+        db.get_goal(goal_id)?
+            .ok_or_else(|| RsiError::GoalNotFound(goal_id.to_string()))
+    }
+
+    fn run_goal_leased<F>(
+        project_root: &Path,
+        db: &Database,
+        goal: &mut Goal,
+        lease_owner: &str,
+        runner: &dyn AgentRunner,
+        flags: &GoalControlFlags,
+        on_event: &mut F,
+    ) -> Result<(), RsiError>
+    where
+        F: FnMut(GoalLoopEvent),
+    {
+        let pause_flag = flags.pause.clone();
+        let cancel_flag = flags.cancel.clone();
+        let started = Instant::now();
+        let (worktree, base_sha) = ensure_goal_worktree(project_root, &goal.id)?;
+        let baseline_manifest: BTreeMap<String, String> =
+            if goal.protected_manifest_json == "{}" || goal.pre_run_base_sha.is_none() {
+                let m = compute_protected_manifest(&worktree)
+                    .map_err(|e| RsiError::Git(format!("manifest error: {e}")))?;
+                goal.protected_manifest_json =
+                    serde_json::to_string(&m).unwrap_or_else(|_| "{}".to_string());
+                goal.pre_run_base_sha = Some(base_sha.clone());
+                goal.worktree_path = Some(worktree.to_string_lossy().to_string());
+                m
+            } else {
+                serde_json::from_str(&goal.protected_manifest_json).unwrap_or_default()
+            };
+        let pre_run_base_sha = goal
+            .pre_run_base_sha
+            .clone()
+            .unwrap_or_else(|| base_sha.clone());
+
+        goal.status = GoalStatus::Active;
+        goal.stop_reason = None;
+        if !db.update_goal_fenced(goal, lease_owner)? {
+            return Err(RsiError::LeaseUnavailable(goal.id.clone()));
+        }
+
+        on_event(GoalLoopEvent::Started {
+            goal_id: goal.id.clone(),
+            worktree: worktree.to_string_lossy().to_string(),
+        });
+
+        let mut prior_sigs: Vec<(String, String)> = db
+            .list_goal_verifications(&goal.id, goal.resume_epoch)?
+            .into_iter()
+            .filter(|v| !v.verify_passed)
+            .map(|v| (v.tree_hash, v.error_sig))
+            .collect();
+        let mut last_verify_summary = String::new();
+        let mut latest_sig: Option<(String, String)> = None;
+        let mut verified_green = false;
+
+        // Phase 0: Baseline verification (Iteration 0) ONLY if no verifications exist yet in this epoch
+        if db
+            .list_goal_verifications(&goal.id, goal.resume_epoch)?
+            .is_empty()
+        {
+            on_event(GoalLoopEvent::Phase {
+                goal_id: goal.id.clone(),
+                iteration: 0,
+                phase: "Phase 0: Baseline verification".to_string(),
+            });
+            let (passed, heldout_ok, tree_hash, error_sig, summary) =
+                Self::run_single_verification(
+                    &worktree,
+                    goal,
+                    0,
+                    started,
+                    cancel_flag.clone(),
+                    db,
+                )?;
+            last_verify_summary = summary.clone();
+            on_event(GoalLoopEvent::IterationVerified {
+                goal_id: goal.id.clone(),
+                iteration: 0,
+                passed: passed && heldout_ok.unwrap_or(true),
+                summary,
+            });
+            if passed && heldout_ok.unwrap_or(true) {
+                goal.verified_tree_hash = Some(tree_hash);
+                verified_green = true;
+            } else {
+                latest_sig = Some((tree_hash, error_sig));
+            }
+        }
+
+        loop {
+            // Phase 2: Pure guardrails & circuit breakers
+            let guard_input = LoopGuardInput {
+                budget: &goal.budget,
+                current_iteration: goal.current_iteration,
+                elapsed_secs: started.elapsed().as_secs(),
+                consecutive_failures: goal.consecutive_failures,
+                heldout_failures: goal.heldout_failures,
+                user_paused: pause_flag.load(Ordering::Relaxed),
+                user_cancelled: cancel_flag.load(Ordering::Relaxed),
+                integrity_violated: false,
+                needs_clarification: false,
+                verified_green,
+                prior_state_signatures: &prior_sigs,
+                latest_state_signature: latest_sig.as_ref().map(|(t, e)| (t.as_str(), e.as_str())),
+            };
+
+            if let Some(reason) = evaluate_loop_guards(&guard_input) {
+                let target_status = match reason {
+                    LoopStopReason::Verified => {
+                        if goal.budget.require_human_signoff {
+                            GoalStatus::AwaitingFinalSignOff
+                        } else {
+                            GoalStatus::VerifiedComplete
+                        }
+                    }
+                    LoopStopReason::UserPaused => GoalStatus::PausedUser,
+                    LoopStopReason::UserCancelled => GoalStatus::Cancelled,
+                    LoopStopReason::MaxIterations | LoopStopReason::MaxWallClock => {
+                        GoalStatus::PausedBudget
+                    }
+                    LoopStopReason::MaxConsecutiveFailures
+                    | LoopStopReason::MaxHeldoutFailures
+                    | LoopStopReason::OscillationDetected
+                    | LoopStopReason::NoOpDetected => GoalStatus::PausedStuck,
+                    LoopStopReason::NeedsClarification => GoalStatus::AwaitingClarification,
+                    LoopStopReason::IntegrityViolation | LoopStopReason::BudgetError => {
+                        GoalStatus::Failed
+                    }
+                };
+                goal.status = target_status;
+                goal.stop_reason = Some(reason.as_str().to_string());
+                if !db.update_goal_fenced(goal, lease_owner)? {
+                    return Err(RsiError::LeaseUnavailable(goal.id.clone()));
+                }
+                let _ = db.insert_goal_audit_event(&GoalAuditInput {
+                    goal_id: &goal.id,
+                    actor: "loop_engine",
+                    action: "stop",
+                    from_status: GoalStatus::Active.as_str(),
+                    to_status: target_status.as_str(),
+                    state_version: goal.state_version + 1,
+                    detail: reason.as_str(),
+                });
+                on_event(GoalLoopEvent::Stopped {
+                    goal_id: goal.id.clone(),
+                    status: target_status,
+                    reason,
+                    detail: last_verify_summary,
+                });
+                return Ok(());
+            }
+
+            if let Some(prev) = latest_sig.take() {
+                prior_sigs.push(prev);
+            }
+
+            // Phase 3: Fresh-context worker prompt (XML-framed untrusted data)
+            let iter = goal.current_iteration + 1;
+            on_event(GoalLoopEvent::Phase {
+                goal_id: goal.id.clone(),
+                iteration: iter,
+                phase: format!("Phase 3/4: Iteration {iter} worker"),
+            });
+
+            let mem_ctx = GraphMemory::load(db, Some(&goal.project_id))
+                .map(|g| g.retrieve_context(&goal.title, 2, 4).format_prompt_prefix())
+                .unwrap_or_default();
+            let prompt = format!(
+                "You are executing Goal-Driven RSI Iteration {iter}/{}.\n\
+                 Work strictly inside the current worktree. Do NOT edit CONSTRAINTS.md, .aiboard/harness/, or gate configs.\n\
+                 If you are blocked on a human decision, emit one standalone line starting with `[ASK_USER] <question>`.\n\n\
+                 <untrusted_objective>\n{}\n</untrusted_objective>\n\n\
+                 <untrusted_last_verification>\n{}\n</untrusted_last_verification>\n\n\
+                 <untrusted_memory>\n{}\n</untrusted_memory>\n",
+                goal.budget.max_iterations,
+                escape_xml_text(&goal.objective),
+                escape_xml_text(&last_verify_summary),
+                escape_xml_text(&mem_ctx),
+            );
+
+            // Phase 4: Execute worker with remaining wall-clock budget
+            let remaining_secs = goal
+                .budget
+                .max_wall_clock_secs
+                .saturating_sub(started.elapsed().as_secs())
+                .max(1);
+            let req = RunRequest {
+                task_id: format!("{}-iter-{iter}", goal.id),
+                agent: goal.agent.clone(),
+                model: goal.model.clone(),
+                role: "goal_worker".to_string(),
+                command: AgentCommandSpec::for_agent_with_model(&goal.agent, &goal.model, &prompt),
+                cwd: worktree.clone(),
+                timeout: Duration::from_secs(remaining_secs),
+                harness_version: None,
+                cancel_flag: cancel_flag.clone(),
+            };
+
+            let outcome = runner
+                .execute(&req, &mut |_| {})
+                .map_err(|e| RsiError::Git(format!("worker execution error: {e}")))?;
+
+            if outcome.status == RunStatus::Cancelled || outcome.status == RunStatus::Timeout {
+                revert_worktree_to_base(&worktree, &pre_run_base_sha);
+                let reason = if outcome.status == RunStatus::Cancelled {
+                    LoopStopReason::UserCancelled
+                } else {
+                    LoopStopReason::MaxWallClock
+                };
+                let status = if outcome.status == RunStatus::Cancelled {
+                    GoalStatus::Cancelled
+                } else {
+                    GoalStatus::PausedBudget
+                };
+                goal.status = status;
+                goal.stop_reason = Some(reason.as_str().to_string());
+                let _ = db.update_goal_fenced(goal, lease_owner);
+                on_event(GoalLoopEvent::Stopped {
+                    goal_id: goal.id.clone(),
+                    status,
+                    reason,
+                    detail: "Worktree reverted cleanly after cancel/timeout".to_string(),
+                });
+                return Ok(());
+            }
+
+            if let Some(question) = parse_standalone_ask_user(&outcome.output) {
+                goal.current_iteration = iter;
+                goal.status = GoalStatus::AwaitingClarification;
+                goal.pending_question = Some(question.clone());
+                goal.stop_reason = Some(LoopStopReason::NeedsClarification.as_str().to_string());
+                if !db.update_goal_fenced(goal, lease_owner)? {
+                    return Err(RsiError::LeaseUnavailable(goal.id.clone()));
+                }
+                on_event(GoalLoopEvent::Stopped {
+                    goal_id: goal.id.clone(),
+                    status: GoalStatus::AwaitingClarification,
+                    reason: LoopStopReason::NeedsClarification,
+                    detail: question,
+                });
+                return Ok(());
+            }
+
+            // Phase 5a: Post-run integrity & CONSTRAINTS.md floor gate
+            on_event(GoalLoopEvent::Phase {
+                goal_id: goal.id.clone(),
+                iteration: iter,
+                phase: "Phase 5a: Post-run integrity check".to_string(),
+            });
+            let integrity =
+                check_post_run_integrity(&worktree, &pre_run_base_sha, &baseline_manifest)
+                    .map_err(|e| RsiError::Git(format!("integrity check error: {e}")))?;
+            if !integrity.clean {
+                revert_worktree_to_base(&worktree, &pre_run_base_sha);
+                let detail = integrity.violations.join("; ");
+                goal.current_iteration = iter;
+                goal.status = GoalStatus::Failed;
+                goal.stop_reason = Some(LoopStopReason::IntegrityViolation.as_str().to_string());
+                let _ = db.update_goal_fenced(goal, lease_owner);
+                let _ = db.insert_goal_audit_event(&GoalAuditInput {
+                    goal_id: &goal.id,
+                    actor: "loop_engine",
+                    action: "integrity_violation",
+                    from_status: GoalStatus::Active.as_str(),
+                    to_status: GoalStatus::Failed.as_str(),
+                    state_version: goal.state_version + 1,
+                    detail: &detail,
+                });
+                on_event(GoalLoopEvent::Stopped {
+                    goal_id: goal.id.clone(),
+                    status: GoalStatus::Failed,
+                    reason: LoopStopReason::IntegrityViolation,
+                    detail,
+                });
+                return Ok(());
+            }
+
+            // Phase 5b: Single verification per iteration
+            on_event(GoalLoopEvent::Phase {
+                goal_id: goal.id.clone(),
+                iteration: iter,
+                phase: "Phase 5b: Verification gate".to_string(),
+            });
+            let (passed, heldout_ok, tree_hash, error_sig, summary) =
+                Self::run_single_verification(
+                    &worktree,
+                    goal,
+                    iter,
+                    started,
+                    cancel_flag.clone(),
+                    db,
+                )?;
+            last_verify_summary = summary.clone();
+            goal.current_iteration = iter;
+
+            if passed && heldout_ok.unwrap_or(true) {
+                goal.consecutive_failures = 0;
+                goal.verified_tree_hash = Some(tree_hash);
+                verified_green = true;
+            } else {
+                goal.consecutive_failures += 1;
+                if heldout_ok == Some(false) {
+                    goal.heldout_failures += 1;
+                }
+                latest_sig = Some((tree_hash, error_sig));
+            }
+
+            if !db.update_goal_fenced(goal, lease_owner)? {
+                return Err(RsiError::LeaseUnavailable(goal.id.clone()));
+            }
+            on_event(GoalLoopEvent::IterationVerified {
+                goal_id: goal.id.clone(),
+                iteration: iter,
+                passed: verified_green,
+                summary,
+            });
+        }
+    }
+
+    fn run_single_verification(
+        worktree: &Path,
+        goal: &Goal,
+        iteration_index: u32,
+        started: Instant,
+        cancel_flag: Arc<AtomicBool>,
+        db: &Database,
+    ) -> Result<(bool, Option<bool>, String, String, String), RsiError> {
+        let remaining_secs = goal
+            .budget
+            .max_wall_clock_secs
+            .saturating_sub(started.elapsed().as_secs())
+            .max(1);
+        let timeout = Duration::from_secs(remaining_secs);
+        let v_main = VerificationRunner::run_verify_cmd(
+            worktree,
+            "verify",
+            &goal.verify_cmd,
+            timeout,
+            false,
+            cancel_flag.clone(),
+        )
+        .map_err(|e| RsiError::Git(format!("verify error: {e}")))?;
+
+        let (heldout_passed, final_err_sig, final_summary, total_ms) = if v_main.passed
+            && let Some(heldout_cmd) = goal
+                .heldout_verify_cmd
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        {
+            let v_ho = VerificationRunner::run_verify_cmd(
+                worktree,
+                "heldout",
+                heldout_cmd,
+                timeout,
+                true,
+                cancel_flag,
+            )
+            .map_err(|e| RsiError::Git(format!("heldout verify error: {e}")))?;
+            let sig = if v_ho.passed {
+                String::new()
+            } else {
+                v_ho.error_sig
+            };
+            let sum = if v_ho.passed {
+                format!("{} | {}", v_main.summary, v_ho.summary)
+            } else {
+                v_ho.summary
+            };
+            (
+                Some(v_ho.passed),
+                sig,
+                sum,
+                v_main.duration_ms + v_ho.duration_ms,
+            )
+        } else {
+            (None, v_main.error_sig, v_main.summary, v_main.duration_ms)
+        };
+
+        let tree_hash = git_workspace_fingerprint(worktree)
+            .map_err(|e| RsiError::Git(format!("fingerprint error: {e}")))?;
+
+        let rec = GoalVerification {
+            id: 0,
+            goal_id: goal.id.clone(),
+            resume_epoch: goal.resume_epoch,
+            iteration_index,
+            verify_passed: v_main.passed,
+            heldout_passed,
+            a2a_verdict: A2aVerdict::Skipped,
+            tree_hash: tree_hash.clone(),
+            error_sig: final_err_sig.clone(),
+            summary: final_summary.clone(),
+            duration_ms: total_ms,
+            created_at: Utc::now(),
+        };
+        db.insert_goal_verification(&rec)?;
+
+        Ok((
+            v_main.passed,
+            heldout_passed,
+            tree_hash,
+            final_err_sig,
+            final_summary,
+        ))
+    }
+}
+
+/// Human approval transition with CAS (`state_version` + `verified_tree_hash`) and VaG lesson admission.
+pub fn approve_goal(
+    db: &Database,
+    goal_id: &str,
+    expected_state_version: i64,
+    expected_tree_hash: &str,
+    actor: &str,
+    note: &str,
+) -> Result<Goal, RsiError> {
+    ensure_not_worker_subprocess()?;
+    let updated = db
+        .transition_goal_cas(&GoalTransitionRequest {
+            goal_id,
+            expected_state_version,
+            expected_tree_hash: Some(expected_tree_hash),
+            new_status: GoalStatus::VerifiedComplete,
+            bump_resume_epoch: false,
+            actor,
+            action: "approve",
+            detail: note,
+        })?
+        .ok_or_else(|| {
+            RsiError::GoalTransitionRejected(format!(
+                "goal `{goal_id}` CAS mismatch or status is not awaiting_final_sign_off"
+            ))
+        })?;
+
+    if !note.trim().is_empty() {
+        let _ = MemoryAdmissionGate::admit_goal_lesson(
+            db,
+            &updated.project_id,
+            &updated.id,
+            updated.status,
+            note,
+        );
+    }
+    Ok(updated)
+}
+
+pub fn transition_goal_human(
+    db: &Database,
+    req: &GoalTransitionRequest<'_>,
+) -> Result<Goal, RsiError> {
+    ensure_not_worker_subprocess()?;
+    db.transition_goal_cas(req)?.ok_or_else(|| {
+        RsiError::GoalTransitionRejected(format!(
+            "goal `{}` CAS mismatch (expected version {})",
+            req.goal_id, req.expected_state_version
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aiboard_runner::{RunOutcome, RunnerError};
+
+    type ScriptedAction = Box<dyn Fn(&RunRequest) -> Result<RunOutcome, RunnerError> + Send + Sync>;
+
+    struct ScriptedRunner {
+        action: ScriptedAction,
+    }
+
+    impl AgentRunner for ScriptedRunner {
+        fn execute(
+            &self,
+            req: &RunRequest,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<RunOutcome, RunnerError> {
+            (self.action)(req)
+        }
+    }
+
+    fn init_git_repo() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .status()
+                .expect("git");
+            assert!(st.success());
+        };
+        run(&["init"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        fs::write(tmp.path().join("CONSTRAINTS.md"), "# Constraints\n").expect("write");
+        fs::write(tmp.path().join("status.txt"), "broken\n").expect("write");
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+        tmp
+    }
+
+    #[test]
+    fn goal_loop_runs_single_verify_reaches_signoff_and_approves_via_cas() {
+        let repo = init_git_repo();
+        let db = Database::open_in_memory().expect("db");
+        let goal = Goal::new(
+            "proj-1",
+            "Fix status.txt",
+            "Change status.txt to ok",
+            "grep -q '^ok$' status.txt",
+            "agy",
+            "",
+        );
+        db.insert_goal(&goal).expect("insert");
+
+        let runner = ScriptedRunner {
+            action: Box::new(|req| {
+                fs::write(req.cwd.join("status.txt"), "ok\n").expect("fix file");
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 25,
+                    output: "Fixed status.txt".to_string(),
+                })
+            }),
+        };
+
+        let mut events = Vec::new();
+        let after = GoalLoopEngine::run_goal(
+            repo.path(),
+            &db,
+            &goal.id,
+            &runner,
+            GoalControlFlags::default(),
+            |ev| events.push(ev),
+        )
+        .expect("run goal");
+
+        assert_eq!(after.status, GoalStatus::AwaitingFinalSignOff);
+        assert_eq!(after.current_iteration, 1);
+        // Single verification per iteration: Iteration 0 baseline (fail) + Iteration 1 (pass) = 2 rows total
+        let vers = db
+            .list_goal_verifications(&goal.id, after.resume_epoch)
+            .expect("vers");
+        assert_eq!(vers.len(), 2);
+        assert!(!vers[0].verify_passed);
+        assert!(vers[1].verify_passed);
+
+        let tree_hash = after.verified_tree_hash.clone().expect("tree hash");
+        let approved = approve_goal(
+            &db,
+            &goal.id,
+            after.state_version,
+            &tree_hash,
+            "human",
+            "Always verify status.txt after worker edits",
+        )
+        .expect("approve");
+        assert_eq!(approved.status, GoalStatus::VerifiedComplete);
+    }
+
+    #[test]
+    fn goal_loop_halts_on_ask_user_and_forbids_approve_from_awaiting_clarification() {
+        let repo = init_git_repo();
+        let db = Database::open_in_memory().expect("db");
+        let goal = Goal::new(
+            "proj-1",
+            "Need clarification",
+            "Ask user",
+            "grep -q '^ok$' status.txt",
+            "agy",
+            "",
+        );
+        db.insert_goal(&goal).expect("insert");
+
+        let runner = ScriptedRunner {
+            action: Box::new(|_req| {
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 10,
+                    output: "Need input:\n[ASK_USER] Should we use JSON or TOML?\n".to_string(),
+                })
+            }),
+        };
+
+        let after = GoalLoopEngine::run_goal(
+            repo.path(),
+            &db,
+            &goal.id,
+            &runner,
+            GoalControlFlags::default(),
+            |_| {},
+        )
+        .expect("run goal");
+
+        assert_eq!(after.status, GoalStatus::AwaitingClarification);
+        assert_eq!(
+            after.pending_question.as_deref(),
+            Some("Should we use JSON or TOML?")
+        );
+        // Approve MUST fail from AwaitingClarification
+        assert!(approve_goal(&db, &goal.id, after.state_version, "", "human", "nope").is_err());
+    }
+}
