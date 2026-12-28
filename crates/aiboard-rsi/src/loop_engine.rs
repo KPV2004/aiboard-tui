@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 
 use aiboard_core::{
     A2aVerdict, Goal, GoalStatus, GoalVerification, LoopGuardInput, LoopStopReason, RunStatus,
-    evaluate_loop_guards, new_id,
+    evaluate_loop_guards, load_models_for_agent, new_id,
 };
 use aiboard_db::{Database, GoalAuditInput, GoalTransitionRequest};
 use aiboard_memory::{GraphMemory, MemoryAdmissionGate};
 use aiboard_runner::{
-    AgentCommandSpec, AgentRunner, RunRequest, VerificationRunner, check_post_run_integrity,
+    AgentCommandSpec, AgentErrorKind, AgentRunner, RunRequest, VerificationRunner,
+    build_recovery_options, check_post_run_integrity, classify_agent_error,
     compute_protected_manifest, git_workspace_fingerprint,
 };
 use chrono::Utc;
@@ -44,6 +45,7 @@ pub enum GoalLoopEvent {
         question: String,
         options: Vec<String>,
         is_model_select: bool,
+        is_recovery: bool,
     },
     IterationVerified {
         goal_id: String,
@@ -100,37 +102,6 @@ pub fn parse_standalone_ask_user(output: &str) -> Option<(String, Vec<String>)> 
         }
     }
     None
-}
-
-/// Parses `error: invalid model selection ... Available models:\n  Model A\n  Model B`
-/// so the Goal loop can prompt the user to pick a valid model instead of failing or falsely passing.
-pub fn parse_invalid_model_options(output: &str) -> Option<Vec<String>> {
-    let lower = output.to_ascii_lowercase();
-    if !lower.contains("invalid model") && !lower.contains("is not recognized as a known model") {
-        return None;
-    }
-    let mut options = Vec::new();
-    let mut in_list = false;
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed
-            .to_ascii_lowercase()
-            .starts_with("available models:")
-        {
-            in_list = true;
-            continue;
-        }
-        if in_list {
-            if trimmed.is_empty() {
-                if !options.is_empty() {
-                    break;
-                }
-                continue;
-            }
-            options.push(trimmed.to_string());
-        }
-    }
-    Some(options)
 }
 
 fn ensure_goal_worktree(project_root: &Path, goal_id: &str) -> Result<(PathBuf, String), RsiError> {
@@ -457,15 +428,19 @@ impl GoalLoopEngine {
                 return Ok(());
             }
 
-            if let Some(options) = parse_invalid_model_options(&outcome.output) {
-                let question = format!(
-                    "Invalid model `{}` for agent `{}`. Choose a valid model below (or Other) to update & resume Goal:",
-                    goal.model, goal.agent
-                );
+            if outcome.status != RunStatus::Passed
+                && let Some(classified) =
+                    classify_agent_error(&goal.agent, outcome.status, &outcome.output)
+            {
+                let known_models = load_models_for_agent(project_root, &goal.agent);
+                let options =
+                    build_recovery_options(&goal.agent, &goal.model, &classified, &known_models);
+                let is_model_select =
+                    matches!(classified.kind, AgentErrorKind::InvalidModel { .. });
                 goal.current_iteration = iter;
                 goal.status = GoalStatus::AwaitingClarification;
-                goal.pending_question = Some(question.clone());
-                goal.stop_reason = Some(LoopStopReason::NeedsClarification.as_str().to_string());
+                goal.pending_question = Some(classified.summary.clone());
+                goal.stop_reason = Some(classified.code.to_string());
                 if !db.update_goal_fenced(goal, lease_owner)? {
                     return Err(RsiError::LeaseUnavailable(goal.id.clone()));
                 }
@@ -473,16 +448,17 @@ impl GoalLoopEngine {
                 on_event(GoalLoopEvent::AskUser {
                     goal_id: goal.id.clone(),
                     agent: goal.agent.clone(),
-                    title: format!(" Invalid Model for `{}` — Pick a Valid Model ", goal.agent),
-                    question: question.clone(),
+                    title: classified.title,
+                    question: classified.summary.clone(),
                     options,
-                    is_model_select: true,
+                    is_model_select,
+                    is_recovery: !is_model_select,
                 });
                 on_event(GoalLoopEvent::Stopped {
                     goal_id: goal.id.clone(),
                     status: GoalStatus::AwaitingClarification,
                     reason: LoopStopReason::NeedsClarification,
-                    detail: question,
+                    detail: classified.summary,
                 });
                 return Ok(());
             }
@@ -503,6 +479,7 @@ impl GoalLoopEngine {
                     question: question.clone(),
                     options,
                     is_model_select: false,
+                    is_recovery: false,
                 });
                 on_event(GoalLoopEvent::Stopped {
                     goal_id: goal.id.clone(),

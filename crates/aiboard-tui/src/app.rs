@@ -27,7 +27,8 @@ use aiboard_rsi::loop_engine::{
 use aiboard_rsi::quarantine::evaluate_quarantine;
 use aiboard_rsi::retro::{build_unified_diff, run_retrospective_for_project};
 use aiboard_runner::{
-    AgentCommandSpec, AgentRunner, PtyAgentRunner, RunRequest, SubprocessRunner, classify_failure,
+    AgentCommandSpec, AgentErrorKind, AgentRunner, PtyAgentRunner, RunRequest, SubprocessRunner,
+    build_recovery_options, classify_agent_error, classify_failure,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -148,11 +149,29 @@ pub const PROPOSAL_CATEGORIES: &[(ProposalCategory, &str, &str)] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AskUserKind {
-    SelectModelForRetry { task_id: String, agent: String },
-    ClarifyTask { task_id: String },
+    SelectModelForRetry {
+        task_id: String,
+        agent: String,
+    },
+    ClarifyTask {
+        task_id: String,
+    },
     ClarifyChat,
-    SelectModelForGoal { goal_id: String, agent: String },
-    ClarifyGoal { goal_id: String },
+    SelectModelForGoal {
+        goal_id: String,
+        agent: String,
+    },
+    ClarifyGoal {
+        goal_id: String,
+    },
+    RecoverGoal {
+        goal_id: String,
+        current_agent: String,
+    },
+    RecoverTask {
+        task_id: String,
+        current_agent: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +184,7 @@ pub struct AskUserPrompt {
 
 /// Parses `error: invalid model selection ... Available models:\n  Model A\n  Model B`
 /// into an interactive `AskUserPrompt`.
+#[cfg(test)]
 pub fn parse_invalid_model_prompt(
     output: &str,
     task_id: &str,
@@ -1249,15 +1269,36 @@ impl App {
                         return;
                     }
 
-                    // Check if agent hit invalid model selection or emitted `[ASK_USER]`
+                    // Check if agent hit actionable provider/CLI error (invalid model, 429 quota, 503 capacity, 401 auth, unavailable) or `[ASK_USER]`
                     let fallback_models = load_models_for_agent(&self.project_root, &run.agent);
-                    if let Some(prompt) = parse_invalid_model_prompt(
-                        &self.live_output,
-                        &task_id,
-                        &run.agent,
-                        fallback_models,
-                    ) {
-                        self.open_ask_user(prompt);
+                    if out.status != RunStatus::Passed
+                        && let Some(classified) =
+                            classify_agent_error(&run.agent, out.status, &self.live_output)
+                    {
+                        let options = build_recovery_options(
+                            &run.agent,
+                            &run.model,
+                            &classified,
+                            &fallback_models,
+                        );
+                        let kind = if matches!(classified.kind, AgentErrorKind::InvalidModel { .. })
+                        {
+                            AskUserKind::SelectModelForRetry {
+                                task_id: task_id.clone(),
+                                agent: run.agent.clone(),
+                            }
+                        } else {
+                            AskUserKind::RecoverTask {
+                                task_id: task_id.clone(),
+                                current_agent: run.agent.clone(),
+                            }
+                        };
+                        self.open_ask_user(AskUserPrompt {
+                            title: classified.title,
+                            question: classified.summary,
+                            options,
+                            kind,
+                        });
                     } else if let Some(prompt) = parse_ask_user_directive(
                         &self.live_output,
                         AskUserKind::ClarifyTask {
@@ -2493,6 +2534,7 @@ impl App {
                     question,
                     mut options,
                     is_model_select,
+                    is_recovery,
                 }) => {
                     if is_model_select && options.is_empty() {
                         options = load_models_for_agent(&self.project_root, &agent)
@@ -2502,6 +2544,11 @@ impl App {
                     }
                     let kind = if is_model_select {
                         AskUserKind::SelectModelForGoal { goal_id, agent }
+                    } else if is_recovery {
+                        AskUserKind::RecoverGoal {
+                            goal_id,
+                            current_agent: agent,
+                        }
                     } else {
                         AskUserKind::ClarifyGoal { goal_id }
                     };
@@ -3327,6 +3374,120 @@ impl App {
                         }
                     }
                 }
+            }
+            AskUserKind::RecoverGoal {
+                goal_id,
+                current_agent,
+            } => {
+                let trimmed = answer.trim();
+                if trimmed.eq_ignore_ascii_case("Pause (retry later)") {
+                    if let Ok(Some(g)) = self.db.get_goal(&goal_id) {
+                        let _ = transition_goal_human(
+                            &self.db,
+                            &GoalTransitionRequest {
+                                goal_id: &goal_id,
+                                expected_state_version: g.state_version,
+                                expected_tree_hash: None,
+                                new_status: GoalStatus::PausedUser,
+                                bump_resume_epoch: false,
+                                actor: "human",
+                                action: "pause",
+                                detail: "Paused from error recovery modal",
+                            },
+                        );
+                    }
+                    self.status_message = "Goal paused (press V -> r when ready to resume)".into();
+                    self.reload_or_report();
+                    return;
+                }
+
+                let mut note = String::from("Retried from recovery modal");
+                if let Some(new_agent) = trimmed.strip_prefix("Switch agent -> ") {
+                    let _ = self
+                        .db
+                        .update_goal_agent_model(&goal_id, new_agent.trim(), "");
+                    note = format!("Switched agent to {}", new_agent.trim());
+                } else if let Some(new_model) = trimmed.strip_prefix("Switch model -> ") {
+                    let _ =
+                        self.db
+                            .update_goal_agent_model(&goal_id, &current_agent, new_model.trim());
+                    note = format!("Switched model to {current_agent}:{}", new_model.trim());
+                } else if !trimmed.eq_ignore_ascii_case("Retry now")
+                    && !trimmed.starts_with("I re-authenticated")
+                {
+                    if let Some((a, m)) = trimmed.split_once(':') {
+                        let _ = self
+                            .db
+                            .update_goal_agent_model(&goal_id, a.trim(), m.trim());
+                        note = format!("Switched to {}:{}", a.trim(), m.trim());
+                    } else {
+                        let _ = self
+                            .db
+                            .update_goal_agent_model(&goal_id, &current_agent, trimmed);
+                        note = format!("Switched model to {current_agent}:{trimmed}");
+                    }
+                }
+
+                if let Ok(Some(g)) = self.db.get_goal(&goal_id) {
+                    let _ = transition_goal_human(
+                        &self.db,
+                        &GoalTransitionRequest {
+                            goal_id: &goal_id,
+                            expected_state_version: g.state_version,
+                            expected_tree_hash: None,
+                            new_status: GoalStatus::Active,
+                            bump_resume_epoch: true,
+                            actor: "human",
+                            action: "recover",
+                            detail: &note,
+                        },
+                    );
+                }
+                self.status_message = format!("{note} — resuming Goal RSI...");
+                self.reload_or_report();
+                self.spawn_goal_loop(goal_id);
+            }
+            AskUserKind::RecoverTask {
+                task_id,
+                current_agent,
+            } => {
+                let trimmed = answer.trim();
+                if trimmed.eq_ignore_ascii_case("Pause (retry later)") {
+                    self.status_message = "Task paused (press r to retry later)".into();
+                    return;
+                }
+                if let Some(new_agent) = trimmed.strip_prefix("Switch agent -> ") {
+                    let _ = self
+                        .db
+                        .update_task_agent_model(&task_id, new_agent.trim(), "");
+                    self.status_message =
+                        format!("Switched task agent -> {} — retrying...", new_agent.trim());
+                } else if let Some(new_model) = trimmed.strip_prefix("Switch model -> ") {
+                    let _ =
+                        self.db
+                            .update_task_agent_model(&task_id, &current_agent, new_model.trim());
+                    self.status_message = format!(
+                        "Switched task model -> {current_agent}:{} — retrying...",
+                        new_model.trim()
+                    );
+                } else if !trimmed.eq_ignore_ascii_case("Retry now")
+                    && !trimmed.starts_with("I re-authenticated")
+                {
+                    if let Some((a, m)) = trimmed.split_once(':') {
+                        let _ = self
+                            .db
+                            .update_task_agent_model(&task_id, a.trim(), m.trim());
+                    } else {
+                        let _ = self
+                            .db
+                            .update_task_agent_model(&task_id, &current_agent, trimmed);
+                    }
+                    self.status_message = format!("Updated task -> {trimmed} — retrying...");
+                } else {
+                    self.status_message = "Retrying task...".into();
+                }
+                self.reload_or_report();
+                self.spawn_task_by_id(&task_id);
             }
         }
     }

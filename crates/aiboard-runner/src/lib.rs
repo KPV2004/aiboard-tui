@@ -1,5 +1,10 @@
+pub mod errors;
 pub mod traces;
 pub mod verify;
+
+pub use errors::{
+    AgentErrorKind, ClassifiedAgentError, build_recovery_options, classify_agent_error,
+};
 
 pub use verify::{
     IntegrityReport, VerificationRunner, VerifyOutcome, check_post_run_integrity,
