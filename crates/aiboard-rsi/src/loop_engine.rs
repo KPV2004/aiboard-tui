@@ -32,6 +32,11 @@ pub enum GoalLoopEvent {
         iteration: u32,
         phase: String,
     },
+    WorkerChunk {
+        goal_id: String,
+        iteration: u32,
+        chunk: String,
+    },
     IterationVerified {
         goal_id: String,
         iteration: u32,
@@ -370,8 +375,15 @@ impl GoalLoopEngine {
                 cancel_flag: cancel_flag.clone(),
             };
 
+            let goal_id_chunk = goal.id.clone();
             let outcome = runner
-                .execute(&req, &mut |_| {})
+                .execute(&req, &mut |chunk| {
+                    on_event(GoalLoopEvent::WorkerChunk {
+                        goal_id: goal_id_chunk.clone(),
+                        iteration: iter,
+                        chunk: chunk.to_string(),
+                    });
+                })
                 .map_err(|e| RsiError::Git(format!("worker execution error: {e}")))?;
 
             if outcome.status == RunStatus::Cancelled || outcome.status == RunStatus::Timeout {

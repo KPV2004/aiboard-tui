@@ -136,9 +136,23 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             ACCENT_MAGENTA,
         ),
         InputMode::GoalDecision => {
-            if let Some(pinned) = &app.pinned_goal_decision {
-                let area = centered_rect(72, 46, frame.area());
-                crate::goal_ui::draw_goal_decision_modal(frame, pinned, area);
+            if let (Some(pinned), Some(goal)) = (&app.pinned_goal_decision, app.active_goal()) {
+                let area = centered_rect(90, 86, frame.area());
+                let elapsed = app.goal_elapsed_label();
+                let view = crate::goal_ui::GoalInspectorView {
+                    goal,
+                    pinned,
+                    verifications: &app.goal_verifications,
+                    live_phase: app.goal_live_phase.as_deref(),
+                    live_output: &app.goal_live_output,
+                    worktree_diff: &app.goal_worktree_diff,
+                    spinner: app.spinner_frame(),
+                    pulse: app.pulse_bar(),
+                    elapsed: &elapsed,
+                    is_running: app.is_goal_running(),
+                    scroll: app.goal_modal_scroll,
+                };
+                crate::goal_ui::draw_goal_inspector_modal(frame, &view, area);
             }
         }
         InputMode::Normal | InputMode::ChatInput => {}
@@ -256,11 +270,14 @@ fn draw_board_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(10)])
             .split(board_area);
+        let elapsed = app.goal_elapsed_label();
         crate::goal_ui::draw_goal_banner(
             frame,
             goal,
             app.goal_live_phase.as_deref(),
             app.spinner_frame(),
+            app.pulse_bar(),
+            &elapsed,
             with_banner[0],
         );
         with_banner[1]

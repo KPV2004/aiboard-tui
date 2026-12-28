@@ -11,11 +11,11 @@ use std::time::Instant;
 use aiboard_core::guardrails::{GuardrailPolicy, validate_proposal_target};
 use aiboard_core::{
     ChatMessage, ChatRole, DEFAULT_PROJECT_ID, EvalRun, EvalStatus, FailureTag, Goal, GoalStatus,
-    GoldenTask, HarnessVersion, MemoryEdge, MemoryHub, MemoryNode, MemoryNodeKind, Project,
-    ProposalCategory, ProposalStatus, QuarantinePolicy, RsiMetricsSummary, RsiProposal, RunEvent,
-    RunRecord, RunStatus, SkillEntry, Task, TaskKind, TaskStatus, discover_skills,
-    load_attachments_prompt_block, load_models_for_agent, load_skill_instructions, new_id,
-    next_agent,
+    GoalVerification, GoldenTask, HarnessVersion, MemoryEdge, MemoryHub, MemoryNode,
+    MemoryNodeKind, Project, ProposalCategory, ProposalStatus, QuarantinePolicy, RsiMetricsSummary,
+    RsiProposal, RunEvent, RunRecord, RunStatus, SkillEntry, Task, TaskKind, TaskStatus,
+    discover_skills, load_attachments_prompt_block, load_models_for_agent, load_skill_instructions,
+    new_id, next_agent,
 };
 use aiboard_db::{Database, GoalTransitionRequest};
 use aiboard_memory::{GraphMemory, record_proposal_to_memory, record_run_to_memory};
@@ -342,7 +342,12 @@ pub struct App {
     pub harness_versions: Vec<HarnessVersion>,
     pub golden_tasks: Vec<GoldenTask>,
     pub goals: Vec<Goal>,
+    pub goal_verifications: Vec<GoalVerification>,
     pub goal_live_phase: Option<String>,
+    pub goal_live_output: String,
+    pub goal_worktree_diff: String,
+    pub goal_started: Option<Instant>,
+    pub goal_modal_scroll: u16,
     pub pinned_goal_decision: Option<PinnedGoalDecision>,
     pub pending_goal_title: String,
     pub selected_proposal_category_idx: usize,
@@ -434,7 +439,12 @@ impl App {
             harness_versions: Vec::new(),
             golden_tasks: Vec::new(),
             goals: Vec::new(),
+            goal_verifications: Vec::new(),
             goal_live_phase: None,
+            goal_live_output: String::new(),
+            goal_worktree_diff: String::new(),
+            goal_started: None,
+            goal_modal_scroll: 0,
             pinned_goal_decision: None,
             pending_goal_title: String::new(),
             selected_proposal_category_idx: 0,
@@ -927,6 +937,11 @@ impl App {
         self.harness_versions = self.db.list_harness_versions()?;
         self.golden_tasks = self.db.list_golden_tasks()?;
         self.goals = self.db.list_goals_for_project(&self.active_project_id)?;
+        if let Some(g) = self.active_goal().cloned() {
+            self.goal_verifications = self.db.list_goal_verifications(&g.id, g.resume_epoch)?;
+        } else {
+            self.goal_verifications.clear();
+        }
 
         let col_len = self.tasks_in_col(self.selected_col).len();
         if col_len == 0 {
@@ -1047,6 +1062,66 @@ impl App {
 
     pub fn is_goal_running(&self) -> bool {
         self.goal_rx.is_some()
+    }
+
+    pub fn goal_elapsed_label(&self) -> String {
+        let secs = self
+            .goal_started
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    }
+
+    pub fn refresh_goal_worktree_diff(&mut self) {
+        let Some(wt) = self
+            .active_goal()
+            .and_then(|g| g.worktree_path.as_deref())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+        else {
+            self.goal_worktree_diff.clear();
+            return;
+        };
+        let status_out = std::process::Command::new("git")
+            .args(["status", "--short"])
+            .current_dir(&wt)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let stat_out = std::process::Command::new("git")
+            .args(["diff", "--stat", "HEAD"])
+            .current_dir(&wt)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let mut combined = String::new();
+        if !status_out.trim().is_empty() {
+            combined.push_str(status_out.trim_end());
+        }
+        if !stat_out.trim().is_empty() {
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
+            combined.push_str(stat_out.trim_end());
+        }
+        self.goal_worktree_diff = combined;
+    }
+
+    fn append_goal_live_output(&mut self, text: &str) {
+        const MAX_GOAL_LOG_BYTES: usize = 64 * 1024;
+        let cleaned = strip_ansi(text);
+        self.goal_live_output.push_str(&cleaned);
+        if self.goal_live_output.len() > MAX_GOAL_LOG_BYTES {
+            let mut start = self.goal_live_output.len() - MAX_GOAL_LOG_BYTES;
+            while start < self.goal_live_output.len()
+                && !self.goal_live_output.is_char_boundary(start)
+            {
+                start += 1;
+            }
+            self.goal_live_output = self.goal_live_output[start..].to_string();
+        }
     }
 
     pub fn active_goal(&self) -> Option<&Goal> {
@@ -1781,9 +1856,11 @@ impl App {
             KeyCode::Char('V') => {
                 if let Some(goal) = self.active_goal().cloned() {
                     self.pinned_goal_decision = Some(PinnedGoalDecision::from_goal(&goal));
+                    self.goal_modal_scroll = 0;
+                    self.refresh_goal_worktree_diff();
                     self.input_mode = InputMode::GoalDecision;
                     self.status_message = format!(
-                        "Pinned Goal `{}` at v{} for human decision",
+                        "Opened Goal Inspector for `{}` (v{})",
                         goal.title, goal.state_version
                     );
                 } else {
@@ -2397,10 +2474,15 @@ impl App {
         loop {
             match rx.try_recv() {
                 Ok(GoalLoopEvent::Started { worktree, .. }) => {
-                    self.goal_live_phase = Some(format!("worktree {worktree}"));
+                    self.goal_live_phase = Some("Phase 0: Baseline verification".to_string());
+                    self.append_goal_live_output(&format!("=== Worktree: {worktree} ===\n"));
                 }
                 Ok(GoalLoopEvent::Phase { phase, .. }) => {
-                    self.goal_live_phase = Some(phase);
+                    self.goal_live_phase = Some(phase.clone());
+                    self.append_goal_live_output(&format!("\n[Phase] {phase}\n"));
+                }
+                Ok(GoalLoopEvent::WorkerChunk { chunk, .. }) => {
+                    self.append_goal_live_output(&chunk);
                 }
                 Ok(GoalLoopEvent::IterationVerified {
                     iteration,
@@ -2412,8 +2494,13 @@ impl App {
                         "iter {iteration} {}",
                         if passed { "PASS" } else { "FAIL" }
                     ));
+                    self.append_goal_live_output(&format!(
+                        "\n=== Iter {iteration}: {} ===\n",
+                        summary
+                    ));
                     self.status_message = summary;
                     self.reload_or_report();
+                    self.refresh_goal_worktree_diff();
                 }
                 Ok(GoalLoopEvent::Stopped {
                     status,
@@ -2424,12 +2511,19 @@ impl App {
                     stopped = true;
                     self.goal_live_phase = None;
                     self.goal_flags = None;
+                    self.goal_started = None;
+                    self.append_goal_live_output(&format!(
+                        "\n=== Stopped: {} ({}) — {detail} ===\n",
+                        status.as_str(),
+                        reason.as_str()
+                    ));
                     self.status_message = format!(
                         "Goal stopped: {} ({}) — {detail}",
                         status.as_str(),
                         reason.as_str()
                     );
                     self.reload_or_report();
+                    self.refresh_goal_worktree_diff();
                     break;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -2437,6 +2531,7 @@ impl App {
                     stopped = true;
                     self.goal_live_phase = None;
                     self.goal_flags = None;
+                    self.goal_started = None;
                     self.status_message =
                         "Error: Goal RSI background thread disconnected".to_string();
                     self.reload_or_report();
@@ -2461,8 +2556,11 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.goal_rx = Some(rx);
         self.goal_flags = Some(flags);
+        self.goal_started = Some(Instant::now());
+        self.goal_live_output.clear();
         self.goal_live_phase = Some("Phase 0: starting".to_string());
-        self.status_message = format!("Started Goal RSI loop for `{goal_id}`...");
+        self.status_message =
+            format!("Started Goal RSI loop for `{goal_id}` (press V to watch)...");
 
         thread::spawn(move || {
             let runner = SubprocessRunner;
@@ -2572,7 +2670,25 @@ impl App {
             KeyCode::Esc => {
                 self.pinned_goal_decision = None;
                 self.input_mode = InputMode::Normal;
-                self.status_message = "Closed Goal decision modal".to_string();
+                self.status_message = "Closed Goal Inspector".to_string();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.goal_modal_scroll = self.goal_modal_scroll.saturating_add(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.goal_modal_scroll = self.goal_modal_scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                self.goal_modal_scroll = self.goal_modal_scroll.saturating_add(10);
+            }
+            KeyCode::PageUp => {
+                self.goal_modal_scroll = self.goal_modal_scroll.saturating_sub(10);
+            }
+            KeyCode::Char('p') => {
+                if let Some(flags) = &self.goal_flags {
+                    flags.pause.store(true, Ordering::Relaxed);
+                    self.status_message = "Pause requested for active Goal RSI loop...".to_string();
+                }
             }
             KeyCode::Char('a') => {
                 if !pinned.status.can_approve() {
