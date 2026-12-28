@@ -121,6 +121,26 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             "Shell command that must exit 0 during Shadow A/B Eval · Enter save · Esc back",
             ACCENT_CYAN,
         ),
+        InputMode::NewGoalTitle => draw_text_input_modal(
+            frame,
+            app,
+            " New Goal-Driven RSI — Step 1/2: Title ",
+            "Goal title (e.g. 'Fix auth middleware tests') · Enter next · Esc cancel",
+            ACCENT_MAGENTA,
+        ),
+        InputMode::NewGoalVerifyCmd => draw_text_input_modal(
+            frame,
+            app,
+            " New Goal-Driven RSI — Step 2/2: Verify Command ",
+            "Deterministic verify command (e.g. cargo test --workspace) · Enter launch · Esc back",
+            ACCENT_MAGENTA,
+        ),
+        InputMode::GoalDecision => {
+            if let Some(pinned) = &app.pinned_goal_decision {
+                let area = centered_rect(72, 46, frame.area());
+                crate::goal_ui::draw_goal_decision_modal(frame, pinned, area);
+            }
+        }
         InputMode::Normal | InputMode::ChatInput => {}
     }
 }
@@ -229,6 +249,23 @@ fn draw_board_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .split(area);
         draw_projects_sidebar(frame, app, main_split[0]);
         main_split[1]
+    };
+
+    let board_area = if let Some(goal) = app.active_goal() {
+        let with_banner = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(10)])
+            .split(board_area);
+        crate::goal_ui::draw_goal_banner(
+            frame,
+            goal,
+            app.goal_live_phase.as_deref(),
+            app.spinner_frame(),
+            with_banner[0],
+        );
+        with_banner[1]
+    } else {
+        board_area
     };
 
     let vertical = Layout::default()

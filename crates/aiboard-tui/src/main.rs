@@ -1,6 +1,7 @@
 mod app;
 mod chat;
 mod clipboard;
+mod goal_ui;
 mod markdown;
 mod theme;
 mod ui;

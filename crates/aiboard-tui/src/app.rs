@@ -10,20 +10,25 @@ use std::time::Instant;
 
 use aiboard_core::guardrails::{GuardrailPolicy, validate_proposal_target};
 use aiboard_core::{
-    ChatMessage, ChatRole, DEFAULT_PROJECT_ID, EvalRun, EvalStatus, FailureTag, GoldenTask,
-    HarnessVersion, MemoryEdge, MemoryHub, MemoryNode, MemoryNodeKind, Project, ProposalCategory,
-    ProposalStatus, QuarantinePolicy, RsiMetricsSummary, RsiProposal, RunEvent, RunRecord,
-    RunStatus, SkillEntry, Task, TaskKind, TaskStatus, discover_skills,
+    ChatMessage, ChatRole, DEFAULT_PROJECT_ID, EvalRun, EvalStatus, FailureTag, Goal, GoalStatus,
+    GoldenTask, HarnessVersion, MemoryEdge, MemoryHub, MemoryNode, MemoryNodeKind, Project,
+    ProposalCategory, ProposalStatus, QuarantinePolicy, RsiMetricsSummary, RsiProposal, RunEvent,
+    RunRecord, RunStatus, SkillEntry, Task, TaskKind, TaskStatus, discover_skills,
     load_attachments_prompt_block, load_models_for_agent, load_skill_instructions, new_id,
     next_agent,
 };
-use aiboard_db::Database;
+use aiboard_db::{Database, GoalTransitionRequest};
 use aiboard_memory::{GraphMemory, record_proposal_to_memory, record_run_to_memory};
 use aiboard_rsi::eval::run_shadow_eval;
 use aiboard_rsi::harness::{approve_and_promote, init_harness, reject_proposal, rollback_harness};
+use aiboard_rsi::loop_engine::{
+    GoalControlFlags, GoalLoopEngine, GoalLoopEvent, approve_goal, transition_goal_human,
+};
 use aiboard_rsi::quarantine::evaluate_quarantine;
 use aiboard_rsi::retro::{build_unified_diff, run_retrospective_for_project};
-use aiboard_runner::{AgentCommandSpec, AgentRunner, PtyAgentRunner, RunRequest, classify_failure};
+use aiboard_runner::{
+    AgentCommandSpec, AgentRunner, PtyAgentRunner, RunRequest, SubprocessRunner, classify_failure,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -32,6 +37,7 @@ use crate::chat::{
     ChatDispatch, attachment_batch, dispatch_chat_input, execute_agent_actions, extend_attachments,
 };
 use crate::clipboard::{ClipboardPayload, extract_existing_paths, read_clipboard};
+use crate::goal_ui::PinnedGoalDecision;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -79,6 +85,9 @@ pub enum InputMode {
     NewProposalRule,
     NewGoldenTitle,
     NewGoldenPrompt,
+    NewGoalTitle,
+    NewGoalVerifyCmd,
+    GoalDecision,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +247,13 @@ pub enum ChatRunnerMessage {
     },
 }
 
+pub enum EvalRunnerMessage {
+    Finished {
+        proposal_title: String,
+        outcome: Result<EvalRun, String>,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardFocus {
     Board,
@@ -325,6 +341,10 @@ pub struct App {
     pub proposal_diff_scroll: u16,
     pub harness_versions: Vec<HarnessVersion>,
     pub golden_tasks: Vec<GoldenTask>,
+    pub goals: Vec<Goal>,
+    pub goal_live_phase: Option<String>,
+    pub pinned_goal_decision: Option<PinnedGoalDecision>,
+    pub pending_goal_title: String,
     pub selected_proposal_category_idx: usize,
     pub pending_proposal_category: ProposalCategory,
     pub pending_proposal_title: String,
@@ -364,6 +384,9 @@ pub struct App {
     cancel_flag: Option<Arc<AtomicBool>>,
     chat_rx: Option<Receiver<ChatRunnerMessage>>,
     chat_cancel_flag: Option<Arc<AtomicBool>>,
+    eval_rx: Option<Receiver<EvalRunnerMessage>>,
+    goal_rx: Option<Receiver<GoalLoopEvent>>,
+    goal_flags: Option<GoalControlFlags>,
 }
 
 impl App {
@@ -410,6 +433,10 @@ impl App {
             proposal_diff_scroll: 0,
             harness_versions: Vec::new(),
             golden_tasks: Vec::new(),
+            goals: Vec::new(),
+            goal_live_phase: None,
+            pinned_goal_decision: None,
+            pending_goal_title: String::new(),
             selected_proposal_category_idx: 0,
             pending_proposal_category: ProposalCategory::SkillUpdate,
             pending_proposal_title: String::new(),
@@ -449,6 +476,9 @@ impl App {
             cancel_flag: None,
             chat_rx: None,
             chat_cancel_flag: None,
+            eval_rx: None,
+            goal_rx: None,
+            goal_flags: None,
         };
         app.reload()?;
         Ok(app)
@@ -896,6 +926,7 @@ impl App {
         self.active_harness = self.db.active_harness_version()?;
         self.harness_versions = self.db.list_harness_versions()?;
         self.golden_tasks = self.db.list_golden_tasks()?;
+        self.goals = self.db.list_goals_for_project(&self.active_project_id)?;
 
         let col_len = self.tasks_in_col(self.selected_col).len();
         if col_len == 0 {
@@ -1010,8 +1041,25 @@ impl App {
         self.chat_rx.is_some()
     }
 
+    pub fn is_eval_running(&self) -> bool {
+        self.eval_rx.is_some()
+    }
+
+    pub fn is_goal_running(&self) -> bool {
+        self.goal_rx.is_some()
+    }
+
+    pub fn active_goal(&self) -> Option<&Goal> {
+        self.goals
+            .iter()
+            .find(|g| !g.status.is_terminal())
+            .or_else(|| self.goals.first())
+    }
+
     pub fn poll_runner(&mut self) {
         self.poll_chat_runner();
+        self.poll_eval_runner();
+        self.poll_goal_runner();
         let Some(rx) = self.running_rx.take() else {
             return;
         };
@@ -1271,6 +1319,18 @@ impl App {
             }
             InputMode::NewGoldenPrompt => {
                 self.handle_new_golden_prompt_key(key);
+                return;
+            }
+            InputMode::NewGoalTitle => {
+                self.handle_new_goal_title_key(key);
+                return;
+            }
+            InputMode::NewGoalVerifyCmd => {
+                self.handle_new_goal_verify_cmd_key(key);
+                return;
+            }
+            InputMode::GoalDecision => {
+                self.handle_goal_decision_key(key);
                 return;
             }
             InputMode::Normal => {}
@@ -1705,6 +1765,31 @@ impl App {
             KeyCode::Char('m') => self.open_model_picker(false),
             KeyCode::Char('S') => self.open_skill_picker(),
             KeyCode::Char('f') => self.open_attach_file_modal(false),
+            KeyCode::Char('G') => {
+                self.clear_input();
+                self.pending_goal_title.clear();
+                self.input_mode = InputMode::NewGoalTitle;
+                self.status_message =
+                    "New Goal-Driven RSI — Step 1/2: Enter goal title".to_string();
+            }
+            KeyCode::Char('p') => {
+                if let Some(flags) = &self.goal_flags {
+                    flags.pause.store(true, Ordering::Relaxed);
+                    self.status_message = "Pause requested for active Goal RSI loop...".to_string();
+                }
+            }
+            KeyCode::Char('V') => {
+                if let Some(goal) = self.active_goal().cloned() {
+                    self.pinned_goal_decision = Some(PinnedGoalDecision::from_goal(&goal));
+                    self.input_mode = InputMode::GoalDecision;
+                    self.status_message = format!(
+                        "Pinned Goal `{}` at v{} for human decision",
+                        goal.title, goal.state_version
+                    );
+                } else {
+                    self.status_message = "No Goal registered (press G to create one)".to_string();
+                }
+            }
             KeyCode::Char('d') | KeyCode::Delete => {
                 if let Some(title) = self.selected_task().map(|t| t.title.clone()) {
                     self.input_mode = InputMode::ConfirmDeleteTask;
@@ -2002,19 +2087,49 @@ impl App {
                 }
             }
             KeyCode::Char('e') => {
-                if let Some(prop) = self.selected_proposal().cloned() {
-                    match run_shadow_eval(&self.project_root, &mut self.db, &prop.id) {
-                        Ok(eval) => {
-                            self.status_message = format!(
-                                "Shadow Eval {}: A={:.0}% -> B={:.0}% ({} golden task(s))",
-                                eval.verdict.as_str(),
-                                eval.pass_rate_a * 100.0,
-                                eval.pass_rate_b * 100.0,
-                                eval.golden_count
-                            );
-                            self.reload_or_report();
+                if self.is_eval_running() {
+                    self.status_message =
+                        "Shadow Eval A/B is already running in background...".to_string();
+                } else if let Some(prop) = self.selected_proposal().cloned() {
+                    let project_root = self.project_root.clone();
+                    let db_path = project_root.join(".aiboard/aiboard.db");
+                    if db_path.is_file() {
+                        let prop_id = prop.id.clone();
+                        let prop_title = prop.title.clone();
+                        let (tx, rx) = mpsc::channel();
+                        self.eval_rx = Some(rx);
+                        self.status_message = format!(
+                            "Running Shadow Eval A/B for `{}` in background...",
+                            prop.title
+                        );
+                        thread::spawn(move || {
+                            let outcome = Database::open(&db_path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|mut bg_db| {
+                                    run_shadow_eval(&project_root, &mut bg_db, &prop_id)
+                                        .map_err(|e| e.to_string())
+                                });
+                            let _ = tx.send(EvalRunnerMessage::Finished {
+                                proposal_title: prop_title,
+                                outcome,
+                            });
+                        });
+                    } else {
+                        match run_shadow_eval(&self.project_root, &mut self.db, &prop.id) {
+                            Ok(eval) => {
+                                self.status_message = format!(
+                                    "Shadow Eval {}: A={:.0}% -> B={:.0}% ({} golden task(s))",
+                                    eval.verdict.as_str(),
+                                    eval.pass_rate_a * 100.0,
+                                    eval.pass_rate_b * 100.0,
+                                    eval.golden_count
+                                );
+                                self.reload_or_report();
+                            }
+                            Err(err) => {
+                                self.status_message = format!("Error: Shadow Eval failed — {err}");
+                            }
                         }
-                        Err(err) => self.status_message = format!("Shadow Eval error: {err}"),
                     }
                 }
             }
@@ -2237,6 +2352,309 @@ impl App {
             _ => {
                 self.edit_input_key(key);
             }
+        }
+    }
+
+    fn poll_eval_runner(&mut self) {
+        let Some(rx) = self.eval_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(EvalRunnerMessage::Finished {
+                proposal_title,
+                outcome,
+            }) => {
+                match outcome {
+                    Ok(eval) => {
+                        self.status_message = format!(
+                            "Shadow Eval `{proposal_title}` {}: A={:.0}% -> B={:.0}% ({} golden)",
+                            eval.verdict.as_str(),
+                            eval.pass_rate_a * 100.0,
+                            eval.pass_rate_b * 100.0,
+                            eval.golden_count
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Error: Shadow Eval failed — {err}");
+                    }
+                }
+                self.reload_or_report();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.eval_rx = Some(rx);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.status_message = "Error: Shadow Eval background thread disconnected".into();
+            }
+        }
+    }
+
+    fn poll_goal_runner(&mut self) {
+        let Some(rx) = self.goal_rx.take() else {
+            return;
+        };
+        let mut stopped = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                GoalLoopEvent::Started { worktree, .. } => {
+                    self.goal_live_phase = Some(format!("worktree {worktree}"));
+                }
+                GoalLoopEvent::Phase { phase, .. } => {
+                    self.goal_live_phase = Some(phase);
+                }
+                GoalLoopEvent::IterationVerified {
+                    iteration,
+                    passed,
+                    summary,
+                    ..
+                } => {
+                    self.goal_live_phase = Some(format!(
+                        "iter {iteration} {}",
+                        if passed { "PASS" } else { "FAIL" }
+                    ));
+                    self.status_message = summary;
+                    self.reload_or_report();
+                }
+                GoalLoopEvent::Stopped {
+                    status,
+                    reason,
+                    detail,
+                    ..
+                } => {
+                    stopped = true;
+                    self.goal_live_phase = None;
+                    self.goal_flags = None;
+                    self.status_message = format!(
+                        "Goal stopped: {} ({}) — {detail}",
+                        status.as_str(),
+                        reason.as_str()
+                    );
+                    self.reload_or_report();
+                }
+            }
+        }
+        if !stopped {
+            self.goal_rx = Some(rx);
+        }
+    }
+
+    fn spawn_goal_loop(&mut self, goal_id: String) {
+        if self.is_goal_running() {
+            self.status_message = "A Goal RSI loop is already running (press p to pause)".into();
+            return;
+        }
+        let project_root = self.project_root_for(&self.active_project_id);
+        let db_path = self.project_root.join(".aiboard/aiboard.db");
+        let flags = GoalControlFlags::default();
+        let bg_flags = flags.clone();
+        let (tx, rx) = mpsc::channel();
+        self.goal_rx = Some(rx);
+        self.goal_flags = Some(flags);
+        self.goal_live_phase = Some("Phase 0: starting".to_string());
+        self.status_message = format!("Started Goal RSI loop for `{goal_id}`...");
+
+        thread::spawn(move || {
+            let runner = SubprocessRunner;
+            let res = Database::open(&db_path)
+                .map_err(|e| e.to_string())
+                .and_then(|bg_db| {
+                    GoalLoopEngine::run_goal(
+                        &project_root,
+                        &bg_db,
+                        &goal_id,
+                        &runner,
+                        bg_flags,
+                        |ev| {
+                            let _ = tx.send(ev);
+                        },
+                    )
+                    .map_err(|e| e.to_string())
+                });
+            if let Err(err) = res {
+                let _ = tx.send(GoalLoopEvent::Stopped {
+                    goal_id,
+                    status: GoalStatus::Failed,
+                    reason: aiboard_core::LoopStopReason::BudgetError,
+                    detail: err,
+                });
+            }
+        });
+    }
+
+    fn handle_new_goal_title_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Cancelled new Goal".to_string();
+            }
+            KeyCode::Enter => {
+                let title = self.input_buffer.trim().to_string();
+                if title.is_empty() {
+                    self.status_message = "Error: Goal title cannot be empty".to_string();
+                    return;
+                }
+                self.pending_goal_title = title;
+                self.set_input("cargo test --offline --workspace".to_string());
+                self.input_mode = InputMode::NewGoalVerifyCmd;
+                self.status_message = "New Goal-Driven RSI — Step 2/2: Verify command".to_string();
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_new_goal_verify_cmd_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                let prev = self.pending_goal_title.clone();
+                self.set_input(prev);
+                self.input_mode = InputMode::NewGoalTitle;
+                self.status_message = "Back to Goal title".to_string();
+            }
+            KeyCode::Enter => {
+                let verify_cmd = self.input_buffer.trim().to_string();
+                if verify_cmd.is_empty() {
+                    self.status_message = "Error: Verify command cannot be empty".to_string();
+                    return;
+                }
+                let default_agent = self
+                    .db
+                    .get_project_default_agent(&self.active_project_id)
+                    .unwrap_or_else(|_| "agy".to_string());
+                let goal = Goal::new(
+                    self.active_project_id.clone(),
+                    self.pending_goal_title.clone(),
+                    self.pending_goal_title.clone(),
+                    verify_cmd,
+                    default_agent,
+                    String::new(),
+                );
+                match self.db.insert_goal(&goal) {
+                    Ok(()) => {
+                        self.status_message =
+                            format!("Created Goal `{}` ({})", goal.title, goal.id);
+                        self.reload_or_report();
+                        self.spawn_goal_loop(goal.id);
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Error: Failed to create Goal — {err}");
+                    }
+                }
+                self.clear_input();
+                self.pending_goal_title.clear();
+                self.input_mode = InputMode::Normal;
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_goal_decision_key(&mut self, key: KeyEvent) {
+        let Some(pinned) = self.pinned_goal_decision.clone() else {
+            self.input_mode = InputMode::Normal;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.pinned_goal_decision = None;
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Closed Goal decision modal".to_string();
+            }
+            KeyCode::Char('a') => {
+                if !pinned.status.can_approve() {
+                    self.status_message = format!(
+                        "Error: Cannot approve goal from status `{}`",
+                        pinned.status.as_str()
+                    );
+                    return;
+                }
+                let Some(tree_hash) = pinned.verified_tree_hash.as_deref() else {
+                    self.status_message =
+                        "Error: Missing verified_tree_hash for CAS approval".to_string();
+                    return;
+                };
+                match approve_goal(
+                    &self.db,
+                    &pinned.goal_id,
+                    pinned.state_version,
+                    tree_hash,
+                    "human",
+                    "Approved in TUI",
+                ) {
+                    Ok(updated) => {
+                        self.pinned_goal_decision = None;
+                        self.input_mode = InputMode::Normal;
+                        self.status_message = format!(
+                            "Approved Goal `{}` -> VerifiedComplete (v{})",
+                            updated.title, updated.state_version
+                        );
+                        self.reload_or_report();
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Error: Approval rejected — {err}");
+                    }
+                }
+            }
+            KeyCode::Char('r') => {
+                match transition_goal_human(
+                    &self.db,
+                    &GoalTransitionRequest {
+                        goal_id: &pinned.goal_id,
+                        expected_state_version: pinned.state_version,
+                        expected_tree_hash: None,
+                        new_status: GoalStatus::Active,
+                        bump_resume_epoch: true,
+                        actor: "human",
+                        action: "resume",
+                        detail: "Resumed in TUI",
+                    },
+                ) {
+                    Ok(updated) => {
+                        self.pinned_goal_decision = None;
+                        self.input_mode = InputMode::Normal;
+                        self.reload_or_report();
+                        self.spawn_goal_loop(updated.id);
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Error: Resume rejected — {err}");
+                    }
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(flags) = &self.goal_flags {
+                    flags.cancel.store(true, Ordering::Relaxed);
+                }
+                match transition_goal_human(
+                    &self.db,
+                    &GoalTransitionRequest {
+                        goal_id: &pinned.goal_id,
+                        expected_state_version: pinned.state_version,
+                        expected_tree_hash: None,
+                        new_status: GoalStatus::Cancelled,
+                        bump_resume_epoch: false,
+                        actor: "human",
+                        action: "cancel",
+                        detail: "Cancelled in TUI",
+                    },
+                ) {
+                    Ok(updated) => {
+                        self.pinned_goal_decision = None;
+                        self.input_mode = InputMode::Normal;
+                        self.status_message = format!(
+                            "Cancelled Goal `{}` (v{})",
+                            updated.title, updated.state_version
+                        );
+                        self.reload_or_report();
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Error: Cancel rejected — {err}");
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3084,6 +3502,46 @@ mod tests {
         app.handle_key(key(KeyCode::Char('h')));
         assert!(app.is_selected_task_running());
         assert_eq!(app.active_output_text(), "Live stream from running task");
+    }
+
+    #[test]
+    fn pinned_goal_decision_modal_rejects_stale_version_after_background_update() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut goal = Goal::new(
+            DEFAULT_PROJECT_ID,
+            "Ship auth",
+            "Auth tests pass",
+            "cargo test",
+            "agy",
+            "",
+        );
+        goal.status = GoalStatus::AwaitingFinalSignOff;
+        goal.verified_tree_hash = Some("tree-v1".to_string());
+        db.insert_goal(&goal).expect("insert");
+
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Open GoalDecision modal via `V` (pins state_version = 1, tree_hash = tree-v1)
+        app.handle_key(key(KeyCode::Char('V')));
+        assert_eq!(app.input_mode, InputMode::GoalDecision);
+        assert_eq!(
+            app.pinned_goal_decision.as_ref().map(|p| p.state_version),
+            Some(1)
+        );
+
+        // Simulate background state bump (ABA mutation)
+        assert!(app.db.acquire_goal_lease(&goal.id, "bg").expect("lease"));
+        goal.verified_tree_hash = Some("tree-v2".to_string());
+        assert!(app.db.update_goal_fenced(&goal, "bg").expect("bump"));
+
+        // Pressing `a` in modal MUST fail CAS and keep modal open
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.input_mode, InputMode::GoalDecision);
+        assert!(app.status_message.contains("Approval rejected"));
+        let persisted = app.db.get_goal(&goal.id).expect("get").expect("some");
+        assert_eq!(persisted.status, GoalStatus::AwaitingFinalSignOff);
     }
 
     #[test]
