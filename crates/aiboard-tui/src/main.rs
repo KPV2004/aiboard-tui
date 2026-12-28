@@ -42,6 +42,7 @@ use crate::app::{App, InputMode};
 #[derive(Debug, Parser)]
 #[command(
     name = "aiboard",
+    version,
     about = "AI Board TUI + Recursive Self-Improvement (RSI)"
 )]
 struct Cli {
