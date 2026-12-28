@@ -5,6 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 
+use crate::markdown::render_markdown;
 use crate::theme::{
     self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_MAGENTA, ACCENT_RED, BORDER_DANGER,
     BORDER_LIVE, BORDER_MUTED, SURFACE_MODAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
@@ -60,6 +61,99 @@ fn progress_bar(current: u32, max: u32, width: usize) -> String {
     format!("[{}{}]", "█".repeat(filled), "░".repeat(empty))
 }
 
+fn plain_status_summary(view: &GoalInspectorView<'_>) -> (String, String, ratatui::style::Color) {
+    if view.is_running {
+        let phase = view.live_phase.unwrap_or("Working...");
+        return (
+            format!(" {} RUNNING {} ", view.spinner, view.elapsed),
+            format!("{} {phase}", view.pulse),
+            BORDER_LIVE,
+        );
+    }
+    match view.goal.status {
+        GoalStatus::VerifiedComplete => (
+            " ✓ DONE & MERGED ".to_string(),
+            "All checks passed and changes were merged into your main project. Press [Esc] to close."
+                .to_string(),
+            ACCENT_GREEN,
+        ),
+        GoalStatus::AwaitingFinalSignOff => (
+            " ✓ READY TO APPROVE ".to_string(),
+            "Verification PASSED! Review the report & files below, then press [a] Approve & Merge."
+                .to_string(),
+            ACCENT_GREEN,
+        ),
+        GoalStatus::AwaitingClarification => (
+            " ? NEEDS YOUR INPUT ".to_string(),
+            view.goal
+                .pending_question
+                .clone()
+                .unwrap_or_else(|| "Agent paused and needs your input.".to_string()),
+            ACCENT_AMBER,
+        ),
+        GoalStatus::PausedUser => (
+            " ⏸ PAUSED ".to_string(),
+            "Paused by you. Press [r] to continue from where it stopped.".to_string(),
+            ACCENT_AMBER,
+        ),
+        GoalStatus::PausedBudget => (
+            " ⏸ LIMIT REACHED ".to_string(),
+            "Reached iteration/time limit. Press [r] to give it a fresh round of iterations."
+                .to_string(),
+            ACCENT_AMBER,
+        ),
+        GoalStatus::PausedStuck => (
+            " ⏸ NEEDS ATTENTION ".to_string(),
+            format!(
+                "Loop paused ({}). Check the output on the right, then press [r] to retry.",
+                view.goal.stop_reason.as_deref().unwrap_or("stuck")
+            ),
+            ACCENT_AMBER,
+        ),
+        GoalStatus::Failed => (
+            " ✖ FAILED ".to_string(),
+            format!(
+                "Goal stopped with error ({}). Review the output on the right.",
+                view.goal.stop_reason.as_deref().unwrap_or("failed")
+            ),
+            ACCENT_RED,
+        ),
+        GoalStatus::Cancelled => (
+            " ✖ CANCELLED ".to_string(),
+            "Goal was cancelled and its worktree was reverted cleanly.".to_string(),
+            TEXT_MUTED,
+        ),
+        GoalStatus::Pending | GoalStatus::Active => (
+            " ○ READY TO START ".to_string(),
+            "Press [r] Start to launch the autonomous RSI loop in an isolated worktree."
+                .to_string(),
+            ACCENT_MAGENTA,
+        ),
+    }
+}
+
+/// Strips verbose `file:///...` link targets from markdown text so agent reports read cleanly in TUI.
+fn simplify_file_links(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find("](file://") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        if let Some(close) = after.find(')') {
+            // Remove leading `[` right before the label if present
+            if let Some(label_start) = out.rfind('[') {
+                out.remove(label_start);
+            }
+            rest = &after[close + 1..];
+        } else {
+            out.push_str("](");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn draw_goal_banner(
     frame: &mut Frame<'_>,
     goal: &Goal,
@@ -71,35 +165,40 @@ pub fn draw_goal_banner(
 ) {
     let (badge_text, badge_bg, hint) = match goal.status {
         GoalStatus::Active => (
-            format!(" {spinner} GOAL RSI "),
+            format!(" {spinner} GOAL RUNNING "),
             BORDER_LIVE,
             "[V] Watch Live · [p] Pause",
         ),
         GoalStatus::AwaitingFinalSignOff => (
-            " ✓ GOAL READY ".to_string(),
+            " ✓ READY TO APPROVE ".to_string(),
             ACCENT_GREEN,
             "[V] Review & Approve",
         ),
+        GoalStatus::VerifiedComplete => (
+            " ✓ DONE & MERGED ".to_string(),
+            ACCENT_GREEN,
+            "[V] Summary · [G] New Goal",
+        ),
         GoalStatus::AwaitingClarification => (
-            " ? GOAL ASKS ".to_string(),
+            " ? NEEDS INPUT ".to_string(),
             ACCENT_AMBER,
             "[V] View Question",
         ),
         GoalStatus::PausedStuck | GoalStatus::PausedBudget | GoalStatus::PausedUser => (
-            format!(" ⏸ {} ", goal.status.as_str().to_uppercase()),
+            " ⏸ GOAL PAUSED ".to_string(),
             ACCENT_AMBER,
             "[V] Inspect / Resume",
         ),
         GoalStatus::Failed => (" ✖ GOAL FAILED ".to_string(), BORDER_DANGER, "[V] Inspect"),
-        _ => (
-            format!(" ◆ {} ", goal.status.as_str().to_uppercase()),
+        GoalStatus::Cancelled => (" ✖ CANCELLED ".to_string(), TEXT_MUTED, "[G] New Goal"),
+        GoalStatus::Pending => (
+            " ○ GOAL QUEUED ".to_string(),
             ACCENT_MAGENTA,
-            "[V] Open Inspector",
+            "[V] Start Goal",
         ),
     };
 
     let bar = progress_bar(goal.current_iteration, goal.budget.max_iterations, 8);
-    let phase_text = live_phase.unwrap_or(goal.stop_reason.as_deref().unwrap_or("ready"));
     let mut spans = vec![
         Span::styled(
             badge_text,
@@ -124,15 +223,14 @@ pub fn draw_goal_banner(
         ),
     ];
     if goal.status == GoalStatus::Active {
+        let phase = live_phase.unwrap_or("working");
         spans.push(Span::styled(
-            format!("{pulse} {elapsed} "),
+            format!("{pulse} {elapsed} · {phase} · "),
             Style::default().fg(BORDER_LIVE),
         ));
+    } else {
+        spans.push(Span::styled("· ", Style::default().fg(TEXT_MUTED)));
     }
-    spans.push(Span::styled(
-        format!("· {phase_text} · "),
-        Style::default().fg(TEXT_SECONDARY),
-    ));
     spans.push(Span::styled(
         hint,
         Style::default()
@@ -145,27 +243,9 @@ pub fn draw_goal_banner(
 pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView<'_>, area: Rect) {
     frame.render_widget(Clear, area);
 
-    let accent = if view.is_running {
-        BORDER_LIVE
-    } else {
-        match view.goal.status {
-            GoalStatus::AwaitingFinalSignOff | GoalStatus::VerifiedComplete => ACCENT_GREEN,
-            GoalStatus::AwaitingClarification
-            | GoalStatus::PausedUser
-            | GoalStatus::PausedBudget
-            | GoalStatus::PausedStuck => ACCENT_AMBER,
-            GoalStatus::Failed => ACCENT_RED,
-            _ => ACCENT_MAGENTA,
-        }
-    };
+    let (status_pill, plain_msg, accent) = plain_status_summary(view);
 
-    let outer = theme::modal_block(
-        format!(
-            " Goal-Driven RSI Live Inspector — {} (Pinned v{}) ",
-            view.goal.title, view.pinned.state_version
-        ),
-        accent,
-    );
+    let outer = theme::modal_block(format!(" Goal Inspector — {} ", view.goal.title), accent);
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
@@ -178,27 +258,12 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
         ])
         .split(inner);
 
-    // 1. Top Status & Progress Summary
+    // 1. Clean Top Status Banner (plain-English guidance first, minimal jargon)
     let bar = progress_bar(
         view.goal.current_iteration,
         view.goal.budget.max_iterations,
-        12,
+        10,
     );
-    let short_hash = view
-        .pinned
-        .verified_tree_hash
-        .as_deref()
-        .map(|h| &h[..h.len().min(12)])
-        .unwrap_or("none");
-    let phase_label = view
-        .live_phase
-        .or(view.goal.stop_reason.as_deref())
-        .unwrap_or("idle");
-    let status_pill = if view.is_running {
-        format!(" {} RUNNING {} ", view.spinner, view.elapsed)
-    } else {
-        format!(" {} ", view.goal.status.as_str().to_uppercase())
-    };
     let header_lines = vec![
         Line::from(vec![
             Span::styled(
@@ -211,7 +276,7 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
             Span::raw("  "),
             Span::styled(
                 format!(
-                    "{bar} Iter {}/{}",
+                    "{bar} Round {}/{}",
                     view.goal.current_iteration, view.goal.budget.max_iterations
                 ),
                 Style::default()
@@ -220,61 +285,51 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
             ),
             Span::styled(
                 format!(
-                    "  ·  Epoch {}  ·  Tree: {short_hash}",
-                    view.goal.resume_epoch
+                    "  ·  Agent: {}{}",
+                    view.goal.agent,
+                    if view.goal.model.is_empty() {
+                        String::new()
+                    } else {
+                        format!(":{}", view.goal.model)
+                    }
                 ),
                 Style::default().fg(TEXT_MUTED),
             ),
         ]),
-        Line::from(vec![
-            Span::styled(
-                if view.is_running {
-                    format!("{} ", view.pulse)
-                } else {
-                    "▸ ".to_string()
-                },
-                Style::default().fg(accent),
-            ),
-            Span::styled("Now: ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(
-                phase_label,
-                Style::default()
-                    .fg(TEXT_PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("  ·  Verify: `{}`", view.goal.verify_cmd),
-                Style::default().fg(TEXT_SECONDARY),
-            ),
-        ]),
+        Line::from(Span::styled(
+            plain_msg,
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        )),
     ];
     let header_box = Paragraph::new(header_lines).block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(BORDER_MUTED))
+            .border_style(Style::default().fg(accent))
             .padding(Padding::horizontal(1)),
     );
     frame.render_widget(header_box, rows[0]);
 
-    // 2. Middle Split: Left = Timeline + Changed Files, Right = Live Worker Stream
+    // 2. Middle Split: Left = Steps History + Files, Right = Readable Agent Report / Live Output
     let mid = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
         .split(rows[1]);
 
     let left_split = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(mid[0]);
 
     let mut timeline_lines = Vec::new();
     if view.verifications.is_empty() {
         timeline_lines.push(Line::from(Span::styled(
             if view.is_running {
-                "Waiting for Phase 0 baseline verification..."
+                "Running baseline check..."
             } else {
-                "No iterations run yet. Press [r] to start the RSI loop."
+                "No rounds run yet. Press [r] to start."
             },
             Style::default().fg(TEXT_MUTED),
         )));
@@ -285,9 +340,14 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
             } else {
                 ("✖ FAIL", ACCENT_RED)
             };
+            let label = if v.iteration_index == 0 {
+                "Baseline".to_string()
+            } else {
+                format!("Round {} ", v.iteration_index)
+            };
             timeline_lines.push(Line::from(vec![
                 Span::styled(
-                    format!("Iter {:<2} ", v.iteration_index),
+                    format!("{label} "),
                     Style::default()
                         .fg(ACCENT_CYAN)
                         .add_modifier(Modifier::BOLD),
@@ -297,24 +357,17 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
                     Style::default().fg(color).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("({}ms) ", v.duration_ms),
+                    format!("({:.1}s)", v.duration_ms as f64 / 1000.0),
                     Style::default().fg(TEXT_MUTED),
                 ),
             ]));
-            timeline_lines.push(Line::from(Span::styled(
-                format!("  {}", v.summary),
-                Style::default().fg(TEXT_SECONDARY),
-            )));
+            if !v.verify_passed {
+                timeline_lines.push(Line::from(Span::styled(
+                    format!("  {}", v.summary),
+                    Style::default().fg(ACCENT_RED),
+                )));
+            }
         }
-    }
-    if let Some(q) = &view.goal.pending_question {
-        timeline_lines.push(Line::from(""));
-        timeline_lines.push(Line::from(Span::styled(
-            format!("? Question: {q}"),
-            Style::default()
-                .fg(ACCENT_AMBER)
-                .add_modifier(Modifier::BOLD),
-        )));
     }
     let timeline_box = Paragraph::new(timeline_lines)
         .wrap(Wrap { trim: false })
@@ -324,54 +377,75 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(BORDER_MUTED))
                 .padding(Padding::horizontal(1))
-                .title(format!(
-                    " Iteration Timeline ({}) ",
-                    view.verifications.len()
-                )),
+                .title(format!(" Check History ({}) ", view.verifications.len())),
         );
     frame.render_widget(timeline_box, left_split[0]);
 
-    let diff_text = if view.worktree_diff.trim().is_empty() {
-        "(No file changes in worktree yet)"
+    let files_lines: Vec<Line<'_>> = if view.goal.status == GoalStatus::VerifiedComplete
+        && view.worktree_diff.trim().is_empty()
+    {
+        vec![
+            Line::from(Span::styled(
+                "✓ Merged into your main project!",
+                Style::default()
+                    .fg(ACCENT_GREEN)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "Temporary worktree has been cleaned up.",
+                Style::default().fg(TEXT_MUTED),
+            )),
+        ]
+    } else if view.worktree_diff.trim().is_empty() {
+        vec![Line::from(Span::styled(
+            if view.is_running {
+                "Waiting for agent to edit files..."
+            } else {
+                "(No file changes yet)"
+            },
+            Style::default().fg(TEXT_MUTED),
+        ))]
     } else {
         view.worktree_diff
+            .lines()
+            .map(|l| {
+                let color = if l.starts_with(" M") || l.starts_with("M ") {
+                    ACCENT_AMBER
+                } else if l.starts_with("??") || l.starts_with("A ") {
+                    ACCENT_GREEN
+                } else if l.starts_with(" D") || l.starts_with("D ") {
+                    ACCENT_RED
+                } else {
+                    TEXT_SECONDARY
+                };
+                Line::from(Span::styled(l.to_string(), Style::default().fg(color)))
+            })
+            .collect()
     };
-    let diff_lines: Vec<Line<'_>> = diff_text
-        .lines()
-        .map(|l| {
-            let color = if l.starts_with(" M") || l.starts_with("M ") {
-                ACCENT_AMBER
-            } else if l.starts_with("??") || l.starts_with("A ") {
-                ACCENT_GREEN
-            } else if l.starts_with(" D") || l.starts_with("D ") {
-                ACCENT_RED
-            } else {
-                TEXT_SECONDARY
-            };
-            Line::from(Span::styled(l.to_string(), Style::default().fg(color)))
-        })
-        .collect();
-    let files_box = Paragraph::new(diff_lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(BORDER_MUTED))
-            .padding(Padding::horizontal(1))
-            .title(" Changed Files in Worktree "),
-    );
+    let files_box = Paragraph::new(files_lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER_MUTED))
+                .padding(Padding::horizontal(1))
+                .title(" Files Changed "),
+        );
     frame.render_widget(files_box, left_split[1]);
 
-    // Right: Live Worker Output Stream
-    let stream_lines: Vec<Line<'_>> = if view.live_output.trim().is_empty() {
+    // Right: Clean Markdown-rendered Agent Report / Live Output
+    let right_width = usize::from(mid[1].width.saturating_sub(4)).max(24);
+    let stream_lines: Vec<Line<'static>> = if view.live_output.trim().is_empty() {
         vec![
             Line::from(Span::styled(
                 if view.is_running {
                     format!(
-                        "{} {} Worker is thinking / running tools...",
+                        "{} {} Agent is working on your Goal...",
                         view.spinner, view.pulse
                     )
                 } else {
-                    "Worker output stream will appear here live during execution.".to_string()
+                    "Agent report and live output will appear here.".to_string()
                 },
                 Style::default().fg(if view.is_running {
                     ACCENT_CYAN
@@ -381,28 +455,13 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
             )),
             Line::from(""),
             Line::from(Span::styled(
-                format!("Objective: {}", view.goal.objective),
+                format!("Goal: {}", view.goal.objective),
                 Style::default().fg(TEXT_SECONDARY),
             )),
         ]
     } else {
-        view.live_output
-            .lines()
-            .map(|l| {
-                let style = if l.starts_with("[Phase") || l.starts_with("=== ") {
-                    Style::default()
-                        .fg(ACCENT_CYAN)
-                        .add_modifier(Modifier::BOLD)
-                } else if l.contains("FAIL") || l.to_ascii_lowercase().starts_with("error") {
-                    Style::default().fg(ACCENT_RED)
-                } else if l.contains("PASS") {
-                    Style::default().fg(ACCENT_GREEN)
-                } else {
-                    Style::default().fg(TEXT_PRIMARY)
-                };
-                Line::from(Span::styled(l.to_string(), style))
-            })
-            .collect()
+        let cleaned = simplify_file_links(view.live_output);
+        render_markdown(&cleaned, right_width)
     };
     let stream_box = Paragraph::new(stream_lines)
         .wrap(Wrap { trim: false })
@@ -417,22 +476,12 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
                     BORDER_MUTED
                 }))
                 .padding(Padding::horizontal(1))
-                .title(" Live Worker Output (j/k scroll) "),
+                .title(" Agent Output & Summary (j/k scroll) "),
         );
     frame.render_widget(stream_box, mid[1]);
 
-    // 3. Bottom Action Bar
+    // 3. Context-Aware Bottom Action Bar (only show relevant actions!)
     let mut actions = Vec::new();
-    if view.pinned.status.can_approve() {
-        actions.push(Span::styled(
-            " [a] Approve ",
-            Style::default()
-                .fg(SURFACE_MODAL)
-                .bg(ACCENT_GREEN)
-                .add_modifier(Modifier::BOLD),
-        ));
-        actions.push(Span::raw("  "));
-    }
     if view.is_running {
         actions.push(Span::styled(
             " [p] Pause ",
@@ -442,6 +491,50 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
                 .add_modifier(Modifier::BOLD),
         ));
         actions.push(Span::raw("  "));
+        actions.push(Span::styled(
+            " [x] Cancel ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_RED)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if view.pinned.status.can_approve() {
+        actions.push(Span::styled(
+            " [a] Approve & Merge ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_GREEN)
+                .add_modifier(Modifier::BOLD),
+        ));
+        actions.push(Span::raw("  "));
+        actions.push(Span::styled(
+            " [r] Request Changes ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        ));
+        actions.push(Span::raw("  "));
+        actions.push(Span::styled(
+            " [x] Cancel ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_RED)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if view.goal.status == GoalStatus::VerifiedComplete {
+        actions.push(Span::styled(
+            " [Esc] Done — Close ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_GREEN)
+                .add_modifier(Modifier::BOLD),
+        ));
+        actions.push(Span::raw("  "));
+        actions.push(Span::styled(
+            " [r] Run Another Round ",
+            Style::default().fg(TEXT_SECONDARY),
+        ));
     } else {
         actions.push(Span::styled(
             " [r] Start / Resume ",
@@ -451,16 +544,16 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
                 .add_modifier(Modifier::BOLD),
         ));
         actions.push(Span::raw("  "));
+        actions.push(Span::styled(
+            " [x] Cancel ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_RED)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
     actions.push(Span::styled(
-        " [x] Cancel ",
-        Style::default()
-            .fg(SURFACE_MODAL)
-            .bg(ACCENT_RED)
-            .add_modifier(Modifier::BOLD),
-    ));
-    actions.push(Span::styled(
-        "   [j/k/PgUp/PgDn] Scroll   [Esc] Close",
+        "   [j/k] Scroll   [Esc] Close",
         Style::default().fg(TEXT_MUTED),
     ));
     frame.render_widget(Paragraph::new(Line::from(actions)), rows[2]);
