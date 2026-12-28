@@ -160,10 +160,26 @@ pub fn load_attachments_prompt_block(project_root: &Path, attachments: &[String]
                     ));
                 }
                 None => {
-                    out.push_str(&format!(
-                        "- `{raw}` (binary or non-UTF8 file at `{}`)\n",
-                        full_path.display()
-                    ));
+                    let ext = full_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_default();
+                    let is_image = matches!(
+                        ext.as_str(),
+                        "png" | "jpg" | "jpeg" | "webp" | "gif" | "heic" | "heif"
+                    );
+                    if is_image {
+                        out.push_str(&format!(
+                            "- IMAGE FILE ATTACHED: `{}` — inspect this image directly with your file/image reading tool before answering.\n",
+                            full_path.display()
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "- `{raw}` (binary or non-UTF8 file at `{}`)\n",
+                            full_path.display()
+                        ));
+                    }
                 }
             }
         } else {

@@ -115,6 +115,73 @@ pub fn render_markdown(input: &str, max_width: usize) -> Vec<Line<'static>> {
     out
 }
 
+#[derive(Default)]
+pub struct OutputLayout {
+    source: String,
+    width: usize,
+    lines: Vec<Line<'static>>,
+}
+
+impl OutputLayout {
+    pub fn rows(&mut self, source: &str, width: usize) -> &[Line<'static>] {
+        if self.width != width || self.source != source {
+            self.source.clear();
+            self.source.push_str(source);
+            self.width = width;
+            self.lines.clear();
+            for line in render_markdown(source, width) {
+                if line.width() <= width {
+                    self.lines.push(line);
+                } else {
+                    wrap_output_line(&line, width, &mut self.lines);
+                }
+            }
+        }
+        &self.lines
+    }
+}
+
+fn wrap_output_line(line: &Line<'_>, width: usize, rows: &mut Vec<Line<'static>>) {
+    let mut row = Vec::new();
+    let mut used = 0;
+    let mut word_break = None;
+
+    for grapheme in line.styled_graphemes(Style::default()) {
+        let span = Span::styled(grapheme.symbol, grapheme.style);
+        let size = span.width();
+        if used + size > width && !row.is_empty() {
+            let wrap_at = word_break.unwrap_or(row.len());
+            let remainder = row.split_off(wrap_at);
+            push_output_row(rows, row);
+            row = remainder;
+            used = row.iter().map(Span::width).sum();
+            word_break = None;
+            if used + size > width && !row.is_empty() {
+                push_output_row(rows, std::mem::take(&mut row));
+                used = 0;
+            }
+        }
+        row.push(span);
+        used += size;
+        if grapheme.symbol.chars().all(char::is_whitespace) {
+            word_break = Some(row.len());
+        }
+    }
+    push_output_row(rows, row);
+}
+
+fn push_output_row(rows: &mut Vec<Line<'static>>, spans: Vec<Span<'_>>) {
+    let mut merged: Vec<Span<'static>> = Vec::new();
+    for span in spans {
+        if let Some(last) = merged.last_mut().filter(|last| last.style == span.style) {
+            last.content.to_mut().push_str(&span.content);
+        } else {
+            merged.push(Span::styled(span.content.into_owned(), span.style));
+        }
+    }
+    rows.push(Line::from(merged));
+}
+
 fn is_table_row(trimmed: &str) -> bool {
     trimmed.starts_with('|') && trimmed.matches('|').count() >= 2
 }

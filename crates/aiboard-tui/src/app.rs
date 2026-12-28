@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -269,6 +270,7 @@ pub struct App {
     pub memory_detail_scroll: u16,
     pub chat_messages: Vec<ChatMessage>,
     pub chat_streaming: String,
+    pub chat_scroll: Option<u16>,
     pub chat_draft: String,
     pub chat_draft_cursor: usize,
     pub chat_attachments: Vec<String>,
@@ -278,7 +280,10 @@ pub struct App {
     pub active_harness: Option<HarnessVersion>,
     pub live_output: String,
     pub selected_task_output: String,
-    pub output_scroll: u16,
+    pub output_scroll: usize,
+    pub output_layout: RefCell<crate::markdown::OutputLayout>,
+    pub output_last_scroll: Cell<usize>,
+    pub output_follow_tail: bool,
     pub tick_count: u64,
     pub running_started: Option<Instant>,
     pub status_message: String,
@@ -340,6 +345,7 @@ impl App {
             memory_detail_scroll: 0,
             chat_messages: Vec::new(),
             chat_streaming: String::new(),
+            chat_scroll: None,
             chat_draft: String::new(),
             chat_draft_cursor: 0,
             chat_attachments: Vec::new(),
@@ -350,6 +356,9 @@ impl App {
             live_output: String::new(),
             selected_task_output: String::new(),
             output_scroll: 0,
+            output_layout: RefCell::default(),
+            output_last_scroll: Cell::default(),
+            output_follow_tail: false,
             tick_count: 0,
             running_started: None,
             status_message: init_status,
@@ -1295,30 +1304,36 @@ impl App {
     }
 
     fn handle_view_output_key(&mut self, key: KeyEvent) {
-        let total_lines =
-            u16::try_from(self.active_output_text().lines().count()).unwrap_or(u16::MAX);
+        let last_scroll = self.output_last_scroll.get();
+        if self.output_follow_tail {
+            self.output_scroll = last_scroll;
+        }
+        self.output_scroll = self.output_scroll.min(last_scroll);
         match key.code {
             KeyCode::Char('a') if key.modifiers.is_empty() => self.approve_selected_task(),
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') => {
                 self.input_mode = InputMode::Normal;
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                self.output_scroll = self.output_scroll.saturating_add(1).min(total_lines);
+                self.output_scroll = self.output_scroll.saturating_add(1).min(last_scroll);
             }
             KeyCode::Char('k') | KeyCode::Up => {
+                self.output_follow_tail = false;
                 self.output_scroll = self.output_scroll.saturating_sub(1);
             }
             KeyCode::PageDown => {
-                self.output_scroll = self.output_scroll.saturating_add(12).min(total_lines);
+                self.output_scroll = self.output_scroll.saturating_add(12).min(last_scroll);
             }
             KeyCode::PageUp => {
+                self.output_follow_tail = false;
                 self.output_scroll = self.output_scroll.saturating_sub(12);
             }
             KeyCode::Char('g') => {
+                self.output_follow_tail = false;
                 self.output_scroll = 0;
             }
             KeyCode::Char('G') => {
-                self.output_scroll = total_lines.saturating_sub(10);
+                self.output_follow_tail = true;
             }
             _ => {}
         }
@@ -1468,8 +1483,8 @@ impl App {
                 }
             }
             KeyCode::Enter | KeyCode::Char('o') => {
-                let lines = u16::try_from(self.active_output_text().lines().count()).unwrap_or(0);
-                self.output_scroll = lines.saturating_sub(15);
+                self.output_scroll = 0;
+                self.output_follow_tail = true;
                 self.input_mode = if self.is_running() {
                     InputMode::ViewLiveOutput
                 } else {
@@ -1809,6 +1824,29 @@ impl App {
     fn handle_chat_tab_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('i') | KeyCode::Enter => self.enter_chat_input(),
+            KeyCode::Char('j') | KeyCode::Down => {
+                let next = self.chat_scroll.unwrap_or(0).saturating_add(2);
+                self.chat_scroll = Some(next);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let cur = self.chat_scroll.unwrap_or(u16::MAX / 2);
+                self.chat_scroll = Some(cur.saturating_sub(2));
+            }
+            KeyCode::PageDown => {
+                let next = self.chat_scroll.unwrap_or(0).saturating_add(12);
+                self.chat_scroll = Some(next);
+            }
+            KeyCode::PageUp => {
+                let cur = self.chat_scroll.unwrap_or(u16::MAX / 2);
+                self.chat_scroll = Some(cur.saturating_sub(12));
+            }
+            KeyCode::Char('g') => {
+                self.chat_scroll = Some(0);
+            }
+            KeyCode::Char('G') => {
+                self.chat_scroll = None;
+                self.status_message = "Chat auto-follow bottom enabled".to_string();
+            }
             KeyCode::Char('A') => {
                 self.chat_agent = next_agent(&self.chat_agent).to_string();
                 self.chat_model.clear();
@@ -1893,6 +1931,7 @@ impl App {
     }
 
     fn submit_chat_message(&mut self, text: &str) {
+        self.chat_scroll = None;
         let project_id = self.active_project_id.clone();
         if let Err(err) = self
             .db

@@ -21,7 +21,9 @@ use aiboard_rsi::retro::run_retrospective;
 use aiboard_runner::traces::import_adlc_traces;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -29,7 +31,7 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use crate::app::App;
+use crate::app::{App, InputMode};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -293,7 +295,22 @@ fn run_event_loop(
 
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press
+                        || (key.kind == KeyEventKind::Repeat
+                            && matches!(
+                                app.input_mode,
+                                InputMode::ViewOutput | InputMode::ViewLiveOutput
+                            )
+                            && matches!(
+                                key.code,
+                                KeyCode::Up
+                                    | KeyCode::Down
+                                    | KeyCode::PageUp
+                                    | KeyCode::PageDown
+                                    | KeyCode::Char('k' | 'j')
+                            )) =>
+                {
                     app.handle_key(key);
                 }
                 Event::Paste(text) => {

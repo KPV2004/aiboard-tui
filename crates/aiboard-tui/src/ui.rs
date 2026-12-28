@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use aiboard_core::{ChatRole, EvalStatus, ProposalStatus, TaskKind, TaskStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -331,19 +333,36 @@ fn draw_board_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         frame.render_widget(list, cols[idx]);
     }
 
-    draw_output_preview(frame, app, vertical[1]);
+    if !matches!(
+        app.input_mode,
+        InputMode::ViewOutput | InputMode::ViewLiveOutput
+    ) {
+        draw_output_preview(frame, app, vertical[1]);
+    }
+}
+
+/// Estimates total visual rows after wrapping `lines` into `width` terminal columns.
+fn visual_line_count(lines: &[Line<'_>], width: usize) -> usize {
+    let w = width.max(1);
+    lines
+        .iter()
+        .map(|line| {
+            let line_w = line.width();
+            if line_w == 0 { 1 } else { line_w.div_ceil(w) }
+        })
+        .sum()
 }
 
 fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let raw_output = app.active_output_text();
     let detail_text = if !raw_output.is_empty() {
-        raw_output.to_string()
+        Cow::Borrowed(raw_output)
     } else if app.is_running() {
-        format!(
+        Cow::Owned(format!(
             "{} Agent is working... ({})\nStreaming output will appear here as soon as the first chunk arrives.",
             app.spinner_frame(),
             app.elapsed_label()
-        )
+        ))
     } else if let Some(task) = app.selected_task() {
         let model_label = if task.model.is_empty() {
             "default"
@@ -360,7 +379,7 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
         } else {
             App::format_attachment_chips(&task.attachments, 3)
         };
-        format!(
+        Cow::Owned(format!(
             "### {}\n- **Agent:** `{}`  ·  **Model:** `{}`  ·  **Skill:** `{}`  ·  **Role:** `{}`\n- **Files:** `{}`\n{}",
             task.title,
             task.assigned_agent,
@@ -369,16 +388,19 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
             task.role,
             files_label,
             task.description
-        )
+        ))
     } else {
-        "Press `n` to create a task, `P` for New Project, `s` to focus Projects Sidebar, or `?` for all shortcuts.".to_string()
+        Cow::Borrowed(
+            "Press `n` to create a task, `P` for New Project, `s` to focus Projects Sidebar, or `?` for all shortcuts.",
+        )
     };
 
-    let inner_width = usize::from(area.width.saturating_sub(4)).max(24);
-    let rendered_lines = render_markdown(&detail_text, inner_width);
+    let inner_width = usize::from(area.width.saturating_sub(4)).max(1);
+    let mut layout = app.output_layout.borrow_mut();
+    let rendered_lines = layout.rows(&detail_text, inner_width);
     let line_count = rendered_lines.len();
     let inner_height = usize::from(area.height.saturating_sub(2)).max(1);
-    let auto_scroll = u16::try_from(line_count.saturating_sub(inner_height)).unwrap_or(u16::MAX);
+    let auto_scroll = line_count.saturating_sub(inner_height);
 
     let (title_line, border_color) = if app.is_running() {
         (
@@ -419,18 +441,15 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
         )
     };
 
-    let output = Paragraph::new(rendered_lines)
-        .wrap(Wrap { trim: false })
-        .scroll((auto_scroll, 0))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(border_color))
-                .style(Style::default().fg(TEXT_PRIMARY))
-                .padding(Padding::horizontal(1))
-                .title(title_line),
-        );
+    let output = Paragraph::new(rendered_lines[auto_scroll..].to_vec()).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border_color))
+            .style(Style::default().fg(TEXT_PRIMARY))
+            .padding(Padding::horizontal(1))
+            .title(title_line),
+    );
     frame.render_widget(output, area);
 }
 
@@ -907,20 +926,30 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
     }
 
+    let total_visual = visual_line_count(&lines, inner_width);
     let inner_height = usize::from(vertical[0].height.saturating_sub(2)).max(1);
-    let auto_scroll = u16::try_from(lines.len().saturating_sub(inner_height)).unwrap_or(u16::MAX);
+    let max_scroll = u16::try_from(total_visual.saturating_sub(inner_height)).unwrap_or(u16::MAX);
+    let scroll_y = match app.chat_scroll {
+        Some(offset) => offset.min(max_scroll),
+        None => max_scroll,
+    };
     let chat_agent_label = if app.chat_model.is_empty() {
         app.chat_agent.clone()
     } else {
         format!("{}:{}", app.chat_agent, app.chat_model)
     };
+    let scroll_hint = if app.chat_scroll.is_some() {
+        "SCROLL (G bottom)"
+    } else if app.is_chat_running() {
+        "LIVE"
+    } else {
+        "j/k scroll"
+    };
     let transcript = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
-        .scroll((auto_scroll, 0))
+        .scroll((scroll_y, 0))
         .block(theme::panel_block(
-            format!(
-                " Project Control Chat · Agent: {chat_agent_label} (A agent · m model · i/Enter type) "
-            ),
+            format!(" Project Control Chat · Agent: {chat_agent_label} · {scroll_hint} "),
             app.input_mode != InputMode::ChatInput,
         ));
     frame.render_widget(transcript, vertical[0]);
@@ -981,7 +1010,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Span::raw(" "),
             Span::styled(app.status_message.as_str(), Style::default().fg(ACCENT_RED)),
         ])
-    } else if app.is_running() {
+    } else if app.is_running() || app.is_chat_running() {
         Line::from(vec![
             Span::styled(
                 format!(" {} ", app.spinner_frame()),
@@ -1040,11 +1069,11 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ],
         ActiveTab::Chat => &[
             ("i/Enter", "Type"),
+            ("j/k/G", "Scroll"),
             ("Ctrl+V", "Paste Img/File"),
-            ("f", "Attach File"),
-            ("A", "Agent"),
-            ("m", "Model"),
-            ("1-5", "Tabs"),
+            ("f", "Attach"),
+            ("A/m", "Agent/Model"),
+            ("x", "Cancel"),
             ("?", "Help"),
         ],
         ActiveTab::Memory => &[
@@ -1372,15 +1401,32 @@ fn draw_output_viewer_modal(frame: &mut Frame<'_>, app: &App) {
     let area = centered_rect(92, 88, frame.area());
     frame.render_widget(Clear, area);
 
-    let text = if app.active_output_text().is_empty() {
+    let log = app.active_output_text();
+    let text = if log.is_empty() {
         "(No output recorded for this task yet. Press `r` on the Board to run the agent.)"
     } else {
-        app.active_output_text()
+        log
     };
-    let inner_width = usize::from(area.width.saturating_sub(6)).max(24);
-    let rendered = render_markdown(text, inner_width);
-    let total_lines = rendered.len().max(1);
-    let current_line = (usize::from(app.output_scroll) + 1).min(total_lines);
+    let accent = if app.is_running() {
+        BORDER_LIVE
+    } else {
+        ACCENT_CYAN
+    };
+    let block = theme::modal_block("", accent);
+    let inner = block.inner(area);
+    let inner_width = usize::from(inner.width).max(1);
+    let inner_height = usize::from(inner.height);
+    let mut layout = app.output_layout.borrow_mut();
+    let rows = layout.rows(text, inner_width);
+    let total_lines = rows.len().max(1);
+    let last_scroll = rows.len().saturating_sub(inner_height.max(1));
+    app.output_last_scroll.set(last_scroll);
+    let scroll = if app.output_follow_tail {
+        last_scroll
+    } else {
+        app.output_scroll.min(last_scroll)
+    };
+    let current_line = scroll + 1;
 
     let title = if app.is_running() {
         format!(
@@ -1400,15 +1446,8 @@ fn draw_output_viewer_modal(frame: &mut Frame<'_>, app: &App) {
             current_line, total_lines
         )
     };
-    let accent = if app.is_running() {
-        BORDER_LIVE
-    } else {
-        ACCENT_CYAN
-    };
-    let viewer = Paragraph::new(rendered)
-        .wrap(Wrap { trim: false })
-        .scroll((app.output_scroll, 0))
-        .block(theme::modal_block(title, accent));
+    let end = scroll.saturating_add(inner_height).min(rows.len());
+    let viewer = Paragraph::new(rows[scroll..end].to_vec()).block(block.title(title));
     frame.render_widget(viewer, area);
 }
 
@@ -1514,6 +1553,29 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn output_viewer_scrolls_wrapped_rows_and_reflows_after_resize() {
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        app.selected_task_output = format!(
+            "START_MARKER\n{}\nEND_MARKER",
+            "ไทย **text** with words that wrap in a narrow viewer. ".repeat(120)
+        );
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(render_to_string(&app, 80, 24).contains("END_MARKER"));
+        let narrow_end = app.output_last_scroll.get();
+        app.handle_key(key(KeyCode::Char('g')));
+        assert!(render_to_string(&app, 80, 24).contains("START_MARKER"));
+        app.handle_key(key(KeyCode::PageDown));
+        assert!(!render_to_string(&app, 80, 24).contains("START_MARKER"));
+        app.handle_key(key(KeyCode::Char('G')));
+        assert!(render_to_string(&app, 120, 40).contains("END_MARKER"));
+        assert!(app.output_last_scroll.get() < narrow_end);
     }
 
     #[test]

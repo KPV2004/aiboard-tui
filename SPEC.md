@@ -36,6 +36,10 @@ Build a local-first Rust (`ratatui`) TUI Kanban board for orchestrating real cod
 - On a regular Review card, `a` approves the selected task and persists Done. Offer the same shortcut while reviewing that card's saved output. Keep RSI approval in Proposals.
 - On a regular card, `e` edits its existing title and description. Enter advances and then saves both fields together. Reject a blank title. Esc cancels both edits. Preserve the task ID, status, run history, settings and attachments.
 
+### Output rendering
+
+Reuse formatted output while its text and viewport width stay the same. Draw only visible rows and use visual rows for scrolling, including wrapped lines. Test against a long Markdown log at 80×24.
+
 ## Tech Stack
 - **Language:** Rust (edition 2024, MSRV `1.96.0`)
 - **TUI:** `ratatui` + `crossterm`
