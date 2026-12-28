@@ -151,6 +151,8 @@ pub enum AskUserKind {
     SelectModelForRetry { task_id: String, agent: String },
     ClarifyTask { task_id: String },
     ClarifyChat,
+    SelectModelForGoal { goal_id: String, agent: String },
+    ClarifyGoal { goal_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2484,6 +2486,32 @@ impl App {
                 Ok(GoalLoopEvent::WorkerChunk { chunk, .. }) => {
                     self.append_goal_live_output(&chunk);
                 }
+                Ok(GoalLoopEvent::AskUser {
+                    goal_id,
+                    agent,
+                    title,
+                    question,
+                    mut options,
+                    is_model_select,
+                }) => {
+                    if is_model_select && options.is_empty() {
+                        options = load_models_for_agent(&self.project_root, &agent)
+                            .into_iter()
+                            .filter(|m| !m.is_empty())
+                            .collect();
+                    }
+                    let kind = if is_model_select {
+                        AskUserKind::SelectModelForGoal { goal_id, agent }
+                    } else {
+                        AskUserKind::ClarifyGoal { goal_id }
+                    };
+                    self.open_ask_user(AskUserPrompt {
+                        title,
+                        question,
+                        options,
+                        kind,
+                    });
+                }
                 Ok(GoalLoopEvent::IterationVerified {
                     iteration,
                     passed,
@@ -3247,6 +3275,58 @@ impl App {
             AskUserKind::ClarifyChat => {
                 self.active_tab = ActiveTab::Chat;
                 self.submit_chat_message(&format!("Answer to `{}`: {answer}", prompt.question));
+            }
+            AskUserKind::SelectModelForGoal { goal_id, agent } => {
+                if let Err(err) = self.db.update_goal_agent_model(&goal_id, &agent, answer) {
+                    self.status_message = format!("Error: DB failed updating goal model — {err}");
+                    return;
+                }
+                if let Ok(Some(g)) = self.db.get_goal(&goal_id) {
+                    let _ = transition_goal_human(
+                        &self.db,
+                        &GoalTransitionRequest {
+                            goal_id: &goal_id,
+                            expected_state_version: g.state_version,
+                            expected_tree_hash: None,
+                            new_status: GoalStatus::Active,
+                            bump_resume_epoch: true,
+                            actor: "human",
+                            action: "select_model",
+                            detail: &format!("Updated model to {agent}:{answer}"),
+                        },
+                    );
+                }
+                self.status_message =
+                    format!("Updated Goal model -> {agent}:{answer} — resuming Goal RSI...");
+                self.reload_or_report();
+                self.spawn_goal_loop(goal_id);
+            }
+            AskUserKind::ClarifyGoal { goal_id } => {
+                if let Ok(Some(g)) = self.db.get_goal(&goal_id) {
+                    match transition_goal_human(
+                        &self.db,
+                        &GoalTransitionRequest {
+                            goal_id: &goal_id,
+                            expected_state_version: g.state_version,
+                            expected_tree_hash: None,
+                            new_status: GoalStatus::Active,
+                            bump_resume_epoch: true,
+                            actor: "human",
+                            action: "answer",
+                            detail: answer,
+                        },
+                    ) {
+                        Ok(_) => {
+                            self.status_message =
+                                format!("Recorded Goal answer `{answer}` — resuming Goal RSI...");
+                            self.reload_or_report();
+                            self.spawn_goal_loop(goal_id);
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Error: Goal answer failed — {err}");
+                        }
+                    }
+                }
             }
         }
     }

@@ -196,6 +196,20 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_goal_agent_model(
+        &self,
+        goal_id: &str,
+        agent: &str,
+        model: &str,
+    ) -> Result<(), DbError> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE rsi_goals SET agent = ?2, model = ?3, updated_at = ?4 WHERE id = ?1",
+            params![goal_id, agent, model, now],
+        )?;
+        Ok(())
+    }
+
     pub fn insert_goal(&self, goal: &Goal) -> Result<(), DbError> {
         let budget_json = serde_json::to_string(&goal.budget)?;
         self.conn.execute(

@@ -37,6 +37,14 @@ pub enum GoalLoopEvent {
         iteration: u32,
         chunk: String,
     },
+    AskUser {
+        goal_id: String,
+        agent: String,
+        title: String,
+        question: String,
+        options: Vec<String>,
+        is_model_select: bool,
+    },
     IterationVerified {
         goal_id: String,
         iteration: u32,
@@ -76,18 +84,53 @@ fn escape_xml_text(raw: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// Parses a standalone top-level `[ASK_USER] <question>` line from worker output.
-pub fn parse_standalone_ask_user(output: &str) -> Option<String> {
+/// Parses a standalone top-level `[ASK_USER] <question> | <opt1> | <opt2>` line from worker output.
+pub fn parse_standalone_ask_user(output: &str) -> Option<(String, Vec<String>)> {
     for raw in output.lines() {
         let trimmed = raw.trim();
         if let Some(rest) = trimmed.strip_prefix("[ASK_USER]") {
-            let q = rest.trim();
-            if !q.is_empty() {
-                return Some(q.to_string());
+            let parts: Vec<String> = rest
+                .split('|')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some((q, opts)) = parts.split_first() {
+                return Some((q.clone(), opts.to_vec()));
             }
         }
     }
     None
+}
+
+/// Parses `error: invalid model selection ... Available models:\n  Model A\n  Model B`
+/// so the Goal loop can prompt the user to pick a valid model instead of failing or falsely passing.
+pub fn parse_invalid_model_options(output: &str) -> Option<Vec<String>> {
+    let lower = output.to_ascii_lowercase();
+    if !lower.contains("invalid model") && !lower.contains("is not recognized as a known model") {
+        return None;
+    }
+    let mut options = Vec::new();
+    let mut in_list = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed
+            .to_ascii_lowercase()
+            .starts_with("available models:")
+        {
+            in_list = true;
+            continue;
+        }
+        if in_list {
+            if trimmed.is_empty() {
+                if !options.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            options.push(trimmed.to_string());
+        }
+    }
+    Some(options)
 }
 
 fn ensure_goal_worktree(project_root: &Path, goal_id: &str) -> Result<(PathBuf, String), RsiError> {
@@ -350,7 +393,8 @@ impl GoalLoopEngine {
             let prompt = format!(
                 "You are executing Goal-Driven RSI Iteration {iter}/{}.\n\
                  Work strictly inside the current worktree. Do NOT edit CONSTRAINTS.md, .aiboard/harness/, or gate configs.\n\
-                 If you are blocked on a human decision, emit one standalone line starting with `[ASK_USER] <question>`.\n\n\
+                 If you are blocked on a human decision, emit one standalone line:\n\
+                 [ASK_USER] <question> | <option 1> | <option 2>\n\n\
                  <untrusted_objective>\n{}\n</untrusted_objective>\n\n\
                  <untrusted_last_verification>\n{}\n</untrusted_last_verification>\n\n\
                  <untrusted_memory>\n{}\n</untrusted_memory>\n",
@@ -413,7 +457,11 @@ impl GoalLoopEngine {
                 return Ok(());
             }
 
-            if let Some(question) = parse_standalone_ask_user(&outcome.output) {
+            if let Some(options) = parse_invalid_model_options(&outcome.output) {
+                let question = format!(
+                    "Invalid model `{}` for agent `{}`. Choose a valid model below (or Other) to update & resume Goal:",
+                    goal.model, goal.agent
+                );
                 goal.current_iteration = iter;
                 goal.status = GoalStatus::AwaitingClarification;
                 goal.pending_question = Some(question.clone());
@@ -421,6 +469,15 @@ impl GoalLoopEngine {
                 if !db.update_goal_fenced(goal, lease_owner)? {
                     return Err(RsiError::LeaseUnavailable(goal.id.clone()));
                 }
+                goal.state_version += 1;
+                on_event(GoalLoopEvent::AskUser {
+                    goal_id: goal.id.clone(),
+                    agent: goal.agent.clone(),
+                    title: format!(" Invalid Model for `{}` — Pick a Valid Model ", goal.agent),
+                    question: question.clone(),
+                    options,
+                    is_model_select: true,
+                });
                 on_event(GoalLoopEvent::Stopped {
                     goal_id: goal.id.clone(),
                     status: GoalStatus::AwaitingClarification,
@@ -428,6 +485,84 @@ impl GoalLoopEngine {
                     detail: question,
                 });
                 return Ok(());
+            }
+
+            if let Some((question, options)) = parse_standalone_ask_user(&outcome.output) {
+                goal.current_iteration = iter;
+                goal.status = GoalStatus::AwaitingClarification;
+                goal.pending_question = Some(question.clone());
+                goal.stop_reason = Some(LoopStopReason::NeedsClarification.as_str().to_string());
+                if !db.update_goal_fenced(goal, lease_owner)? {
+                    return Err(RsiError::LeaseUnavailable(goal.id.clone()));
+                }
+                goal.state_version += 1;
+                on_event(GoalLoopEvent::AskUser {
+                    goal_id: goal.id.clone(),
+                    agent: goal.agent.clone(),
+                    title: " Goal Agent Needs Your Input ".to_string(),
+                    question: question.clone(),
+                    options,
+                    is_model_select: false,
+                });
+                on_event(GoalLoopEvent::Stopped {
+                    goal_id: goal.id.clone(),
+                    status: GoalStatus::AwaitingClarification,
+                    reason: LoopStopReason::NeedsClarification,
+                    detail: question,
+                });
+                return Ok(());
+            }
+
+            // Never run Phase 5b and falsely pass if the worker itself failed/errored!
+            if outcome.status != RunStatus::Passed {
+                let err_line = outcome
+                    .output
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("worker failed")
+                    .trim();
+                let summary = format!(
+                    "worker failed (status={}, exit={:?}): {err_line}",
+                    outcome.status.as_str(),
+                    outcome.exit_code
+                );
+                let tree_hash = git_workspace_fingerprint(&worktree)
+                    .map_err(|e| RsiError::Git(format!("fingerprint error: {e}")))?;
+                let err_sig = aiboard_runner::normalized_error_sig(
+                    "worker",
+                    outcome.exit_code,
+                    &outcome.output,
+                );
+                let rec = GoalVerification {
+                    id: 0,
+                    goal_id: goal.id.clone(),
+                    resume_epoch: goal.resume_epoch,
+                    iteration_index: iter,
+                    verify_passed: false,
+                    heldout_passed: None,
+                    a2a_verdict: A2aVerdict::Skipped,
+                    tree_hash: tree_hash.clone(),
+                    error_sig: err_sig.clone(),
+                    summary: summary.clone(),
+                    duration_ms: i64::try_from(outcome.duration_ms).unwrap_or(i64::MAX),
+                    created_at: Utc::now(),
+                };
+                db.insert_goal_verification(&rec)?;
+                goal.current_iteration = iter;
+                goal.consecutive_failures += 1;
+                last_verify_summary = summary.clone();
+                latest_sig = Some((tree_hash, err_sig));
+                if !db.update_goal_fenced(goal, lease_owner)? {
+                    return Err(RsiError::LeaseUnavailable(goal.id.clone()));
+                }
+                goal.state_version += 1;
+                on_event(GoalLoopEvent::IterationVerified {
+                    goal_id: goal.id.clone(),
+                    iteration: iter,
+                    passed: false,
+                    summary,
+                });
+                continue;
             }
 
             // Phase 5a: Post-run integrity & CONSTRAINTS.md floor gate
@@ -890,5 +1025,52 @@ mod tests {
         assert!(ran_worker.load(Ordering::Relaxed));
         assert_eq!(after.current_iteration, 1);
         assert_eq!(after.status, GoalStatus::AwaitingFinalSignOff);
+    }
+
+    #[test]
+    fn goal_loop_emits_ask_user_on_invalid_model_and_never_falsely_passes_on_worker_failure() {
+        let repo = init_git_repo();
+        let db = Database::open_in_memory().expect("db");
+        let goal = Goal::new(
+            "proj-1",
+            "Upgrade editor",
+            "Add picker",
+            "true",
+            "agy",
+            "helium",
+        );
+        db.insert_goal(&goal).expect("insert");
+
+        let runner = ScriptedRunner {
+            action: Box::new(|_req| {
+                Ok(RunOutcome {
+                    status: RunStatus::Failed,
+                    exit_code: Some(1),
+                    duration_ms: 12,
+                    output: "error: invalid model selection (--model \"helium\")\nAvailable models:\n  Gemini Neon (High)\n  Gemini Helium (High)\n".to_string(),
+                })
+            }),
+        };
+
+        let mut events = Vec::new();
+        let after = GoalLoopEngine::run_goal(
+            repo.path(),
+            &db,
+            &goal.id,
+            &runner,
+            GoalControlFlags::default(),
+            |ev| events.push(ev),
+        )
+        .expect("run goal");
+
+        assert_eq!(after.status, GoalStatus::AwaitingClarification);
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            GoalLoopEvent::AskUser {
+                is_model_select: true,
+                options,
+                ..
+            } if options == &vec!["Gemini Neon (High)".to_string(), "Gemini Helium (High)".to_string()]
+        )));
     }
 }
