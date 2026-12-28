@@ -138,6 +138,18 @@ pub fn approve_and_promote(
     let target_full = project_root.join(normalized_target);
     if let Some(parent) = target_full.parent() {
         fs::create_dir_all(parent)?;
+        // Canonical parent-dir symlink escape check
+        let canon_root = project_root
+            .canonicalize()
+            .unwrap_or_else(|_| project_root.to_path_buf());
+        let canon_parent = parent.canonicalize()?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(RsiError::Guardrail(
+                aiboard_core::guardrails::GuardrailError::UnsafeTargetPath(
+                    proposal.target_path.clone(),
+                ),
+            ));
+        }
     }
     fs::write(&target_full, &proposal.proposed_content)?;
 

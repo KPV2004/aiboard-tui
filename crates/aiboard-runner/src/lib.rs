@@ -1,4 +1,10 @@
 pub mod traces;
+pub mod verify;
+
+pub use verify::{
+    IntegrityReport, VerificationRunner, VerifyOutcome, check_post_run_integrity,
+    compute_protected_manifest, git_workspace_fingerprint, normalized_error_sig, sha256_hex,
+};
 
 use std::env;
 use std::io::{BufRead, BufReader, Read};
@@ -252,6 +258,7 @@ impl AgentRunner for PtyAgentRunner {
             }
         });
 
+        const MAX_SUBPROCESS_TAIL_BYTES: usize = 256 * 1024;
         let mut output = String::new();
         let mut exit_code = None;
         let mut last_activity = started;
@@ -261,15 +268,28 @@ impl AgentRunner for PtyAgentRunner {
                 last_activity = Instant::now();
                 on_chunk(&chunk);
                 output.push_str(&chunk);
+                if output.len() > MAX_SUBPROCESS_TAIL_BYTES {
+                    let mut start = output.len() - MAX_SUBPROCESS_TAIL_BYTES;
+                    while start < output.len() && !output.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    output = output[start..].to_string();
+                }
             }
 
             if req.cancel_flag.load(Ordering::Relaxed) {
+                if let Some(pid) = child.process_id() {
+                    kill_process_group(pid);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break RunStatus::Cancelled;
             }
 
             if !req.timeout.is_zero() && last_activity.elapsed() >= req.timeout {
+                if let Some(pid) = child.process_id() {
+                    kill_process_group(pid);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break RunStatus::Timeout;
@@ -307,6 +327,22 @@ impl AgentRunner for PtyAgentRunner {
     }
 }
 
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-9", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
 /// Non-PTY subprocess runner for headless environments and deterministic tests.
 #[derive(Debug, Default)]
 pub struct SubprocessRunner;
@@ -332,12 +368,24 @@ impl AgentRunner for SubprocessRunner {
             });
         };
 
-        let mut child = Command::new(binary)
-            .args(&req.command.args)
+        let mut cmd = Command::new(binary);
+        cmd.args(&req.command.args)
             .current_dir(&req.cwd)
+            .env("AIBOARD_WORKER_SUBPROCESS", "1")
+            .env_remove("LD_PRELOAD")
+            .env_remove("DYLD_INSERT_LIBRARIES")
+            .env_remove("BASH_ENV")
+            .env_remove("ENV")
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn()?;
+        let child_pid = child.id();
 
         let (tx, rx) = mpsc::channel::<String>();
         let mut handles = Vec::new();
@@ -361,6 +409,7 @@ impl AgentRunner for SubprocessRunner {
         }
         drop(tx);
 
+        const MAX_SUBPROCESS_TAIL_BYTES: usize = 256 * 1024;
         let mut output = String::new();
         let mut exit_code = None;
         let mut last_activity = started;
@@ -370,15 +419,24 @@ impl AgentRunner for SubprocessRunner {
                 last_activity = Instant::now();
                 on_chunk(&chunk);
                 output.push_str(&chunk);
+                if output.len() > MAX_SUBPROCESS_TAIL_BYTES {
+                    let mut start = output.len() - MAX_SUBPROCESS_TAIL_BYTES;
+                    while start < output.len() && !output.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    output = output[start..].to_string();
+                }
             }
 
             if req.cancel_flag.load(Ordering::Relaxed) {
+                kill_process_group(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 break RunStatus::Cancelled;
             }
 
             if !req.timeout.is_zero() && last_activity.elapsed() >= req.timeout {
+                kill_process_group(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 break RunStatus::Timeout;

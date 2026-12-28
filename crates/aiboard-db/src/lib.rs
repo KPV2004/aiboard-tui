@@ -985,6 +985,26 @@ impl Database {
         Ok(out)
     }
 
+    pub fn list_memory_edges_for_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<MemoryEdge>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.id, e.from_node_id, e.to_node_id, e.relation, e.weight, e.evidence_ref, e.created_at
+             FROM memory_edges e
+             JOIN memory_nodes n1 ON n1.id = e.from_node_id
+             JOIN memory_nodes n2 ON n2.id = e.to_node_id
+             WHERE n1.project_id = ?1 AND n2.project_id = ?1
+             ORDER BY e.id DESC",
+        )?;
+        let rows = stmt.query_map(params![project_id], row_to_memory_edge)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
     pub fn delete_memory_node(&self, id: &str) -> Result<(), DbError> {
         self.conn
             .execute("DELETE FROM memory_nodes WHERE id = ?1", params![id])?;

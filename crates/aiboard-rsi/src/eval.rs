@@ -1,11 +1,14 @@
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use aiboard_core::guardrails::validate_proposal_target;
-use aiboard_core::{EvalRun, EvalStatus, GoldenTask, new_id};
+use aiboard_core::{EvalRun, EvalStatus, GoldenTask, RunStatus, new_id};
 use aiboard_db::Database;
+use aiboard_runner::{AgentCommandSpec, AgentRunner, RunRequest, SubprocessRunner};
 use chrono::Utc;
 use tempfile::TempDir;
 
@@ -41,17 +44,34 @@ fn run_golden_suite(
     let mut passed = 0_usize;
     let mut total_retries = 0_usize;
     let mut total_duration_ms = 0_u128;
+    let runner = SubprocessRunner;
+    let timeout = Duration::from_secs(120);
 
     for task in tasks {
-        let start = Instant::now();
-        let output = Command::new("sh")
-            .args(["-c", &task.verify_cmd])
-            .current_dir(project_root)
-            .env("AIBOARD_HARNESS_DIR", harness_worktree)
-            .stdin(Stdio::null())
-            .output()?;
-        total_duration_ms += start.elapsed().as_millis();
-        if output.status.success() {
+        let cmd = format!(
+            "export AIBOARD_HARNESS_DIR='{}'; {}",
+            harness_worktree.to_string_lossy().replace('\'', "'\\''"),
+            task.verify_cmd
+        );
+        let req = RunRequest {
+            task_id: task.id.clone(),
+            agent: "golden-eval".to_string(),
+            model: String::new(),
+            role: "evaluator".to_string(),
+            command: AgentCommandSpec {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), cmd],
+            },
+            cwd: project_root.to_path_buf(),
+            timeout,
+            harness_version: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        };
+        let outcome = runner
+            .execute(&req, &mut |_| {})
+            .map_err(|err| RsiError::Git(format!("golden eval runner error: {err}")))?;
+        total_duration_ms += u128::from(outcome.duration_ms);
+        if outcome.status == RunStatus::Passed {
             passed += 1;
         } else {
             total_retries += 1;
