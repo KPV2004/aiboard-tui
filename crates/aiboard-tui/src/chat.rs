@@ -8,7 +8,7 @@ use aiboard_core::{
 };
 use aiboard_db::Database;
 use aiboard_memory::GraphMemory;
-use aiboard_rsi::retro::run_retrospective;
+use aiboard_rsi::retro::run_retrospective_for_project;
 use anyhow::Result;
 
 pub enum ChatDispatch {
@@ -316,7 +316,12 @@ pub fn dispatch_chat_input(
     }
 
     if input == "/retro" {
-        let created = run_retrospective(project_root, db, GuardrailPolicy::default())?;
+        let created = run_retrospective_for_project(
+            project_root,
+            db,
+            active_project_id,
+            GuardrailPolicy::default(),
+        )?;
         let reply = if created.is_empty() {
             "Retro complete: no new recurring failure patterns (`>= 2`) outside cooldown."
                 .to_string()
@@ -412,11 +417,14 @@ pub fn execute_agent_actions(
             let parts: Vec<&str> = payload.split('|').map(str::trim).collect();
             let title = parts.first().copied().unwrap_or("");
             let skill = parts.get(1).copied().unwrap_or("");
+            let default_agent = db
+                .get_project_default_agent(active_project_id)
+                .unwrap_or_else(|_| "agy".to_string());
             let agent = parts
                 .get(2)
                 .copied()
                 .filter(|a| !a.is_empty())
-                .unwrap_or("claude");
+                .unwrap_or(default_agent.as_str());
             let model = parts.get(3).copied().unwrap_or("");
             let files_csv = parts.get(4).copied().unwrap_or("");
             let mut attachments = Vec::new();
@@ -480,7 +488,12 @@ pub fn execute_agent_actions(
                 executed.push(format!("Saved memory lesson `{}`", node.label));
             }
         } else if line == "[ACTION:RUN_RETRO]" {
-            let created = run_retrospective(project_root, db, GuardrailPolicy::default())?;
+            let created = run_retrospective_for_project(
+                project_root,
+                db,
+                active_project_id,
+                GuardrailPolicy::default(),
+            )?;
             executed.push(format!(
                 "Ran RSI Retro ({} proposal(s) queued)",
                 created.len()

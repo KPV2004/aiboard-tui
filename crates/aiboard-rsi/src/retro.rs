@@ -83,6 +83,16 @@ pub fn run_retrospective(
     db: &Database,
     policy: GuardrailPolicy,
 ) -> Result<Vec<RsiProposal>, RsiError> {
+    run_retrospective_for_project(project_root, db, aiboard_core::DEFAULT_PROJECT_ID, policy)
+}
+
+/// Project-scoped retrospective: queues `[RSI]` proposals and attaches `[RSI]` cards to `project_id`.
+pub fn run_retrospective_for_project(
+    project_root: &Path,
+    db: &Database,
+    project_id: &str,
+    policy: GuardrailPolicy,
+) -> Result<Vec<RsiProposal>, RsiError> {
     let events = db.list_run_events(500)?;
     let mut grouped: BTreeMap<String, (FailureTag, Vec<RunEvent>)> = BTreeMap::new();
     for event in events {
@@ -171,7 +181,7 @@ pub fn run_retrospective(
 
         let rsi_card = Task {
             id: new_id("task"),
-            project_id: aiboard_core::DEFAULT_PROJECT_ID.to_string(),
+            project_id: project_id.to_string(),
             title: format!("[RSI] {}", proposal.title),
             description: proposal.rationale.clone(),
             kind: TaskKind::Rsi,

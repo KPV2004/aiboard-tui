@@ -1,4 +1,11 @@
+pub mod goal;
 pub mod guardrails;
+
+pub use goal::{
+    A2aVerdict, FollowUpProposalInput, Goal, GoalAuditEvent, GoalStatus, GoalVerification,
+    LoopBudgetPolicy, LoopGuardInput, LoopStopReason, evaluate_loop_guards,
+    validate_follow_up_proposal,
+};
 
 use std::collections::BTreeMap;
 use std::env;

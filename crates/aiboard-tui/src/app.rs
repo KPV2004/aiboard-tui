@@ -22,7 +22,7 @@ use aiboard_memory::{GraphMemory, record_proposal_to_memory, record_run_to_memor
 use aiboard_rsi::eval::run_shadow_eval;
 use aiboard_rsi::harness::{approve_and_promote, init_harness, reject_proposal, rollback_harness};
 use aiboard_rsi::quarantine::evaluate_quarantine;
-use aiboard_rsi::retro::{build_unified_diff, run_retrospective};
+use aiboard_rsi::retro::{build_unified_diff, run_retrospective_for_project};
 use aiboard_runner::{AgentCommandSpec, AgentRunner, PtyAgentRunner, RunRequest, classify_failure};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -2691,7 +2691,10 @@ impl App {
                 if let Ok(Some(mut task)) = self.db.get_task(&task_id) {
                     let note = format!("\nUser answered `{}`: {answer}", prompt.question);
                     task.description.push_str(&note);
-                    // Re-run with user's clarification appended
+                    // Persist user's clarification to SQLite before resuming
+                    let _ = self
+                        .db
+                        .update_task_text(&task.id, &task.title, &task.description);
                     self.status_message = format!("Answer recorded: `{answer}` — resuming task...");
                     self.spawn_task_direct(task);
                 }
@@ -2716,7 +2719,7 @@ impl App {
         let run_cwd = self.project_root_for(&task.project_id);
         let mut enriched_task = task.clone();
         let mut injected = String::new();
-        if let Some(skill_block) = load_skill_instructions(&self.project_root, &task.skill) {
+        if let Some(skill_block) = load_skill_instructions(&run_cwd, &task.skill) {
             injected.push_str(&skill_block);
         }
         let files_block = load_attachments_prompt_block(&run_cwd, &task.attachments);
@@ -2919,7 +2922,12 @@ impl App {
     }
 
     fn trigger_retro(&mut self) {
-        match run_retrospective(&self.project_root, &self.db, GuardrailPolicy::default()) {
+        match run_retrospective_for_project(
+            &self.project_root,
+            &self.db,
+            &self.active_project_id,
+            GuardrailPolicy::default(),
+        ) {
             Ok(created) if created.is_empty() => {
                 self.status_message =
                     "Retro complete: no new recurring patterns (>= 2) outside cooldown".to_string();

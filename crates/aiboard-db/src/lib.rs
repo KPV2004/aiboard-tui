@@ -1,3 +1,6 @@
+pub mod goals;
+pub use goals::{GoalAuditInput, GoalTransitionRequest};
+
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
@@ -250,6 +253,7 @@ impl Database {
             "model",
             "ALTER TABLE runs ADD COLUMN model TEXT NOT NULL DEFAULT ''",
         )?;
+        self.init_goal_migrations()?;
         Ok(())
     }
 
