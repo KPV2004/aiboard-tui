@@ -748,6 +748,121 @@ pub fn approve_goal(
     Ok(updated)
 }
 
+#[derive(Debug, Clone)]
+pub struct GoalApproveOutcome {
+    pub goal: Goal,
+    pub merge_summary: String,
+}
+
+/// Approves a Goal (CAS-verified) AND merges its worktree changes back into `project_root`.
+/// - If `project_root` is clean, cherry-picks the worktree commit(s) directly and removes the worktree.
+/// - If `project_root` has uncommitted edits or a cherry-pick conflict, saves the work safely on
+///   branch `goal/<goal_id>` without overwriting human work.
+pub fn approve_and_merge_goal(
+    project_root: &Path,
+    db: &Database,
+    goal_id: &str,
+    expected_state_version: i64,
+    expected_tree_hash: &str,
+    actor: &str,
+    note: &str,
+) -> Result<GoalApproveOutcome, RsiError> {
+    let updated = approve_goal(
+        db,
+        goal_id,
+        expected_state_version,
+        expected_tree_hash,
+        actor,
+        note,
+    )?;
+
+    let Some(wt_str) = updated.worktree_path.as_deref() else {
+        return Ok(GoalApproveOutcome {
+            goal: updated,
+            merge_summary: "Approved (no worktree attached)".to_string(),
+        });
+    };
+    let wt_path = PathBuf::from(wt_str);
+    if !wt_path.is_dir() {
+        return Ok(GoalApproveOutcome {
+            goal: updated,
+            merge_summary: "Approved (worktree already removed)".to_string(),
+        });
+    }
+
+    // 1. Stage and commit any uncommitted edits inside the goal worktree
+    let _ = run_git(&wt_path, &["add", "-A"]);
+    let wt_dirty = !run_git(&wt_path, &["status", "--porcelain"])
+        .unwrap_or_default()
+        .is_empty();
+    if wt_dirty {
+        let msg = format!("goal({}): {}", updated.id, updated.title);
+        let _ = run_git(&wt_path, &["commit", "-m", &msg]);
+    }
+
+    let wt_head = run_git(&wt_path, &["rev-parse", "HEAD"])?;
+    let base_sha = updated.pre_run_base_sha.as_deref().unwrap_or("");
+    if !base_sha.is_empty() && wt_head == base_sha {
+        let _ = run_git(project_root, &["worktree", "remove", "--force", wt_str]);
+        let _ = run_git(project_root, &["worktree", "prune"]);
+        return Ok(GoalApproveOutcome {
+            goal: updated,
+            merge_summary: "No file changes to merge; worktree cleaned up".to_string(),
+        });
+    }
+
+    let branch_name = format!("goal/{}", updated.id);
+    let root_dirty = run_git(project_root, &["status", "--porcelain"])
+        .unwrap_or_default()
+        .lines()
+        .any(|line| {
+            let path = line.get(3..).unwrap_or(line).trim();
+            !path.is_empty() && path != ".aiboard/" && !path.starts_with(".aiboard/")
+        });
+    if root_dirty {
+        let _ = run_git(project_root, &["branch", "-f", &branch_name, &wt_head]);
+        let _ = run_git(project_root, &["worktree", "remove", "--force", wt_str]);
+        let _ = run_git(project_root, &["worktree", "prune"]);
+        return Ok(GoalApproveOutcome {
+            goal: updated,
+            merge_summary: format!(
+                "Main checkout has uncommitted edits — saved approved work on branch `{branch_name}` (run: git merge {branch_name})"
+            ),
+        });
+    }
+
+    // 2. Main checkout is clean -> cherry-pick range (base_sha..wt_head) or single commit wt_head
+    let range = if !base_sha.is_empty() {
+        format!("{base_sha}..{wt_head}")
+    } else {
+        wt_head.clone()
+    };
+    let cherry = run_git(project_root, &["cherry-pick", &range]);
+    match cherry {
+        Ok(_) => {
+            let _ = run_git(project_root, &["worktree", "remove", "--force", wt_str]);
+            let _ = run_git(project_root, &["worktree", "prune"]);
+            let short_sha: String = wt_head.chars().take(7).collect();
+            Ok(GoalApproveOutcome {
+                goal: updated,
+                merge_summary: format!(
+                    "Merged worktree ({short_sha}) into main checkout & cleaned up worktree"
+                ),
+            })
+        }
+        Err(_) => {
+            let _ = run_git(project_root, &["cherry-pick", "--abort"]);
+            let _ = run_git(project_root, &["branch", "-f", &branch_name, &wt_head]);
+            Ok(GoalApproveOutcome {
+                goal: updated,
+                merge_summary: format!(
+                    "Cherry-pick conflict — saved approved work on branch `{branch_name}`"
+                ),
+            })
+        }
+    }
+}
+
 pub fn transition_goal_human(
     db: &Database,
     req: &GoalTransitionRequest<'_>,
@@ -850,7 +965,8 @@ mod tests {
         assert!(vers[1].verify_passed);
 
         let tree_hash = after.verified_tree_hash.clone().expect("tree hash");
-        let approved = approve_goal(
+        let outcome = approve_and_merge_goal(
+            repo.path(),
             &db,
             &goal.id,
             after.state_version,
@@ -858,8 +974,19 @@ mod tests {
             "human",
             "Always verify status.txt after worker edits",
         )
-        .expect("approve");
-        assert_eq!(approved.status, GoalStatus::VerifiedComplete);
+        .expect("approve and merge");
+        assert_eq!(outcome.goal.status, GoalStatus::VerifiedComplete);
+        // Worktree edits were merged back into the main repo checkout!
+        let main_status = fs::read_to_string(repo.path().join("status.txt")).expect("read main");
+        assert_eq!(main_status.trim(), "ok");
+        // Worktree directory was cleaned up
+        assert!(
+            !repo
+                .path()
+                .join(".aiboard/worktrees")
+                .join(&goal.id)
+                .exists()
+        );
     }
 
     #[test]

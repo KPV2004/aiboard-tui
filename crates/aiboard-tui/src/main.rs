@@ -19,7 +19,7 @@ use aiboard_memory::GraphMemory;
 use aiboard_rsi::eval::run_shadow_eval;
 use aiboard_rsi::harness::{init_harness, rollback_harness};
 use aiboard_rsi::loop_engine::{
-    GoalControlFlags, GoalLoopEngine, approve_goal, ensure_not_worker_subprocess,
+    GoalControlFlags, GoalLoopEngine, approve_and_merge_goal, ensure_not_worker_subprocess,
     transition_goal_human,
 };
 use aiboard_rsi::retro::run_retrospective;
@@ -511,12 +511,21 @@ fn handle_goal_cli(
             tree_hash,
             note,
         } => {
-            let updated = approve_goal(db, &goal_id, version, &tree_hash, "human", &note)?;
+            let outcome = approve_and_merge_goal(
+                project_root,
+                db,
+                &goal_id,
+                version,
+                &tree_hash,
+                "human",
+                &note,
+            )?;
             println!(
-                "Approved {} -> {} (v{})",
-                updated.id,
-                updated.status.as_str(),
-                updated.state_version
+                "Approved {} -> {} (v{}) — {}",
+                outcome.goal.id,
+                outcome.goal.status.as_str(),
+                outcome.goal.state_version,
+                outcome.merge_summary
             );
             Ok(())
         }

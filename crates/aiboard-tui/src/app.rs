@@ -22,7 +22,7 @@ use aiboard_memory::{GraphMemory, record_proposal_to_memory, record_run_to_memor
 use aiboard_rsi::eval::run_shadow_eval;
 use aiboard_rsi::harness::{approve_and_promote, init_harness, reject_proposal, rollback_harness};
 use aiboard_rsi::loop_engine::{
-    GoalControlFlags, GoalLoopEngine, GoalLoopEvent, approve_goal, transition_goal_human,
+    GoalControlFlags, GoalLoopEngine, GoalLoopEvent, approve_and_merge_goal, transition_goal_human,
 };
 use aiboard_rsi::quarantine::evaluate_quarantine;
 use aiboard_rsi::retro::{build_unified_diff, run_retrospective_for_project};
@@ -2778,7 +2778,9 @@ impl App {
                         "Error: Missing verified_tree_hash for CAS approval".to_string();
                     return;
                 };
-                match approve_goal(
+                let goal_root = self.project_root_for(&self.active_project_id);
+                match approve_and_merge_goal(
+                    &goal_root,
                     &self.db,
                     &pinned.goal_id,
                     pinned.state_version,
@@ -2786,14 +2788,30 @@ impl App {
                     "human",
                     "Approved in TUI",
                 ) {
-                    Ok(updated) => {
+                    Ok(outcome) => {
                         self.pinned_goal_decision = None;
                         self.input_mode = InputMode::Normal;
-                        self.status_message = format!(
-                            "Approved Goal `{}` -> VerifiedComplete (v{})",
-                            updated.title, updated.state_version
-                        );
                         self.reload_or_report();
+                        // Auto-start the next queued Pending Goal in this project if one exists
+                        let next_pending = self
+                            .goals
+                            .iter()
+                            .find(|g| g.status == GoalStatus::Pending)
+                            .cloned();
+                        if let Some(next) = next_pending {
+                            self.status_message = format!(
+                                "Approved `{}` ({}) — auto-starting next Goal `{}`...",
+                                outcome.goal.title, outcome.merge_summary, next.title
+                            );
+                            self.spawn_goal_loop(next.id);
+                        } else {
+                            self.status_message = format!(
+                                "Approved `{}` (v{}) — {}",
+                                outcome.goal.title,
+                                outcome.goal.state_version,
+                                outcome.merge_summary
+                            );
+                        }
                     }
                     Err(err) => {
                         self.status_message = format!("Error: Approval rejected — {err}");
