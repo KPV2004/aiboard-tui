@@ -1484,6 +1484,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ("e", "Edit"),
             ("Enter/o", "Output"),
             ("r", "Run"),
+            ("G", "Goal"),
             ("?", "Help"),
         ],
         ActiveTab::Board => &[
@@ -1492,6 +1493,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ("d", "Del"),
             ("r", "Run"),
             ("Enter/o", "Output"),
+            ("G", "Goal"),
             ("c", "Chat"),
             ("A/m/S/f", "Agent/Model/Skill/File"),
             ("b", "Sidebar"),
@@ -1914,6 +1916,10 @@ fn draw_help_modal(frame: &mut Frame<'_>) {
         ("a / e", "Board: Approve Review → Done / Edit task"),
         ("[ / ]", "Move selected task left / right across columns"),
         ("n / d", "Create new task / Delete selected task"),
+        (
+            "G / p / V",
+            "Goal-Driven RSI: New Goal / Pause / Review & Sign-Off",
+        ),
         (
             "A / m / S / f / Ctrl+V",
             "Agent / Model / Skill / Attach File / Paste Image or File",
