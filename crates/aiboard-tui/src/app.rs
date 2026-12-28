@@ -8,13 +8,14 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Instant;
 
-use aiboard_core::guardrails::GuardrailPolicy;
+use aiboard_core::guardrails::{GuardrailPolicy, validate_proposal_target};
 use aiboard_core::{
-    ChatMessage, ChatRole, DEFAULT_PROJECT_ID, EvalRun, EvalStatus, FailureTag, HarnessVersion,
-    MemoryEdge, MemoryHub, MemoryNode, MemoryNodeKind, Project, ProposalCategory, ProposalStatus,
-    QuarantinePolicy, RsiMetricsSummary, RsiProposal, RunEvent, RunRecord, RunStatus, SkillEntry,
-    Task, TaskKind, TaskStatus, discover_skills, load_attachments_prompt_block,
-    load_models_for_agent, load_skill_instructions, new_id, next_agent,
+    ChatMessage, ChatRole, DEFAULT_PROJECT_ID, EvalRun, EvalStatus, FailureTag, GoldenTask,
+    HarnessVersion, MemoryEdge, MemoryHub, MemoryNode, MemoryNodeKind, Project, ProposalCategory,
+    ProposalStatus, QuarantinePolicy, RsiMetricsSummary, RsiProposal, RunEvent, RunRecord,
+    RunStatus, SkillEntry, Task, TaskKind, TaskStatus, discover_skills,
+    load_attachments_prompt_block, load_models_for_agent, load_skill_instructions, new_id,
+    next_agent,
 };
 use aiboard_db::Database;
 use aiboard_memory::{GraphMemory, record_proposal_to_memory, record_run_to_memory};
@@ -73,7 +74,68 @@ pub enum InputMode {
     AskUserOtherInput,
     ViewMemoryDetail,
     AttachFileInput,
+    NewProposalCategory,
+    NewProposalTitle,
+    NewProposalRule,
+    NewGoldenTitle,
+    NewGoldenPrompt,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalFilter {
+    All,
+    Pending,
+    Promoted,
+    Rejected,
+}
+
+impl ProposalFilter {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Pending,
+            Self::Pending => Self::Promoted,
+            Self::Promoted => Self::Rejected,
+            Self::Rejected => Self::All,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Pending => "Pending",
+            Self::Promoted => "Promoted",
+            Self::Rejected => "Rejected",
+        }
+    }
+}
+
+pub const PROPOSAL_CATEGORIES: &[(ProposalCategory, &str, &str)] = &[
+    (
+        ProposalCategory::PromptTuning,
+        "Prompt / Role Tuning",
+        ".aiboard/harness/prompts/implementer.md",
+    ),
+    (
+        ProposalCategory::SkillUpdate,
+        "Skill / Checklist Update",
+        ".aiboard/harness/skills/rsi-checklist.md",
+    ),
+    (
+        ProposalCategory::RoutingPolicy,
+        "Agent Routing Policy",
+        ".aiboard/harness/routing.toml",
+    ),
+    (
+        ProposalCategory::GateRule,
+        "Gate / Verification Checklist",
+        ".aiboard/harness/skills/gate-checklist.md",
+    ),
+    (
+        ProposalCategory::WikiDraft,
+        "Project Lesson (AGENTS.md)",
+        "AGENTS.md",
+    ),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AskUserKind {
@@ -259,6 +321,14 @@ pub struct App {
     pub selected_row: usize,
     pub proposals: Vec<RsiProposal>,
     pub selected_proposal: usize,
+    pub proposal_filter: ProposalFilter,
+    pub proposal_diff_scroll: u16,
+    pub harness_versions: Vec<HarnessVersion>,
+    pub golden_tasks: Vec<GoldenTask>,
+    pub selected_proposal_category_idx: usize,
+    pub pending_proposal_category: ProposalCategory,
+    pub pending_proposal_title: String,
+    pub pending_golden_title: String,
     pub latest_evals: HashMap<String, EvalRun>,
     pub metrics: RsiMetricsSummary,
     pub memory_node_count: usize,
@@ -334,6 +404,14 @@ impl App {
             selected_row: 0,
             proposals: Vec::new(),
             selected_proposal: 0,
+            proposal_filter: ProposalFilter::All,
+            proposal_diff_scroll: 0,
+            harness_versions: Vec::new(),
+            golden_tasks: Vec::new(),
+            selected_proposal_category_idx: 0,
+            pending_proposal_category: ProposalCategory::SkillUpdate,
+            pending_proposal_title: String::new(),
+            pending_golden_title: String::new(),
             latest_evals: HashMap::new(),
             metrics: RsiMetricsSummary::default(),
             memory_node_count: 0,
@@ -743,6 +821,8 @@ impl App {
             .db
             .list_chat_messages_for_project(&self.active_project_id, 60)?;
         self.active_harness = self.db.active_harness_version()?;
+        self.harness_versions = self.db.list_harness_versions()?;
+        self.golden_tasks = self.db.list_golden_tasks()?;
 
         let col_len = self.tasks_in_col(self.selected_col).len();
         if col_len == 0 {
@@ -751,10 +831,11 @@ impl App {
             self.selected_row = col_len - 1;
         }
 
-        if self.proposals.is_empty() {
+        let filtered_len = self.filtered_proposals().len();
+        if filtered_len == 0 {
             self.selected_proposal = 0;
-        } else if self.selected_proposal >= self.proposals.len() {
-            self.selected_proposal = self.proposals.len() - 1;
+        } else if self.selected_proposal >= filtered_len {
+            self.selected_proposal = filtered_len - 1;
         }
         self.refresh_selected_task_output();
         Ok(())
@@ -774,8 +855,32 @@ impl App {
             .copied()
     }
 
+    pub fn filtered_proposals(&self) -> Vec<&RsiProposal> {
+        self.proposals
+            .iter()
+            .filter(|p| match self.proposal_filter {
+                ProposalFilter::All => true,
+                ProposalFilter::Pending => p.status == ProposalStatus::Pending,
+                ProposalFilter::Promoted => {
+                    matches!(
+                        p.status,
+                        ProposalStatus::Approved | ProposalStatus::Promoted
+                    )
+                }
+                ProposalFilter::Rejected => {
+                    matches!(
+                        p.status,
+                        ProposalStatus::Rejected | ProposalStatus::RolledBack
+                    )
+                }
+            })
+            .collect()
+    }
+
     pub fn selected_proposal(&self) -> Option<&RsiProposal> {
-        self.proposals.get(self.selected_proposal)
+        self.filtered_proposals()
+            .get(self.selected_proposal)
+            .copied()
     }
 
     pub fn selected_memory_hub(&self) -> Option<&MemoryHub> {
@@ -1072,6 +1177,26 @@ impl App {
             }
             InputMode::AttachFileInput => {
                 self.handle_attach_file_key(key);
+                return;
+            }
+            InputMode::NewProposalCategory => {
+                self.handle_new_proposal_category_key(key);
+                return;
+            }
+            InputMode::NewProposalTitle => {
+                self.handle_new_proposal_title_key(key);
+                return;
+            }
+            InputMode::NewProposalRule => {
+                self.handle_new_proposal_rule_key(key);
+                return;
+            }
+            InputMode::NewGoldenTitle => {
+                self.handle_new_golden_title_key(key);
+                return;
+            }
+            InputMode::NewGoldenPrompt => {
+                self.handle_new_golden_prompt_key(key);
                 return;
             }
             InputMode::Normal => {}
@@ -1700,14 +1825,55 @@ impl App {
     }
 
     fn handle_proposals_key(&mut self, key: KeyEvent) {
+        let filtered_len = self.filtered_proposals().len();
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
-                if self.selected_proposal + 1 < self.proposals.len() {
+                if self.selected_proposal + 1 < filtered_len {
                     self.selected_proposal += 1;
+                    self.proposal_diff_scroll = 0;
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
+                let prev = self.selected_proposal;
                 self.selected_proposal = self.selected_proposal.saturating_sub(1);
+                if self.selected_proposal != prev {
+                    self.proposal_diff_scroll = 0;
+                }
+            }
+            KeyCode::Char('J') => {
+                self.proposal_diff_scroll = self.proposal_diff_scroll.saturating_add(4);
+            }
+            KeyCode::Char('K') => {
+                self.proposal_diff_scroll = self.proposal_diff_scroll.saturating_sub(4);
+            }
+            KeyCode::PageDown => {
+                self.proposal_diff_scroll = self.proposal_diff_scroll.saturating_add(12);
+            }
+            KeyCode::PageUp => {
+                self.proposal_diff_scroll = self.proposal_diff_scroll.saturating_sub(12);
+            }
+            KeyCode::Char('f') => {
+                self.proposal_filter = self.proposal_filter.next();
+                self.selected_proposal = 0;
+                self.proposal_diff_scroll = 0;
+                self.status_message = format!(
+                    "Proposal filter: {} ({} shown)",
+                    self.proposal_filter.label(),
+                    self.filtered_proposals().len()
+                );
+            }
+            KeyCode::Char('n') => {
+                self.selected_proposal_category_idx = 0;
+                self.input_mode = InputMode::NewProposalCategory;
+                self.status_message =
+                    "New [RSI] Proposal — Step 1/3: Choose target category".to_string();
+            }
+            KeyCode::Char('g') => {
+                self.clear_input();
+                self.pending_golden_title.clear();
+                self.input_mode = InputMode::NewGoldenTitle;
+                self.status_message =
+                    "New Golden Benchmark — Step 1/2: Enter benchmark title".to_string();
             }
             KeyCode::Char('a') => {
                 if let Some(prop) = self.selected_proposal().cloned() {
@@ -1771,6 +1937,224 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_new_proposal_category_key(&mut self, key: KeyEvent) {
+        let len = PROPOSAL_CATEGORIES.len();
+        match key.code {
+            KeyCode::Esc => {
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Cancelled new [RSI] proposal".to_string();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.selected_proposal_category_idx + 1 < len {
+                    self.selected_proposal_category_idx += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_proposal_category_idx =
+                    self.selected_proposal_category_idx.saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                if let Some((cat, label, _)) =
+                    PROPOSAL_CATEGORIES.get(self.selected_proposal_category_idx)
+                {
+                    self.pending_proposal_category = *cat;
+                    self.pending_proposal_title.clear();
+                    self.clear_input();
+                    self.input_mode = InputMode::NewProposalTitle;
+                    self.status_message =
+                        format!("New [RSI] Proposal ({label}) — Step 2/3: Enter title");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_new_proposal_title_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.input_mode = InputMode::NewProposalCategory;
+                self.status_message = "Back to category selection".to_string();
+            }
+            KeyCode::Enter => {
+                let title = self.input_buffer.trim().to_string();
+                if title.is_empty() {
+                    self.status_message = "Error: Proposal title cannot be empty".to_string();
+                    return;
+                }
+                self.pending_proposal_title = title;
+                self.clear_input();
+                self.input_mode = InputMode::NewProposalRule;
+                self.status_message =
+                    "New [RSI] Proposal — Step 3/3: Enter proposed rule / checklist line"
+                        .to_string();
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_new_proposal_rule_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                let prev = self.pending_proposal_title.clone();
+                self.set_input(prev);
+                self.input_mode = InputMode::NewProposalTitle;
+                self.status_message = "Back to proposal title".to_string();
+            }
+            KeyCode::Enter => {
+                let rule_text = self.input_buffer.trim().to_string();
+                if rule_text.is_empty() {
+                    self.status_message = "Error: Proposed rule cannot be empty".to_string();
+                    return;
+                }
+                let target_path = PROPOSAL_CATEGORIES
+                    .iter()
+                    .find(|(c, _, _)| *c == self.pending_proposal_category)
+                    .map(|(_, _, path)| *path)
+                    .unwrap_or(".aiboard/harness/skills/rsi-checklist.md");
+
+                if let Err(err) = validate_proposal_target(target_path) {
+                    self.status_message = format!("Error: Guardrail blocked target — {err}");
+                    self.input_mode = InputMode::Normal;
+                    self.clear_input();
+                    return;
+                }
+
+                let full_target = self.project_root.join(target_path);
+                let old_content = fs::read_to_string(&full_target).unwrap_or_default();
+                let header = if old_content.trim().is_empty() {
+                    format!("# {}\n\n", self.pending_proposal_title)
+                } else {
+                    String::new()
+                };
+                let separator = if old_content.is_empty() || old_content.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                let new_content = format!(
+                    "{old_content}{separator}{header}- **{}**: {rule_text}\n",
+                    self.pending_proposal_title
+                );
+                let unified_diff = build_unified_diff(target_path, &old_content, &new_content);
+                let proposal = RsiProposal {
+                    id: new_id("prop"),
+                    title: self.pending_proposal_title.clone(),
+                    category: self.pending_proposal_category,
+                    target_path: target_path.to_string(),
+                    unified_diff,
+                    proposed_content: new_content,
+                    rationale: format!("Manual RSI proposal queued in TUI: {rule_text}"),
+                    evidence_event_ids: Vec::new(),
+                    failure_tag: FailureTag::BadPrompt,
+                    recurrence_count: 1,
+                    status: ProposalStatus::Pending,
+                    eval_status: EvalStatus::NotRun,
+                    created_at: Utc::now(),
+                    decided_at: None,
+                    decision_note: String::new(),
+                };
+                match self.db.insert_proposal(&proposal) {
+                    Ok(()) => {
+                        let mut rsi_card = Task::new(
+                            format!("[RSI] {}", proposal.title),
+                            proposal.rationale.clone(),
+                            "human",
+                            "reviewer",
+                        );
+                        rsi_card.kind = TaskKind::Rsi;
+                        rsi_card.status = TaskStatus::Review;
+                        rsi_card.proposal_id = Some(proposal.id.clone());
+                        rsi_card.project_id = self.active_project_id.clone();
+                        let _ = self.db.insert_task(&rsi_card);
+                        self.proposal_filter = ProposalFilter::All;
+                        self.selected_proposal = 0;
+                        self.proposal_diff_scroll = 0;
+                        self.status_message = format!(
+                            "Queued [RSI] proposal `{}` -> {} (press e for Shadow Eval or a to Approve)",
+                            proposal.title, target_path
+                        );
+                        self.reload_or_report();
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Error: Failed to save proposal — {err}");
+                    }
+                }
+                self.clear_input();
+                self.pending_proposal_title.clear();
+                self.input_mode = InputMode::Normal;
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_new_golden_title_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Cancelled new Golden Task".to_string();
+            }
+            KeyCode::Enter => {
+                let title = self.input_buffer.trim().to_string();
+                if title.is_empty() {
+                    self.status_message = "Error: Golden task title cannot be empty".to_string();
+                    return;
+                }
+                self.pending_golden_title = title;
+                self.set_input("cargo test --offline --workspace".to_string());
+                self.input_mode = InputMode::NewGoldenPrompt;
+                self.status_message =
+                    "New Golden Benchmark — Step 2/2: Verify command (e.g. cargo test)".to_string();
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_new_golden_prompt_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                let prev = self.pending_golden_title.clone();
+                self.set_input(prev);
+                self.input_mode = InputMode::NewGoldenTitle;
+                self.status_message = "Back to Golden task title".to_string();
+            }
+            KeyCode::Enter => {
+                let verify_cmd = self.input_buffer.trim().to_string();
+                if verify_cmd.is_empty() {
+                    self.status_message = "Error: Verify command cannot be empty".to_string();
+                    return;
+                }
+                let golden = GoldenTask::new(self.pending_golden_title.clone(), verify_cmd, None);
+                match self.db.insert_golden_task(&golden) {
+                    Ok(()) => {
+                        self.status_message = format!(
+                            "Added Golden Replay Benchmark `{}` (total: {})",
+                            golden.title,
+                            self.golden_tasks.len() + 1
+                        );
+                        self.reload_or_report();
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Error: Failed to add Golden task — {err}");
+                    }
+                }
+                self.clear_input();
+                self.pending_golden_title.clear();
+                self.input_mode = InputMode::Normal;
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
         }
     }
 
