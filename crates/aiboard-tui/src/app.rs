@@ -976,6 +976,12 @@ impl App {
         self.harness_versions = self.db.list_harness_versions()?;
         self.golden_tasks = self.db.list_golden_tasks()?;
         self.goals = self.db.list_goals_for_project(&self.active_project_id)?;
+        if let Ok((saved_agent, saved_model)) =
+            self.db.get_project_defaults(&self.active_project_id)
+        {
+            self.chat_agent = saved_agent;
+            self.chat_model = saved_model;
+        }
         if let Some(g) = self.active_goal().cloned() {
             self.goal_verifications = self.db.list_goal_verifications(&g.id, g.resume_epoch)?;
         } else {
@@ -1511,7 +1517,12 @@ impl App {
                 self.clear_input();
                 self.input_mode = InputMode::Normal;
                 if !title.is_empty() {
-                    let mut task = Task::new(title, "", "claude", "implementer");
+                    let (def_agent, def_model) = self
+                        .db
+                        .get_project_defaults(&self.active_project_id)
+                        .unwrap_or_else(|_| (self.chat_agent.clone(), self.chat_model.clone()));
+                    let mut task = Task::new(title, "", def_agent, "implementer");
+                    task.model = def_model;
                     task.project_id = self.active_project_id.clone();
                     match self.db.insert_task(&task) {
                         Ok(()) => {
@@ -1949,6 +1960,7 @@ impl App {
         let next = next_agent(&task.assigned_agent);
         match self.db.update_task_agent_model(&task.id, next, "") {
             Ok(()) => {
+                let _ = self.db.set_project_defaults(&task.project_id, next, "");
                 self.status_message =
                     format!("Switched `{}` agent -> {next} (default model)", task.title);
                 self.reload_or_report();
@@ -2106,6 +2118,11 @@ impl App {
     fn apply_selected_model(&mut self, model: &str) {
         if self.model_picker_for_chat {
             self.chat_model = model.to_string();
+            let _ = self.db.set_project_defaults(
+                &self.active_project_id,
+                &self.chat_agent,
+                &self.chat_model,
+            );
             let label = if model.is_empty() { "default" } else { model };
             self.status_message = format!("Chat AI model -> {}:{}", self.chat_agent, label);
             return;
@@ -2118,6 +2135,9 @@ impl App {
             .update_task_agent_model(&task.id, &task.assigned_agent, model)
         {
             Ok(()) => {
+                let _ = self
+                    .db
+                    .set_project_defaults(&task.project_id, &task.assigned_agent, model);
                 let label = if model.is_empty() { "default" } else { model };
                 self.status_message = format!(
                     "Set `{}` model -> {}:{}",
@@ -2721,17 +2741,17 @@ impl App {
                     self.status_message = "Error: Verify command cannot be empty".to_string();
                     return;
                 }
-                let default_agent = self
+                let (default_agent, default_model) = self
                     .db
-                    .get_project_default_agent(&self.active_project_id)
-                    .unwrap_or_else(|_| "agy".to_string());
+                    .get_project_defaults(&self.active_project_id)
+                    .unwrap_or_else(|_| (self.chat_agent.clone(), self.chat_model.clone()));
                 let goal = Goal::new(
                     self.active_project_id.clone(),
                     self.pending_goal_title.clone(),
                     self.pending_goal_title.clone(),
                     verify_cmd,
                     default_agent,
-                    String::new(),
+                    default_model,
                 );
                 match self.db.insert_goal(&goal) {
                     Ok(()) => {
@@ -2987,6 +3007,11 @@ impl App {
                 KeyCode::Char('A') => {
                     self.chat_agent = next_agent(&self.chat_agent).to_string();
                     self.chat_model.clear();
+                    let _ = self.db.set_project_defaults(
+                        &self.active_project_id,
+                        &self.chat_agent,
+                        &self.chat_model,
+                    );
                     self.status_message = format!(
                         "Chat AI agent switched -> {} (default model)",
                         self.chat_agent
@@ -3027,6 +3052,11 @@ impl App {
             KeyCode::Char('A') => {
                 self.chat_agent = next_agent(&self.chat_agent).to_string();
                 self.chat_model.clear();
+                let _ = self.db.set_project_defaults(
+                    &self.active_project_id,
+                    &self.chat_agent,
+                    &self.chat_model,
+                );
                 self.status_message = format!(
                     "Chat AI agent switched -> {} (default model)",
                     self.chat_agent
@@ -4221,6 +4251,29 @@ mod tests {
         assert!(app.status_message.contains("Approval rejected"));
         let persisted = app.db.get_goal(&goal.id).expect("get").expect("some");
         assert_eq!(persisted.status, GoalStatus::AwaitingFinalSignOff);
+    }
+
+    #[test]
+    fn selected_provider_and_model_persist_across_restarts() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join(".aiboard/aiboard.db");
+        {
+            let db = Database::open(&db_path).expect("db 1");
+            let mut app = App::new(tmp.path().to_path_buf(), db).expect("app 1");
+            app.active_tab = ActiveTab::Chat;
+            app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+            app.model_picker_for_chat = true;
+            app.apply_selected_model("Gemini Neon (High)");
+            let saved_agent = app.chat_agent.clone();
+            assert_eq!(app.chat_model, "Gemini Neon (High)");
+            drop(app);
+
+            // Reopen fresh App on same SQLite DB -> remembers provider & model!
+            let db2 = Database::open(&db_path).expect("db 2");
+            let app2 = App::new(tmp.path().to_path_buf(), db2).expect("app 2");
+            assert_eq!(app2.chat_agent, saved_agent);
+            assert_eq!(app2.chat_model, "Gemini Neon (High)");
+        }
     }
 
     #[test]

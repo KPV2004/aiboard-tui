@@ -2468,7 +2468,12 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
         assert_eq!(app.tasks_in_col(1).len(), 1);
 
-        // Switch agent (`A`) on selected task in Backlog (`claude` -> `codex`) and pick model (`m`)
+        // Switch agent (`A`) on selected task in Backlog (`agy` -> `claude` -> `codex`) and pick model (`m`)
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert_eq!(
+            app.selected_task().map(|t| t.assigned_agent.as_str()),
+            Some("claude")
+        );
         app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
         assert_eq!(
             app.selected_task().map(|t| t.assigned_agent.as_str()),

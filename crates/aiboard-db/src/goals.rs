@@ -170,17 +170,23 @@ impl Database {
     }
 
     pub fn get_project_default_agent(&self, project_id: &str) -> Result<String, DbError> {
-        let agent: Option<String> = self
+        Ok(self.get_project_defaults(project_id)?.0)
+    }
+
+    pub fn get_project_defaults(&self, project_id: &str) -> Result<(String, String), DbError> {
+        let row: Option<(String, String)> = self
             .conn
             .query_row(
-                "SELECT default_agent FROM projects WHERE id = ?1",
+                "SELECT default_agent, default_model FROM projects WHERE id = ?1",
                 params![project_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        Ok(agent
-            .filter(|a| !a.trim().is_empty())
-            .unwrap_or_else(|| "agy".to_string()))
+        match row {
+            Some((agent, model)) if !agent.trim().is_empty() => Ok((agent, model)),
+            Some((_, model)) => Ok(("agy".to_string(), model)),
+            None => Ok(("agy".to_string(), String::new())),
+        }
     }
 
     pub fn set_project_defaults(
