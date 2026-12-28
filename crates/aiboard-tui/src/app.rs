@@ -355,6 +355,7 @@ pub struct App {
     pub output_last_scroll: Cell<usize>,
     pub output_follow_tail: bool,
     pub tick_count: u64,
+    pub running_task_id: Option<String>,
     pub running_started: Option<Instant>,
     pub chat_started: Option<Instant>,
     pub status_message: String,
@@ -439,6 +440,7 @@ impl App {
             output_last_scroll: Cell::default(),
             output_follow_tail: false,
             tick_count: 0,
+            running_task_id: None,
             running_started: None,
             chat_started: None,
             status_message: init_status,
@@ -532,10 +534,19 @@ impl App {
         }
     }
 
+    pub fn is_selected_task_running(&self) -> bool {
+        self.is_running()
+            && match (&self.running_task_id, self.selected_task()) {
+                (Some(running_id), Some(selected)) => running_id == &selected.id,
+                (None, _) => true,
+                _ => false,
+            }
+    }
+
     pub fn active_output_text(&self) -> &str {
         if self.input_mode == InputMode::ViewLiveOutput
-            || self.is_running()
-            || (!self.live_output.is_empty() && !self.can_approve_task())
+            || self.is_selected_task_running()
+            || (!self.is_running() && !self.live_output.is_empty() && !self.can_approve_task())
         {
             &self.live_output
         } else {
@@ -1029,6 +1040,7 @@ impl App {
         }) = finished_msg
         {
             self.cancel_flag = None;
+            self.running_task_id = None;
             self.running_started = None;
             match outcome {
                 Ok(out) => {
@@ -1613,7 +1625,9 @@ impl App {
             KeyCode::Char('h') | KeyCode::Left => {
                 self.selected_col = self.selected_col.saturating_sub(1);
                 self.clamp_board_row();
-                self.live_output.clear();
+                if !self.is_running() {
+                    self.live_output.clear();
+                }
                 self.refresh_selected_task_output();
             }
             KeyCode::Char('l') | KeyCode::Right => {
@@ -1621,20 +1635,26 @@ impl App {
                     self.selected_col += 1;
                 }
                 self.clamp_board_row();
-                self.live_output.clear();
+                if !self.is_running() {
+                    self.live_output.clear();
+                }
                 self.refresh_selected_task_output();
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 let len = self.tasks_in_col(self.selected_col).len();
                 if self.selected_row + 1 < len {
                     self.selected_row += 1;
-                    self.live_output.clear();
+                    if !self.is_running() {
+                        self.live_output.clear();
+                    }
                     self.refresh_selected_task_output();
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.selected_row = self.selected_row.saturating_sub(1);
-                self.live_output.clear();
+                if !self.is_running() {
+                    self.live_output.clear();
+                }
                 self.refresh_selected_task_output();
             }
             KeyCode::Char('n') => {
@@ -1672,7 +1692,7 @@ impl App {
             KeyCode::Enter | KeyCode::Char('o') => {
                 self.output_scroll = 0;
                 self.output_follow_tail = true;
-                self.input_mode = if self.is_running() {
+                self.input_mode = if self.is_selected_task_running() {
                     InputMode::ViewLiveOutput
                 } else {
                     InputMode::ViewOutput
@@ -2739,6 +2759,7 @@ impl App {
             return;
         }
         self.live_output.clear();
+        self.running_task_id = Some(task.id.clone());
         self.running_started = Some(Instant::now());
         self.status_message = format!(
             "Running `{}` with agent `{}`...",
@@ -2995,6 +3016,66 @@ mod tests {
         assert_eq!(app.active_output_text(), "Waiting result");
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
         assert_eq!(app.tasks_in_col(2).len(), 1);
+    }
+
+    #[test]
+    fn can_view_completed_task_output_while_another_task_is_running() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut running = Task::new("Running task", "", "agy", "implementer");
+        running.status = TaskStatus::InProgress;
+        db.insert_task(&running).expect("insert running");
+
+        let mut done = Task::new("Completed task", "", "agy", "implementer");
+        done.status = TaskStatus::Review;
+        db.insert_task(&done).expect("insert done");
+        let run = RunRecord {
+            id: new_id("run"),
+            task_id: done.id.clone(),
+            agent: "agy".to_string(),
+            model: String::new(),
+            role: "implementer".to_string(),
+            attempt: 1,
+            status: RunStatus::Passed,
+            first_pass: true,
+            exit_code: Some(0),
+            duration_ms: 1000,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
+            harness_version: None,
+            log_excerpt: "Completed task report output".to_string(),
+            started_at: Utc::now(),
+            finished_at: Some(Utc::now()),
+        };
+        db.insert_run(&run).expect("insert run");
+
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let (_tx, rx) = mpsc::channel();
+        app.running_rx = Some(rx);
+        app.running_task_id = Some(running.id.clone());
+        app.live_output = "Live stream from running task".to_string();
+
+        // Focus running task in InProgress (col 1)
+        app.selected_col = 1;
+        app.selected_row = 0;
+        assert!(app.is_selected_task_running());
+        assert_eq!(app.active_output_text(), "Live stream from running task");
+
+        // Move right to Review (col 2) -> sees completed task's saved output and preserves live_output
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('l')));
+        assert!(!app.is_selected_task_running());
+        assert_eq!(app.active_output_text(), "Completed task report output");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::ViewOutput);
+        assert_eq!(app.active_output_text(), "Completed task report output");
+
+        // Close viewer and move back left to running task -> live stream is still intact
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('h')));
+        assert!(app.is_selected_task_running());
+        assert_eq!(app.active_output_text(), "Live stream from running task");
     }
 
     #[test]

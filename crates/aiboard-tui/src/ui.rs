@@ -383,10 +383,11 @@ fn visual_line_count(lines: &[Line<'_>], width: usize) -> usize {
 }
 
 fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let show_live = app.is_selected_task_running();
     let raw_output = app.active_output_text();
     let detail_text = if !raw_output.is_empty() {
         Cow::Borrowed(raw_output)
-    } else if app.is_running() {
+    } else if show_live {
         Cow::Owned(format!(
             "{} {}  {}\n{}  (press `x` to cancel)",
             app.spinner_frame(),
@@ -433,8 +434,8 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let inner_height = usize::from(area.height.saturating_sub(2)).max(1);
     let auto_scroll = line_count.saturating_sub(inner_height);
 
-    let output_is_error = !app.is_running() && !raw_output.is_empty() && is_error_text(raw_output);
-    let (title_line, border_color) = if app.is_running() {
+    let output_is_error = !show_live && !raw_output.is_empty() && is_error_text(raw_output);
+    let (title_line, border_color) = if show_live {
         (
             Line::from(vec![
                 Span::styled(
@@ -1810,8 +1811,9 @@ fn draw_output_viewer_modal(frame: &mut Frame<'_>, app: &App) {
     } else {
         log
     };
-    let is_err = !app.is_running() && !log.is_empty() && is_error_text(log);
-    let accent = if app.is_running() {
+    let show_live = app.input_mode == InputMode::ViewLiveOutput && app.is_running();
+    let is_err = !show_live && !log.is_empty() && is_error_text(log);
+    let accent = if show_live {
         BORDER_LIVE
     } else if is_err {
         BORDER_DANGER
@@ -1834,7 +1836,7 @@ fn draw_output_viewer_modal(frame: &mut Frame<'_>, app: &App) {
     };
     let current_line = scroll + 1;
 
-    let title = if app.is_running() {
+    let title = if show_live {
         format!(
             " {} Full Output Viewer [LIVE {}] · Line {}/{} · j/k PgUp/PgDn g/G Esc ",
             app.spinner_frame(),
