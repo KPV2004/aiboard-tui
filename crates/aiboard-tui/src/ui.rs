@@ -1266,6 +1266,7 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         lines.push(Line::from(""));
         lines.extend(render_markdown(
             "- `/task <title>` หรือ `สร้าง task <title>` — สร้างการ์ดงานใหม่\n\
+             - `/goal <title> | <verify_cmd>` · `/goals` — สร้าง/ดู Goal-Driven RSI Mode\n\
              - `/remember <lesson>` หรือ `จำไว้ว่า <lesson>` — บันทึกบทเรียนลง Graph Memory\n\
              - `/memory query <topic>` · `/memory hubs` — ค้นหา Graph Memory\n\
              - `/project <name>` · `/retro` · `/status` · `/help`\n\

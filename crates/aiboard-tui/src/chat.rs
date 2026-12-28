@@ -3,7 +3,7 @@ use std::path::Path;
 
 use aiboard_core::guardrails::GuardrailPolicy;
 use aiboard_core::{
-    MemoryNodeKind, MemoryRelation, Project, Task, TaskStatus, discover_skills,
+    Goal, MemoryNodeKind, MemoryRelation, Project, Task, TaskStatus, discover_skills,
     load_attachments_prompt_block, new_id, resolve_attachment_path,
 };
 use aiboard_db::Database;
@@ -118,6 +118,7 @@ pub fn dispatch_chat_input(
 - `/attach <path[, path...]>` หรือพิมพ์ `@path/to/file` (หรือกด `f`) — แนบไฟล์เข้า Chat
 - `/attachments` · `/clear-files` — ดูรายการไฟล์แนบ / ล้างไฟล์แนบใน Chat
 - `/task <title>` — สร้างการ์ดงานด่วนแบบไม่รอ AI
+- `/goal <title> | <verify_cmd>` · `/goals` — สร้าง/ดู Goal-Driven RSI Mode
 - `/project <name> [path]` — สร้างและสลับไปโปรเจกต์ใหม่
 - `/remember <lesson>` — บันทึก Lesson ลง Graph Memory (`petgraph`)
 - `/memory query <topic>` · `/memory hubs` — ค้นหา 2-hop Graph Memory / ดู Hubs
@@ -315,6 +316,71 @@ pub fn dispatch_chat_input(
         });
     }
 
+    if input == "/goals" {
+        let goals = db.list_goals_for_project(active_project_id)?;
+        let reply = if goals.is_empty() {
+            "No Goals registered for this project yet. Use `/goal <title> | <verify_cmd>` or press `G` on Board."
+                .to_string()
+        } else {
+            let mut out = format!("### Project Goals ({})\n", goals.len());
+            for g in goals.iter().take(10) {
+                out.push_str(&format!(
+                    "- `{}` **[{}]** v{} · iter {}/{} — **{}** (`{}`)\n",
+                    g.id,
+                    g.status.as_str(),
+                    g.state_version,
+                    g.current_iteration,
+                    g.budget.max_iterations,
+                    g.title,
+                    g.verify_cmd
+                ));
+            }
+            out.push_str("\nPress `V` on Board to Review / Resume / Approve, or run `aiboard goal run <id>`.");
+            out
+        };
+        return Ok(ChatDispatch::Handled {
+            reply,
+            switched_project_id: None,
+        });
+    }
+
+    if let Some(rest) = input.strip_prefix("/goal ") {
+        let parts: Vec<&str> = rest.split('|').map(str::trim).collect();
+        let title = parts.first().copied().unwrap_or("");
+        if title.is_empty() {
+            return Ok(ChatDispatch::Handled {
+                reply: "Usage: `/goal <title> | <verify_cmd>` (verify_cmd defaults to `cargo test --offline --workspace`)"
+                    .to_string(),
+                switched_project_id: None,
+            });
+        }
+        let verify_cmd = parts
+            .get(1)
+            .copied()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("cargo test --offline --workspace");
+        let default_agent = db
+            .get_project_default_agent(active_project_id)
+            .unwrap_or_else(|_| "agy".to_string());
+        let goal = Goal::new(
+            active_project_id,
+            title,
+            title,
+            verify_cmd,
+            default_agent,
+            String::new(),
+        );
+        db.insert_goal(&goal)?;
+        return Ok(ChatDispatch::Handled {
+            reply: format!(
+                "Created Goal `{}` — **{}** (`verify: {}`, status: `pending`).\n\
+                 Switch to Board (`1`) and press `V` → `r` to start the RSI loop, or run `aiboard goal run {}`.",
+                goal.id, goal.title, goal.verify_cmd, goal.id
+            ),
+            switched_project_id: None,
+        });
+    }
+
     if input == "/retro" {
         let created = run_retrospective_for_project(
             project_root,
@@ -380,23 +446,47 @@ pub fn dispatch_chat_input(
         chat_attachments.join(", ")
     };
 
+    let goals = db.list_goals_for_project(active_project_id)?;
+    let goal_summary: String = if goals.is_empty() {
+        "(no goals yet)".to_string()
+    } else {
+        goals
+            .iter()
+            .take(5)
+            .map(|g| {
+                format!(
+                    "- [{}] {} (id={}, iter={}/{}, verify=`{}`)",
+                    g.status.as_str(),
+                    g.title,
+                    g.id,
+                    g.current_iteration,
+                    g.budget.max_iterations,
+                    g.verify_cmd
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
     let prompt = format!(
         "You are the Project Control Orchestrator inside AI Board for project `{project_name}`.\n\
          Current board tasks:\n{task_summary}\n\n\
+         Current RSI Goals:\n{goal_summary}\n\n\
          Available agents: claude, codex, agy\n\
          Available skills you can attach to tasks: {available_skills}\n\
          Files currently attached in this chat: {attached_names}\n\n\
          {attachments_block}\
          {mem_prefix}\
-         IMPORTANT: Whenever the user asks to create one or more tasks (in Thai or English), \
+         IMPORTANT: Whenever the user asks to create tasks, create a Goal-Driven RSI objective, \
          record durable lessons into Graph Memory, or run RSI retro, you MUST emit one or more \
          exact action lines at the end of your reply so AI Board executes them automatically:\n\
          [ACTION:CREATE_TASK] <concise task title> | <optional skill_name> | <optional agent: claude/codex/agy> | <optional model> | <optional comma-separated attached file paths needed for this task>\n\
+         [ACTION:CREATE_GOAL] <concise goal title> | <verify_cmd e.g. cargo test> | <optional agent: claude/codex/agy> | <optional model>\n\
          [ACTION:ADD_MEMORY] <durable lesson or gotcha>\n\
          [ACTION:RUN_RETRO]\n\
          If any attached files from this chat are needed for a created task, include them in the 5th field.\n\
          All agents in this project automatically share findings through Graph Memory.\n\
-         Never modify CONSTRAINTS.md or bypass human approval.\n\n\
+         Never modify CONSTRAINTS.md, never approve Goals, and never bypass human approval.\n\n\
          User request:\n{input}"
     );
 
@@ -465,6 +555,31 @@ pub fn execute_agent_actions(
                         extras.join(", ")
                     ));
                 }
+            }
+        } else if let Some(payload) = line.strip_prefix("[ACTION:CREATE_GOAL]") {
+            let parts: Vec<&str> = payload.split('|').map(str::trim).collect();
+            let title = parts.first().copied().unwrap_or("");
+            if !title.is_empty() {
+                let verify_cmd = parts
+                    .get(1)
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("cargo test --offline --workspace");
+                let default_agent = db
+                    .get_project_default_agent(active_project_id)
+                    .unwrap_or_else(|_| "agy".to_string());
+                let agent = parts
+                    .get(2)
+                    .copied()
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or(default_agent.as_str());
+                let model = parts.get(3).copied().unwrap_or("");
+                let goal = Goal::new(active_project_id, title, title, verify_cmd, agent, model);
+                db.insert_goal(&goal)?;
+                executed.push(format!(
+                    "Created Goal `{}` — `{}` (verify: `{}`, press `V` on Board to launch)",
+                    goal.id, goal.title, goal.verify_cmd
+                ));
             }
         } else if let Some(lesson) = line.strip_prefix("[ACTION:ADD_MEMORY]") {
             let lesson = lesson.trim();
@@ -595,5 +710,39 @@ mod tests {
         assert_eq!(tasks[1].assigned_agent, "agy");
         assert_eq!(tasks[1].model, "gemini-2.5-pro");
         assert_eq!(tasks[1].attachments, vec!["brief.md"]);
+
+        // /goal + /goals + [ACTION:CREATE_GOAL]
+        let mut no_files = Vec::new();
+        match dispatch_chat_input(
+            tmp.path(),
+            &db,
+            DEFAULT_PROJECT_ID,
+            &mut no_files,
+            "/goal Ship parser | cargo test",
+        )
+        .expect("goal cmd")
+        {
+            ChatDispatch::Handled { reply, .. } => assert!(reply.contains("Ship parser")),
+            ChatDispatch::DelegateToAgent { .. } => panic!("expected handled"),
+        }
+        match dispatch_chat_input(tmp.path(), &db, DEFAULT_PROJECT_ID, &mut no_files, "/goals")
+            .expect("goals list")
+        {
+            ChatDispatch::Handled { reply, .. } => assert!(reply.contains("Ship parser")),
+            ChatDispatch::DelegateToAgent { .. } => panic!("expected handled"),
+        }
+        let goal_actions = execute_agent_actions(
+            tmp.path(),
+            &db,
+            DEFAULT_PROJECT_ID,
+            "[ACTION:CREATE_GOAL] Harden auth | cargo test -p aiboard-core | agy | Gemini Neon\n",
+        )
+        .expect("goal action");
+        assert_eq!(goal_actions.len(), 1);
+        let goals = db
+            .list_goals_for_project(DEFAULT_PROJECT_ID)
+            .expect("list goals");
+        assert_eq!(goals.len(), 2);
+        assert!(goals.iter().any(|g| g.title == "Harden auth"));
     }
 }
