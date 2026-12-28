@@ -1,0 +1,24 @@
+[package]
+name = "aiboard-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "aiboard"
+path = "src/main.rs"
+
+[dependencies]
+aiboard-core = { path = "../aiboard-core" }
+aiboard-db = { path = "../aiboard-db" }
+aiboard-memory = { path = "../aiboard-memory" }
+aiboard-rsi = { path = "../aiboard-rsi" }
+aiboard-runner = { path = "../aiboard-runner" }
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

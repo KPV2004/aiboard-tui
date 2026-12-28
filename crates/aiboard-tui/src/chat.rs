@@ -1,0 +1,586 @@
+use std::fs;
+use std::path::Path;
+
+use aiboard_core::guardrails::GuardrailPolicy;
+use aiboard_core::{
+    MemoryNodeKind, MemoryRelation, Project, Task, TaskStatus, discover_skills,
+    load_attachments_prompt_block, new_id, resolve_attachment_path,
+};
+use aiboard_db::Database;
+use aiboard_memory::GraphMemory;
+use aiboard_rsi::retro::run_retrospective;
+use anyhow::Result;
+
+pub enum ChatDispatch {
+    Handled {
+        reply: String,
+        switched_project_id: Option<String>,
+    },
+    DelegateToAgent {
+        prompt: String,
+    },
+}
+
+/// Extracts valid `@path/to/file` mentions from chat input that exist relative to `project_root`.
+pub fn extract_at_file_mentions(project_root: &Path, input: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for token in input.split_whitespace() {
+        if let Some(rest) = token.strip_prefix('@') {
+            let cleaned =
+                rest.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '"' | '\''));
+            if !cleaned.is_empty()
+                && resolve_attachment_path(project_root, cleaned).is_some()
+                && !found.iter().any(|existing| existing == cleaned)
+            {
+                found.push(cleaned.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// Prefer an exact existing path before treating commas as separators.
+pub fn attachment_batch(root: &Path, input: &str) -> Result<Vec<String>, String> {
+    let input = input.trim();
+    if resolve_attachment_path(root, input).is_some() {
+        return Ok(vec![input.to_owned()]);
+    }
+    input
+        .split(',')
+        .map(str::trim)
+        .map(|path| {
+            resolve_attachment_path(root, path)
+                .map(|_| path.to_owned())
+                .ok_or_else(|| {
+                    if path.is_empty() {
+                        "(empty path)".into()
+                    } else {
+                        path.to_owned()
+                    }
+                })
+        })
+        .collect()
+}
+
+pub fn extend_attachments(existing: &mut Vec<String>, paths: &[String]) {
+    for path in paths {
+        if !existing.contains(path) {
+            existing.push(path.clone());
+        }
+    }
+}
+
+/// Handles instant built-in project control commands (`/task`, `/project`, `/remember`,
+/// `/memory`, `/attach`, `/attachments`, `/clear-files`, `/retro`, `/status`, `/help`),
+/// auto-attaches inline `@file` mentions, or builds a context-rich orchestrator prompt
+/// with attached files for the local Agent CLI.
+pub fn dispatch_chat_input(
+    project_root: &Path,
+    db: &Database,
+    active_project_id: &str,
+    chat_attachments: &mut Vec<String>,
+    raw_input: &str,
+) -> Result<ChatDispatch> {
+    let input = raw_input.trim();
+
+    if let Some(raw_paths) = input.strip_prefix("/attach ") {
+        let reply = match attachment_batch(project_root, raw_paths) {
+            Ok(paths) => {
+                extend_attachments(chat_attachments, &paths);
+                format!(
+                    "Chat now has {} attached file(s). Use `/attachments` to list them.",
+                    chat_attachments.len()
+                )
+            }
+            Err(path) => format!("File not found: `{path}`"),
+        };
+        return Ok(ChatDispatch::Handled {
+            reply,
+            switched_project_id: None,
+        });
+    }
+
+    // Auto-attach any valid `@path` mentions found in the user's message.
+    for mentioned in extract_at_file_mentions(project_root, input) {
+        if !chat_attachments
+            .iter()
+            .any(|existing| existing == &mentioned)
+        {
+            chat_attachments.push(mentioned);
+        }
+    }
+
+    if input == "/help" || input == "help" {
+        return Ok(ChatDispatch::Handled {
+            reply: "\
+### Project Control Chat
+- **คุยภาษาคนทั่วไปได้เลย (ไม่ต้องพิมพ์ /slash):** เช่น *\"สร้าง task จาก @SPEC.md ใช้ skill security-and-hardening\"* → AI จะแตกงานพร้อมส่งต่อไฟล์แนบที่จำเป็นไปยังการ์ดงานให้อัตโนมัติ
+- `/attach <path[, path...]>` หรือพิมพ์ `@path/to/file` (หรือกด `f`) — แนบไฟล์เข้า Chat
+- `/attachments` · `/clear-files` — ดูรายการไฟล์แนบ / ล้างไฟล์แนบใน Chat
+- `/task <title>` — สร้างการ์ดงานด่วนแบบไม่รอ AI
+- `/project <name> [path]` — สร้างและสลับไปโปรเจกต์ใหม่
+- `/remember <lesson>` — บันทึก Lesson ลง Graph Memory (`petgraph`)
+- `/memory query <topic>` · `/memory hubs` — ค้นหา 2-hop Graph Memory / ดู Hubs
+- `/retro` · `/status` · `/help`"
+                .to_string(),
+            switched_project_id: None,
+        });
+    }
+
+    if input == "/attachments" {
+        let reply = if chat_attachments.is_empty() {
+            "No files currently attached to Chat. Press `f`, use `/attach <path[, path...]>`, or mention `@path`."
+                .to_string()
+        } else {
+            let mut out = format!("### Attached Files in Chat ({})\n", chat_attachments.len());
+            for f in chat_attachments.iter() {
+                out.push_str(&format!("- `{f}`\n"));
+            }
+            out
+        };
+        return Ok(ChatDispatch::Handled {
+            reply,
+            switched_project_id: None,
+        });
+    }
+
+    if input == "/clear-files" {
+        let count = chat_attachments.len();
+        chat_attachments.clear();
+        return Ok(ChatDispatch::Handled {
+            reply: format!("Cleared {count} attached file(s) from Chat."),
+            switched_project_id: None,
+        });
+    }
+
+    if input == "/status" {
+        let project = db.get_project(active_project_id)?;
+        let tasks = db.list_tasks_for_project(active_project_id)?;
+        let backlog = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Backlog)
+            .count();
+        let in_prog = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::InProgress)
+            .count();
+        let review = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Review)
+            .count();
+        let done = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Done)
+            .count();
+        let harness = db
+            .active_harness_version()?
+            .map(|h| h.version_tag)
+            .unwrap_or_else(|| "none".to_string());
+        let graph = GraphMemory::load(db, Some(active_project_id))?;
+        let proj_name = project
+            .as_ref()
+            .map(|p| p.name.as_str())
+            .unwrap_or("default");
+        let proj_path = project
+            .as_ref()
+            .map(|p| p.root_path.as_str())
+            .unwrap_or(".");
+        return Ok(ChatDispatch::Handled {
+            reply: format!(
+                "### Status: `{proj_name}`\n- **Path:** `{proj_path}`\n- **Tasks:** Backlog `{backlog}` · In Progress `{in_prog}` · Review `{review}` · Done `{done}`\n- **Active Harness:** `{harness}`\n- **Graph Memory:** `{}` nodes · `{}` edges",
+                graph.node_count(),
+                graph.edge_count()
+            ),
+            switched_project_id: None,
+        });
+    }
+
+    if let Some(title) = input.strip_prefix("/task ") {
+        let title = title.trim();
+        if !title.is_empty() {
+            let mut task = Task::new(title, "", "claude", "implementer");
+            task.project_id = active_project_id.to_string();
+            db.insert_task(&task)?;
+            return Ok(ChatDispatch::Handled {
+                reply: format!(
+                    "Created task **`{}`** (`{}`) in **Backlog**.",
+                    task.title, task.id
+                ),
+                switched_project_id: None,
+            });
+        }
+    }
+
+    if let Some(rest) = input.strip_prefix("/project ") {
+        let mut parts = rest.split_whitespace();
+        if let Some(name) = parts.next() {
+            let path = parts
+                .next()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| project_root.join(name).to_string_lossy().to_string());
+            fs::create_dir_all(&path)?;
+            let proj = Project::new(name, &path);
+            db.insert_project(&proj)?;
+            return Ok(ChatDispatch::Handled {
+                reply: format!(
+                    "Created & switched to project **`{}`** (`{}`).",
+                    proj.name, proj.root_path
+                ),
+                switched_project_id: Some(proj.id),
+            });
+        }
+    }
+
+    if let Some(lesson) = strip_any_prefix(
+        input,
+        &["/remember ", "/memory add ", "จำไว้ว่า ", "บันทึก memory "],
+    ) {
+        let lesson = lesson.trim();
+        if !lesson.is_empty() {
+            let key = new_id("lesson");
+            let lesson_node = db.upsert_memory_node(
+                active_project_id,
+                MemoryNodeKind::Lesson,
+                &key,
+                lesson,
+                2.0,
+            )?;
+            let proj_node = db.upsert_memory_node(
+                active_project_id,
+                MemoryNodeKind::Project,
+                active_project_id,
+                active_project_id,
+                0.5,
+            )?;
+            db.insert_memory_edge(
+                &lesson_node.id,
+                &proj_node.id,
+                MemoryRelation::AppliesTo,
+                1.5,
+                "chat",
+            )?;
+            return Ok(ChatDispatch::Handled {
+                reply: format!("Saved lesson to Graph Memory: **{}**", lesson_node.label),
+                switched_project_id: None,
+            });
+        }
+    }
+
+    if let Some(topic) = input.strip_prefix("/memory query ") {
+        let topic = topic.trim();
+        let graph = GraphMemory::load(db, Some(active_project_id))?;
+        let pack = graph.retrieve_context(topic, 2, 6);
+        let reply = if pack.items.is_empty() {
+            format!("No Graph Memory matches for `{topic}`.")
+        } else {
+            let mut out = format!("### Graph Memory Results for `{topic}`\n");
+            for item in pack.items {
+                out.push_str("- ");
+                out.push_str(&item);
+                out.push('\n');
+            }
+            out
+        };
+        return Ok(ChatDispatch::Handled {
+            reply,
+            switched_project_id: None,
+        });
+    }
+
+    if input == "/memory hubs" {
+        let graph = GraphMemory::load(db, Some(active_project_id))?;
+        let hubs = graph.top_hubs(8);
+        let reply = if hubs.is_empty() {
+            "Graph Memory is empty. Use `/remember <lesson>` or run tasks first.".to_string()
+        } else {
+            let mut out = format!(
+                "### Top Graph Memory Hubs ({} nodes, {} edges)\n",
+                graph.node_count(),
+                graph.edge_count()
+            );
+            for hub in hubs {
+                out.push_str(&format!(
+                    "- `[{}]` {} (deg={}, score={:.1})\n",
+                    hub.node.kind.as_str(),
+                    hub.node.label,
+                    hub.degree,
+                    hub.weighted_score
+                ));
+            }
+            out
+        };
+        return Ok(ChatDispatch::Handled {
+            reply,
+            switched_project_id: None,
+        });
+    }
+
+    if input == "/retro" {
+        let created = run_retrospective(project_root, db, GuardrailPolicy::default())?;
+        let reply = if created.is_empty() {
+            "Retro complete: no new recurring failure patterns (`>= 2`) outside cooldown."
+                .to_string()
+        } else {
+            let mut out = format!("Retro queued **{}** `[RSI]` proposal(s):\n", created.len());
+            for prop in created {
+                out.push_str(&format!(
+                    "- `{}` — {} (`{}`)\n",
+                    prop.id, prop.title, prop.target_path
+                ));
+            }
+            out
+        };
+        return Ok(ChatDispatch::Handled {
+            reply,
+            switched_project_id: None,
+        });
+    }
+
+    // Free-form prompt -> delegate to configured local Agent CLI with project context + safe action protocol.
+    let project_name = db
+        .get_project(active_project_id)?
+        .map(|p| p.name)
+        .unwrap_or_else(|| "default".to_string());
+    let tasks = db.list_tasks_for_project(active_project_id)?;
+    let task_summary: String = if tasks.is_empty() {
+        "(no tasks yet)".to_string()
+    } else {
+        tasks
+            .iter()
+            .take(12)
+            .map(|t| {
+                format!(
+                    "- [{}] {} ({})",
+                    t.status.label(),
+                    t.title,
+                    t.assigned_agent
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let graph = GraphMemory::load(db, Some(active_project_id))?;
+    let mem_prefix = graph.retrieve_context(input, 2, 5).format_prompt_prefix();
+    let available_skills: String = discover_skills(project_root)
+        .into_iter()
+        .take(30)
+        .map(|s| s.name)
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let attachments_block = load_attachments_prompt_block(project_root, chat_attachments);
+    let attached_names = if chat_attachments.is_empty() {
+        "(none)".to_string()
+    } else {
+        chat_attachments.join(", ")
+    };
+
+    let prompt = format!(
+        "You are the Project Control Orchestrator inside AI Board for project `{project_name}`.\n\
+         Current board tasks:\n{task_summary}\n\n\
+         Available agents: claude, codex, agy\n\
+         Available skills you can attach to tasks: {available_skills}\n\
+         Files currently attached in this chat: {attached_names}\n\n\
+         {attachments_block}\
+         {mem_prefix}\
+         IMPORTANT: Whenever the user asks to create one or more tasks (in Thai or English), \
+         record durable lessons into Graph Memory, or run RSI retro, you MUST emit one or more \
+         exact action lines at the end of your reply so AI Board executes them automatically:\n\
+         [ACTION:CREATE_TASK] <concise task title> | <optional skill_name> | <optional agent: claude/codex/agy> | <optional model> | <optional comma-separated attached file paths needed for this task>\n\
+         [ACTION:ADD_MEMORY] <durable lesson or gotcha>\n\
+         [ACTION:RUN_RETRO]\n\
+         If any attached files from this chat are needed for a created task, include them in the 5th field.\n\
+         All agents in this project automatically share findings through Graph Memory.\n\
+         Never modify CONSTRAINTS.md or bypass human approval.\n\n\
+         User request:\n{input}"
+    );
+
+    Ok(ChatDispatch::DelegateToAgent { prompt })
+}
+
+/// Parses and executes safe `[ACTION:...]` directives emitted by an Agent CLI chat response.
+pub fn execute_agent_actions(
+    project_root: &Path,
+    db: &Database,
+    active_project_id: &str,
+    agent_output: &str,
+) -> Result<Vec<String>> {
+    let mut executed = Vec::new();
+    for raw_line in agent_output.lines() {
+        let line = raw_line.trim().trim_start_matches("- ").trim();
+        if let Some(payload) = line.strip_prefix("[ACTION:CREATE_TASK]") {
+            let parts: Vec<&str> = payload.split('|').map(str::trim).collect();
+            let title = parts.first().copied().unwrap_or("");
+            let skill = parts.get(1).copied().unwrap_or("");
+            let agent = parts
+                .get(2)
+                .copied()
+                .filter(|a| !a.is_empty())
+                .unwrap_or("claude");
+            let model = parts.get(3).copied().unwrap_or("");
+            let files_csv = parts.get(4).copied().unwrap_or("");
+            let mut attachments = Vec::new();
+            for raw_f in files_csv.split(',') {
+                let cleaned = raw_f.trim().trim_start_matches('@');
+                if !cleaned.is_empty()
+                    && resolve_attachment_path(project_root, cleaned).is_some()
+                    && !attachments.iter().any(|existing| existing == cleaned)
+                {
+                    attachments.push(cleaned.to_string());
+                }
+            }
+            if !title.is_empty() {
+                let mut task = Task::new(title, "", agent, "implementer");
+                task.project_id = active_project_id.to_string();
+                task.skill = skill.to_string();
+                task.model = model.to_string();
+                task.attachments = attachments;
+                db.insert_task(&task)?;
+                let agent_desc = if model.is_empty() {
+                    agent.to_string()
+                } else {
+                    format!("{agent}:{model}")
+                };
+                let mut extras = Vec::new();
+                if !skill.is_empty() {
+                    extras.push(format!("skill: `{skill}`"));
+                }
+                if !task.attachments.is_empty() {
+                    extras.push(format!("files: {}", task.attachments.join(", ")));
+                }
+                if extras.is_empty() {
+                    executed.push(format!("Created task `{}` ({agent_desc})", task.title));
+                } else {
+                    executed.push(format!(
+                        "Created task `{}` ({agent_desc}, {})",
+                        task.title,
+                        extras.join(", ")
+                    ));
+                }
+            }
+        } else if let Some(lesson) = line.strip_prefix("[ACTION:ADD_MEMORY]") {
+            let lesson = lesson.trim();
+            if !lesson.is_empty() {
+                let key = new_id("lesson");
+                let node = db.upsert_memory_node(
+                    active_project_id,
+                    MemoryNodeKind::Lesson,
+                    &key,
+                    lesson,
+                    2.0,
+                )?;
+                let proj = db.upsert_memory_node(
+                    active_project_id,
+                    MemoryNodeKind::Project,
+                    active_project_id,
+                    active_project_id,
+                    0.5,
+                )?;
+                db.insert_memory_edge(&node.id, &proj.id, MemoryRelation::AppliesTo, 1.5, "ai")?;
+                executed.push(format!("Saved memory lesson `{}`", node.label));
+            }
+        } else if line == "[ACTION:RUN_RETRO]" {
+            let created = run_retrospective(project_root, db, GuardrailPolicy::default())?;
+            executed.push(format!(
+                "Ran RSI Retro ({} proposal(s) queued)",
+                created.len()
+            ));
+        }
+    }
+    Ok(executed)
+}
+
+fn strip_any_prefix<'a>(input: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    for prefix in prefixes {
+        if let Some(rest) = input.strip_prefix(prefix) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aiboard_core::DEFAULT_PROJECT_ID;
+    use tempfile::TempDir;
+
+    #[test]
+    fn chat_commands_create_tasks_memory_and_execute_agent_actions() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        db.ensure_default_project("ratatui", &tmp.path().to_string_lossy())
+            .expect("default proj");
+
+        let mut chat_files: Vec<String> = Vec::new();
+        fs::write(tmp.path().join("brief.md"), "Auth spec details").expect("write brief");
+
+        // Natural Thai request with @file mention auto-attaches brief.md & delegates to AI
+        let natural = dispatch_chat_input(
+            tmp.path(),
+            &db,
+            DEFAULT_PROJECT_ID,
+            &mut chat_files,
+            "สร้าง task ให้ฉันหน่อยจาก @brief.md",
+        )
+        .expect("natural");
+        assert!(matches!(natural, ChatDispatch::DelegateToAgent { .. }));
+        assert_eq!(chat_files, vec!["brief.md"]);
+
+        let res = dispatch_chat_input(
+            tmp.path(),
+            &db,
+            DEFAULT_PROJECT_ID,
+            &mut chat_files,
+            "/task ทำระบบ login",
+        )
+        .expect("create task");
+        assert!(matches!(res, ChatDispatch::Handled { .. }));
+        assert_eq!(
+            db.list_tasks_for_project(DEFAULT_PROJECT_ID)
+                .expect("tasks")
+                .len(),
+            1
+        );
+
+        let mem = dispatch_chat_input(
+            tmp.path(),
+            &db,
+            DEFAULT_PROJECT_ID,
+            &mut chat_files,
+            "จำไว้ว่า agy ต้องส่ง flag -p เสมอ",
+        )
+        .expect("remember");
+        assert!(matches!(mem, ChatDispatch::Handled { .. }));
+
+        let q = dispatch_chat_input(
+            tmp.path(),
+            &db,
+            DEFAULT_PROJECT_ID,
+            &mut chat_files,
+            "/memory query agy",
+        )
+        .expect("query");
+        match q {
+            ChatDispatch::Handled { reply, .. } => assert!(reply.contains("agy")),
+            ChatDispatch::DelegateToAgent { .. } => panic!("expected handled"),
+        }
+
+        let actions = execute_agent_actions(
+            tmp.path(),
+            &db,
+            DEFAULT_PROJECT_ID,
+            "Here is the plan:\n[ACTION:CREATE_TASK] Add JWT middleware | security-and-hardening | agy | gemini-2.5-pro | brief.md\n[ACTION:ADD_MEMORY] Always validate exp claim\n",
+        )
+        .expect("actions");
+        assert_eq!(actions.len(), 2);
+        let tasks = db
+            .list_tasks_for_project(DEFAULT_PROJECT_ID)
+            .expect("tasks after action");
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[1].skill, "security-and-hardening");
+        assert_eq!(tasks[1].assigned_agent, "agy");
+        assert_eq!(tasks[1].model, "gemini-2.5-pro");
+        assert_eq!(tasks[1].attachments, vec!["brief.md"]);
+    }
+}

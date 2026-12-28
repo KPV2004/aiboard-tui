@@ -1,0 +1,13 @@
+[package]
+name = "aiboard-rsi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aiboard-core = { path = "../aiboard-core" }
+aiboard-db = { path = "../aiboard-db" }
+chrono.workspace = true
+similar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true

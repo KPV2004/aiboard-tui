@@ -1,0 +1,14 @@
+[package]
+name = "aiboard-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aiboard-core = { path = "../aiboard-core" }
+aiboard-db = { path = "../aiboard-db" }
+petgraph.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true

@@ -1,0 +1,2668 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::Instant;
+
+use aiboard_core::guardrails::GuardrailPolicy;
+use aiboard_core::{
+    ChatMessage, ChatRole, DEFAULT_PROJECT_ID, EvalRun, EvalStatus, FailureTag, HarnessVersion,
+    MemoryEdge, MemoryHub, MemoryNode, MemoryNodeKind, Project, ProposalCategory, ProposalStatus,
+    QuarantinePolicy, RsiMetricsSummary, RsiProposal, RunEvent, RunRecord, RunStatus, SkillEntry,
+    Task, TaskKind, TaskStatus, discover_skills, load_attachments_prompt_block,
+    load_models_for_agent, load_skill_instructions, new_id, next_agent,
+};
+use aiboard_db::Database;
+use aiboard_memory::{GraphMemory, record_proposal_to_memory, record_run_to_memory};
+use aiboard_rsi::eval::run_shadow_eval;
+use aiboard_rsi::harness::{approve_and_promote, init_harness, reject_proposal, rollback_harness};
+use aiboard_rsi::quarantine::evaluate_quarantine;
+use aiboard_rsi::retro::{build_unified_diff, run_retrospective};
+use aiboard_runner::{AgentCommandSpec, AgentRunner, PtyAgentRunner, RunRequest, classify_failure};
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::chat::{
+    ChatDispatch, attachment_batch, dispatch_chat_input, execute_agent_actions, extend_attachments,
+};
+use crate::clipboard::{ClipboardPayload, extract_existing_paths, read_clipboard};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    Board,
+    RsiMetrics,
+    Proposals,
+    Memory,
+    Chat,
+}
+
+impl ActiveTab {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Board => Self::RsiMetrics,
+            Self::RsiMetrics => Self::Proposals,
+            Self::Proposals => Self::Memory,
+            Self::Memory => Self::Chat,
+            Self::Chat => Self::Board,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    Normal,
+    NewTaskTitle,
+    EditTaskTitle,
+    EditTaskDescription,
+    ConfirmDeleteTask,
+    SelectModel,
+    CustomModelInput,
+    SelectSkill,
+    NewProjectName,
+    NewProjectPath,
+    ViewOutput,
+    ViewLiveOutput,
+    Help,
+    ChatInput,
+    AskUserChoice,
+    AskUserOtherInput,
+    ViewMemoryDetail,
+    AttachFileInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskUserKind {
+    SelectModelForRetry { task_id: String, agent: String },
+    ClarifyTask { task_id: String },
+    ClarifyChat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskUserPrompt {
+    pub title: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub kind: AskUserKind,
+}
+
+/// Parses `error: invalid model selection ... Available models:\n  Model A\n  Model B`
+/// into an interactive `AskUserPrompt`.
+pub fn parse_invalid_model_prompt(
+    output: &str,
+    task_id: &str,
+    agent: &str,
+    fallback_models: Vec<String>,
+) -> Option<AskUserPrompt> {
+    let lower = output.to_ascii_lowercase();
+    if !lower.contains("invalid model") && !lower.contains("is not recognized as a known model") {
+        return None;
+    }
+
+    let mut options: Vec<String> = Vec::new();
+    let mut in_list = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed
+            .to_ascii_lowercase()
+            .starts_with("available models:")
+        {
+            in_list = true;
+            continue;
+        }
+        if in_list {
+            if trimmed.is_empty() {
+                if !options.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            options.push(trimmed.to_string());
+        }
+    }
+
+    if options.is_empty() {
+        options = fallback_models
+            .into_iter()
+            .filter(|m| !m.is_empty())
+            .collect();
+    }
+
+    Some(AskUserPrompt {
+        title: format!(" Invalid Model for `{agent}` — Pick a Valid Model "),
+        question: format!(
+            "Model selection failed for `{agent}`. Choose a model below (or Other) to update & retry:"
+        ),
+        options,
+        kind: AskUserKind::SelectModelForRetry {
+            task_id: task_id.to_string(),
+            agent: agent.to_string(),
+        },
+    })
+}
+
+/// Parses `[ASK_USER] <question> | <opt1> | <opt2> ...` emitted by a blocked agent.
+pub fn parse_ask_user_directive(output: &str, kind: AskUserKind) -> Option<AskUserPrompt> {
+    for raw_line in output.lines() {
+        let line = raw_line.trim().trim_start_matches("- ").trim();
+        if let Some(payload) = line.strip_prefix("[ASK_USER]") {
+            let parts: Vec<String> = payload
+                .split('|')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some((question, opts)) = parts.split_first() {
+                return Some(AskUserPrompt {
+                    title: " Agent Needs Your Input ".to_string(),
+                    question: question.clone(),
+                    options: opts.to_vec(),
+                    kind,
+                });
+            }
+        }
+    }
+    None
+}
+
+pub enum ChatRunnerMessage {
+    Chunk(String),
+    Finished {
+        project_id: String,
+        outcome: Result<aiboard_runner::RunOutcome, String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardFocus {
+    Board,
+    Sidebar,
+}
+
+const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Strips ANSI CSI/OSC escape sequences and normalizes carriage returns for clean TUI display.
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub enum RunnerMessage {
+    Chunk(String),
+    Finished {
+        task_id: String,
+        agent: String,
+        model: String,
+        role: String,
+        harness_version: Option<String>,
+        started_at: DateTime<Utc>,
+        outcome: Result<aiboard_runner::RunOutcome, String>,
+    },
+}
+
+pub struct App {
+    pub project_root: PathBuf,
+    pub db: Database,
+    pub active_tab: ActiveTab,
+    pub board_focus: BoardFocus,
+    pub sidebar_collapsed: bool,
+    pub input_mode: InputMode,
+    pub input_buffer: String,
+    pub input_cursor: usize,
+    editing_task: Option<Task>,
+    pub pending_project_name: String,
+    pub projects: Vec<Project>,
+    pub active_project_id: String,
+    pub selected_project_idx: usize,
+    pub model_options: Vec<String>,
+    pub selected_model_idx: usize,
+    pub model_picker_for_chat: bool,
+    pub skill_options: Vec<SkillEntry>,
+    pub selected_skill_idx: usize,
+    pub active_ask: Option<AskUserPrompt>,
+    pub selected_ask_idx: usize,
+    pub tasks: Vec<Task>,
+    pub selected_col: usize,
+    pub selected_row: usize,
+    pub proposals: Vec<RsiProposal>,
+    pub selected_proposal: usize,
+    pub latest_evals: HashMap<String, EvalRun>,
+    pub metrics: RsiMetricsSummary,
+    pub memory_node_count: usize,
+    pub memory_edge_count: usize,
+    pub memory_hubs: Vec<MemoryHub>,
+    pub memory_edges: Vec<MemoryEdge>,
+    pub memory_lessons: Vec<MemoryNode>,
+    pub selected_memory_idx: usize,
+    pub memory_detail_scroll: u16,
+    pub chat_messages: Vec<ChatMessage>,
+    pub chat_streaming: String,
+    pub chat_draft: String,
+    pub chat_draft_cursor: usize,
+    pub chat_attachments: Vec<String>,
+    pub attach_for_chat: bool,
+    pub chat_agent: String,
+    pub chat_model: String,
+    pub active_harness: Option<HarnessVersion>,
+    pub live_output: String,
+    pub selected_task_output: String,
+    pub output_scroll: u16,
+    pub tick_count: u64,
+    pub running_started: Option<Instant>,
+    pub status_message: String,
+    pub should_quit: bool,
+    running_rx: Option<Receiver<RunnerMessage>>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    chat_rx: Option<Receiver<ChatRunnerMessage>>,
+    chat_cancel_flag: Option<Arc<AtomicBool>>,
+}
+
+impl App {
+    pub fn new(project_root: PathBuf, mut db: Database) -> Result<Self> {
+        let init_status = match init_harness(&project_root, &mut db) {
+            Ok(_) => "Ready — 1/2/3 Tabs | s Sidebar | P New Project | n New Task | r Run | Enter/o View Output".to_string(),
+            Err(err) => format!("Ready (harness init warning: {err})"),
+        };
+        let default_name = project_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        let _ = db.ensure_default_project(&default_name, &project_root.to_string_lossy());
+
+        let mut app = Self {
+            project_root,
+            db,
+            active_tab: ActiveTab::Board,
+            board_focus: BoardFocus::Board,
+            sidebar_collapsed: false,
+            input_mode: InputMode::Normal,
+            input_buffer: String::new(),
+            input_cursor: 0,
+            editing_task: None,
+            pending_project_name: String::new(),
+            projects: Vec::new(),
+            active_project_id: DEFAULT_PROJECT_ID.to_string(),
+            selected_project_idx: 0,
+            model_options: Vec::new(),
+            selected_model_idx: 0,
+            model_picker_for_chat: false,
+            skill_options: Vec::new(),
+            selected_skill_idx: 0,
+            active_ask: None,
+            selected_ask_idx: 0,
+            tasks: Vec::new(),
+            selected_col: 0,
+            selected_row: 0,
+            proposals: Vec::new(),
+            selected_proposal: 0,
+            latest_evals: HashMap::new(),
+            metrics: RsiMetricsSummary::default(),
+            memory_node_count: 0,
+            memory_edge_count: 0,
+            memory_hubs: Vec::new(),
+            memory_edges: Vec::new(),
+            memory_lessons: Vec::new(),
+            selected_memory_idx: 0,
+            memory_detail_scroll: 0,
+            chat_messages: Vec::new(),
+            chat_streaming: String::new(),
+            chat_draft: String::new(),
+            chat_draft_cursor: 0,
+            chat_attachments: Vec::new(),
+            attach_for_chat: false,
+            chat_agent: "claude".to_string(),
+            chat_model: String::new(),
+            active_harness: None,
+            live_output: String::new(),
+            selected_task_output: String::new(),
+            output_scroll: 0,
+            tick_count: 0,
+            running_started: None,
+            status_message: init_status,
+            should_quit: false,
+            running_rx: None,
+            cancel_flag: None,
+            chat_rx: None,
+            chat_cancel_flag: None,
+        };
+        app.reload()?;
+        Ok(app)
+    }
+
+    pub fn active_project(&self) -> Option<&Project> {
+        self.projects
+            .iter()
+            .find(|p| p.id == self.active_project_id)
+            .or_else(|| self.projects.first())
+    }
+
+    pub fn spinner_frame(&self) -> &'static str {
+        let idx = usize::try_from(self.tick_count).unwrap_or(0) % SPINNER_FRAMES.len();
+        SPINNER_FRAMES[idx]
+    }
+
+    pub fn elapsed_label(&self) -> String {
+        let secs = self
+            .running_started
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    }
+
+    pub fn active_output_text(&self) -> &str {
+        if self.input_mode == InputMode::ViewLiveOutput
+            || self.is_running()
+            || (!self.live_output.is_empty() && !self.can_approve_task())
+        {
+            &self.live_output
+        } else {
+            &self.selected_task_output
+        }
+    }
+
+    pub fn tick(&mut self) {
+        self.tick_count = self.tick_count.wrapping_add(1);
+    }
+
+    pub fn clear_input(&mut self) {
+        self.input_buffer.clear();
+        self.input_cursor = 0;
+    }
+
+    pub fn set_input(&mut self, value: String) {
+        self.input_cursor = value.chars().count();
+        self.input_buffer = value;
+    }
+
+    fn char_to_byte_idx(&self, char_idx: usize) -> usize {
+        self.input_buffer
+            .char_indices()
+            .nth(char_idx)
+            .map(|(byte_idx, _)| byte_idx)
+            .unwrap_or(self.input_buffer.len())
+    }
+
+    /// Handles full cursor-aware text editing (`Left`/`Right`/`Home`/`End`/`Backspace`/`Delete`/Ctrl+A/E/char).
+    /// Returns `true` if the key was handled as a text edit or cursor movement.
+    pub fn edit_input_key(&mut self, key: KeyEvent) -> bool {
+        let len = self.input_buffer.chars().count();
+        self.input_cursor = self.input_cursor.min(len);
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('a') => {
+                    self.input_cursor = 0;
+                    return true;
+                }
+                KeyCode::Char('e') => {
+                    self.input_cursor = len;
+                    return true;
+                }
+                KeyCode::Char('u') => {
+                    let byte_idx = self.char_to_byte_idx(self.input_cursor);
+                    self.input_buffer.drain(..byte_idx);
+                    self.input_cursor = 0;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        match key.code {
+            KeyCode::Left => {
+                self.input_cursor = self.input_cursor.saturating_sub(1);
+                true
+            }
+            KeyCode::Right => {
+                if self.input_cursor < len {
+                    self.input_cursor += 1;
+                }
+                true
+            }
+            KeyCode::Home => {
+                self.input_cursor = 0;
+                true
+            }
+            KeyCode::End => {
+                self.input_cursor = len;
+                true
+            }
+            KeyCode::Backspace => {
+                if self.input_cursor > 0 {
+                    let start = self.char_to_byte_idx(self.input_cursor - 1);
+                    let end = self.char_to_byte_idx(self.input_cursor);
+                    self.input_buffer.drain(start..end);
+                    self.input_cursor -= 1;
+                }
+                true
+            }
+            KeyCode::Delete => {
+                if self.input_cursor < len {
+                    let start = self.char_to_byte_idx(self.input_cursor);
+                    let end = self.char_to_byte_idx(self.input_cursor + 1);
+                    self.input_buffer.drain(start..end);
+                }
+                true
+            }
+            KeyCode::Char(c) => {
+                let byte_idx = self.char_to_byte_idx(self.input_cursor);
+                self.input_buffer.insert(byte_idx, c);
+                self.input_cursor += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn input_with_cursor(&self) -> String {
+        let byte_idx = self.char_to_byte_idx(self.input_cursor);
+        let (left, right) = self.input_buffer.split_at(byte_idx);
+        format!("{left}│{right}")
+    }
+
+    pub fn insert_str_at_cursor(&mut self, text: &str) {
+        let sanitized = text.replace(['\r', '\n'], " ");
+        let byte_idx = self.char_to_byte_idx(self.input_cursor);
+        self.input_buffer.insert_str(byte_idx, &sanitized);
+        self.input_cursor += sanitized.chars().count();
+        if self.input_mode == InputMode::ChatInput {
+            self.chat_draft = self.input_buffer.clone();
+            self.chat_draft_cursor = self.input_cursor;
+        }
+    }
+
+    /// Handles terminal bracketed paste (`Cmd+V` or dragging a file from Finder into terminal).
+    pub fn handle_paste(&mut self, pasted: &str) {
+        if matches!(
+            self.input_mode,
+            InputMode::EditTaskTitle | InputMode::EditTaskDescription
+        ) {
+            self.insert_str_at_cursor(pasted);
+            return;
+        }
+        let base_dir = self.project_root_for(&self.active_project_id);
+        let files = extract_existing_paths(&base_dir, pasted);
+        if !files.is_empty() {
+            self.attach_paths_to_active_context(&files);
+            return;
+        }
+        if matches!(
+            self.input_mode,
+            InputMode::ChatInput
+                | InputMode::NewTaskTitle
+                | InputMode::CustomModelInput
+                | InputMode::NewProjectName
+                | InputMode::NewProjectPath
+                | InputMode::AttachFileInput
+                | InputMode::AskUserOtherInput
+        ) {
+            self.insert_str_at_cursor(pasted);
+        }
+    }
+
+    /// Reads image (PNG/TIFF), Finder file, or text directly from the macOS clipboard (`Ctrl+V`).
+    pub fn paste_from_os_clipboard(&mut self) {
+        let base_dir = self.project_root_for(&self.active_project_id);
+        match read_clipboard(&base_dir) {
+            Ok(ClipboardPayload::Files(files)) => {
+                if matches!(
+                    self.input_mode,
+                    InputMode::EditTaskTitle | InputMode::EditTaskDescription
+                ) {
+                    self.insert_str_at_cursor(&files.join(" "));
+                } else {
+                    self.attach_paths_to_active_context(&files);
+                }
+            }
+            Ok(ClipboardPayload::Text(text)) => {
+                if matches!(
+                    self.input_mode,
+                    InputMode::ChatInput
+                        | InputMode::NewTaskTitle
+                        | InputMode::EditTaskTitle
+                        | InputMode::EditTaskDescription
+                        | InputMode::CustomModelInput
+                        | InputMode::NewProjectName
+                        | InputMode::NewProjectPath
+                        | InputMode::AttachFileInput
+                        | InputMode::AskUserOtherInput
+                ) {
+                    self.insert_str_at_cursor(&text);
+                    self.status_message = "Pasted text from clipboard".to_string();
+                } else {
+                    self.status_message =
+                        "Clipboard has text (enter typing mode or copy an image/file to attach)"
+                            .to_string();
+                }
+            }
+            Ok(ClipboardPayload::Empty) => {
+                self.status_message = "Clipboard is empty".to_string();
+            }
+            Err(err) => {
+                self.status_message = format!("Clipboard error: {err}");
+            }
+        }
+    }
+
+    pub fn short_attachment_name(path: &str) -> String {
+        let base = Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path);
+        let chars: Vec<char> = base.chars().collect();
+        if chars.len() <= 22 {
+            return base.to_string();
+        }
+        let head: String = chars[..10].iter().collect();
+        let tail: String = chars[chars.len() - 10..].iter().collect();
+        format!("{head}…{tail}")
+    }
+
+    pub fn format_attachment_chips(paths: &[String], max_shown: usize) -> String {
+        if paths.is_empty() {
+            return String::new();
+        }
+        let shown: Vec<String> = paths
+            .iter()
+            .take(max_shown)
+            .map(|p| Self::short_attachment_name(p))
+            .collect();
+        let extra = paths.len().saturating_sub(max_shown);
+        if extra > 0 {
+            format!("{} files: {} +{extra} more", paths.len(), shown.join(", "))
+        } else if paths.len() > 1 {
+            format!("{} files: {}", paths.len(), shown.join(", "))
+        } else {
+            shown.join(", ")
+        }
+    }
+
+    fn attach_paths_to_active_context(&mut self, paths: &[String]) {
+        let short_list = Self::format_attachment_chips(paths, 2);
+        if self.active_tab == ActiveTab::Chat || self.input_mode == InputMode::ChatInput {
+            extend_attachments(&mut self.chat_attachments, paths);
+            self.status_message = format!("Attached to Chat: {short_list}");
+        } else if let Some(task) = self.selected_task().cloned() {
+            let mut list = task.attachments;
+            extend_attachments(&mut list, paths);
+            match self.db.update_task_attachments(&task.id, &list) {
+                Ok(()) => {
+                    self.status_message = format!("Attached to `{}`: {short_list}", task.title);
+                    self.reload_or_report();
+                }
+                Err(err) => self.status_message = format!("DB error attaching file: {err}"),
+            }
+        } else {
+            extend_attachments(&mut self.chat_attachments, paths);
+            self.status_message = format!("Attached to Chat (`c`): {short_list}");
+        }
+    }
+
+    fn append_live_output(&mut self, chunk: &str) {
+        const MAX_OUTPUT_BYTES: usize = 65_536;
+        let cleaned = strip_ansi(chunk);
+        self.live_output.push_str(&cleaned);
+        if self.live_output.len() > MAX_OUTPUT_BYTES {
+            let mut start = self.live_output.len() - MAX_OUTPUT_BYTES;
+            while start < self.live_output.len() && !self.live_output.is_char_boundary(start) {
+                start += 1;
+            }
+            self.live_output = self.live_output[start..].to_string();
+        }
+    }
+
+    fn log_file_path(&self, run_id: &str) -> PathBuf {
+        self.project_root
+            .join(".aiboard/logs")
+            .join(format!("{run_id}.log"))
+    }
+
+    fn save_run_log(&self, run_id: &str, content: &str) {
+        let path = self.log_file_path(run_id);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, strip_ansi(content));
+    }
+
+    pub fn refresh_selected_task_output(&mut self) {
+        let Some(task_id) = self.selected_task().map(|t| t.id.clone()) else {
+            self.selected_task_output.clear();
+            return;
+        };
+        match self.db.latest_run_for_task(&task_id) {
+            Ok(Some(run)) => {
+                let path = self.log_file_path(&run.id);
+                if let Ok(full) = fs::read_to_string(&path) {
+                    self.selected_task_output = full;
+                } else {
+                    self.selected_task_output = strip_ansi(&run.log_excerpt);
+                }
+            }
+            _ => {
+                self.selected_task_output.clear();
+            }
+        }
+    }
+
+    fn reload_or_report(&mut self) {
+        if let Err(err) = self.reload() {
+            self.status_message = format!("Reload error: {err}");
+        }
+    }
+
+    pub fn reload(&mut self) -> Result<()> {
+        self.projects = self.db.list_projects()?;
+        if !self.projects.iter().any(|p| p.id == self.active_project_id)
+            && let Some(first) = self.projects.first()
+        {
+            self.active_project_id = first.id.clone();
+        }
+        if self.projects.is_empty() {
+            self.selected_project_idx = 0;
+        } else if self.selected_project_idx >= self.projects.len() {
+            self.selected_project_idx = self.projects.len() - 1;
+        }
+
+        self.tasks = self.db.list_tasks_for_project(&self.active_project_id)?;
+        self.proposals = self.db.list_proposals()?;
+        self.latest_evals.clear();
+        for prop in &self.proposals {
+            if let Some(eval) = self.db.latest_eval_run_for_proposal(&prop.id)? {
+                self.latest_evals.insert(prop.id.clone(), eval);
+            }
+        }
+        self.metrics = self.db.metrics_summary()?;
+        if let Ok(graph) = GraphMemory::load(&self.db, Some(&self.active_project_id)) {
+            self.memory_node_count = graph.node_count();
+            self.memory_edge_count = graph.edge_count();
+            self.memory_hubs = graph.top_hubs(40);
+        }
+        self.memory_edges = self.db.list_memory_edges()?;
+        if self.memory_hubs.is_empty() {
+            self.selected_memory_idx = 0;
+        } else if self.selected_memory_idx >= self.memory_hubs.len() {
+            self.selected_memory_idx = self.memory_hubs.len() - 1;
+        }
+        self.memory_lessons = self
+            .db
+            .list_memory_nodes(Some(&self.active_project_id))?
+            .into_iter()
+            .filter(|n| {
+                matches!(
+                    n.kind,
+                    MemoryNodeKind::Lesson | MemoryNodeKind::Proposal | MemoryNodeKind::FailureTag
+                )
+            })
+            .take(20)
+            .collect();
+        self.chat_messages = self
+            .db
+            .list_chat_messages_for_project(&self.active_project_id, 60)?;
+        self.active_harness = self.db.active_harness_version()?;
+
+        let col_len = self.tasks_in_col(self.selected_col).len();
+        if col_len == 0 {
+            self.selected_row = 0;
+        } else if self.selected_row >= col_len {
+            self.selected_row = col_len - 1;
+        }
+
+        if self.proposals.is_empty() {
+            self.selected_proposal = 0;
+        } else if self.selected_proposal >= self.proposals.len() {
+            self.selected_proposal = self.proposals.len() - 1;
+        }
+        self.refresh_selected_task_output();
+        Ok(())
+    }
+
+    pub fn tasks_in_col(&self, col: usize) -> Vec<&Task> {
+        let status = TaskStatus::ALL
+            .get(col)
+            .copied()
+            .unwrap_or(TaskStatus::Backlog);
+        self.tasks.iter().filter(|t| t.status == status).collect()
+    }
+
+    pub fn selected_task(&self) -> Option<&Task> {
+        self.tasks_in_col(self.selected_col)
+            .get(self.selected_row)
+            .copied()
+    }
+
+    pub fn selected_proposal(&self) -> Option<&RsiProposal> {
+        self.proposals.get(self.selected_proposal)
+    }
+
+    pub fn selected_memory_hub(&self) -> Option<&MemoryHub> {
+        self.memory_hubs.get(self.selected_memory_idx)
+    }
+
+    pub fn format_selected_memory_detail(&self) -> String {
+        let Some(hub) = self.selected_memory_hub() else {
+            return "No memory node selected.".to_string();
+        };
+        let node = &hub.node;
+        let mut out = format!(
+            "### [{}] {}\n\
+             - **Key:** `{}`\n\
+             - **Project:** `{}` · **Weight:** `{:.1}` · **Degree:** `{}` · **Score:** `{:.1}`\n\
+             - **Updated:** `{}`\n\n\
+             ---\n\n\
+             {}\n",
+            node.kind.as_str(),
+            node.key,
+            node.key,
+            node.project_id,
+            node.weight,
+            hub.degree,
+            hub.weighted_score,
+            node.updated_at.format("%Y-%m-%d %H:%M UTC"),
+            node.label
+        );
+
+        let related: Vec<&MemoryEdge> = self
+            .memory_edges
+            .iter()
+            .filter(|e| e.from_node_id == node.id || e.to_node_id == node.id)
+            .collect();
+        if !related.is_empty() {
+            out.push_str("\n---\n### Connected Graph Edges\n");
+            for edge in related.iter().take(15) {
+                let dir = if edge.from_node_id == node.id {
+                    format!("→ `{}` → `{}`", edge.relation.as_str(), edge.to_node_id)
+                } else {
+                    format!("← `{}` ← `{}`", edge.relation.as_str(), edge.from_node_id)
+                };
+                out.push_str(&format!("- {dir} (evidence: `{}`)\n", edge.evidence_ref));
+            }
+        }
+        out
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running_rx.is_some()
+    }
+
+    pub fn is_chat_running(&self) -> bool {
+        self.chat_rx.is_some()
+    }
+
+    pub fn poll_runner(&mut self) {
+        self.poll_chat_runner();
+        let Some(rx) = self.running_rx.take() else {
+            return;
+        };
+
+        let mut finished_msg = None;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                RunnerMessage::Chunk(chunk) => {
+                    self.append_live_output(&chunk);
+                }
+                RunnerMessage::Finished { .. } => {
+                    finished_msg = Some(msg);
+                    break;
+                }
+            }
+        }
+
+        if let Some(RunnerMessage::Finished {
+            task_id,
+            agent,
+            model,
+            role,
+            harness_version,
+            started_at,
+            outcome,
+        }) = finished_msg
+        {
+            self.cancel_flag = None;
+            self.running_started = None;
+            match outcome {
+                Ok(out) => {
+                    let finished_at = Utc::now();
+                    let attempt = match self.db.next_attempt_for_task(&task_id) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            self.status_message = format!("DB error reading attempt: {err}");
+                            self.reload_or_report();
+                            return;
+                        }
+                    };
+                    let cleaned_out = strip_ansi(&out.output);
+                    let run = RunRecord {
+                        id: new_id("run"),
+                        task_id: task_id.clone(),
+                        agent,
+                        model,
+                        role,
+                        attempt,
+                        status: out.status,
+                        first_pass: attempt == 1 && out.status == RunStatus::Passed,
+                        exit_code: out.exit_code,
+                        duration_ms: out.duration_ms,
+                        tokens_in: 0,
+                        tokens_out: 0,
+                        cost_usd: 0.0,
+                        harness_version,
+                        log_excerpt: cleaned_out.chars().take(16_000).collect(),
+                        started_at,
+                        finished_at: Some(finished_at),
+                    };
+                    self.save_run_log(&run.id, &cleaned_out);
+                    self.live_output = cleaned_out;
+                    if let Err(err) = self.db.insert_run(&run) {
+                        self.status_message = format!("DB error saving run: {err}");
+                        self.reload_or_report();
+                        return;
+                    }
+                    let mut recorded_tag = None;
+                    let mut recorded_sig = String::new();
+                    if let Some((event_type, failure_tag, summary)) = classify_failure(&out) {
+                        recorded_tag = Some(failure_tag);
+                        recorded_sig = out
+                            .exit_code
+                            .map(|c| format!("exit:{c}"))
+                            .unwrap_or_else(|| out.status.as_str().to_string());
+                        let ev = RunEvent {
+                            id: 0,
+                            run_id: run.id.clone(),
+                            task_id: task_id.clone(),
+                            event_type,
+                            failure_tag: Some(failure_tag),
+                            summary,
+                            error_sig: recorded_sig.clone(),
+                            created_at: finished_at,
+                        };
+                        if let Err(err) = self.db.insert_run_event(&ev) {
+                            self.status_message = format!("DB error saving run event: {err}");
+                            self.reload_or_report();
+                            return;
+                        }
+                    }
+                    if let Ok(Some(task_row)) = self.db.get_task(&task_id) {
+                        let _ = record_run_to_memory(
+                            &self.db,
+                            &task_row,
+                            &run,
+                            recorded_tag,
+                            &recorded_sig,
+                        );
+                    }
+                    let next_status = if out.status == RunStatus::Passed {
+                        TaskStatus::Review
+                    } else {
+                        TaskStatus::InProgress
+                    };
+                    if let Err(err) = self.db.update_task_status(&task_id, next_status) {
+                        self.status_message = format!("DB error updating task status: {err}");
+                        self.reload_or_report();
+                        return;
+                    }
+
+                    // Check if agent hit invalid model selection or emitted `[ASK_USER]`
+                    let fallback_models = load_models_for_agent(&self.project_root, &run.agent);
+                    if let Some(prompt) = parse_invalid_model_prompt(
+                        &self.live_output,
+                        &task_id,
+                        &run.agent,
+                        fallback_models,
+                    ) {
+                        self.open_ask_user(prompt);
+                    } else if let Some(prompt) = parse_ask_user_directive(
+                        &self.live_output,
+                        AskUserKind::ClarifyTask {
+                            task_id: task_id.clone(),
+                        },
+                    ) {
+                        self.open_ask_user(prompt);
+                    }
+
+                    match evaluate_quarantine(&self.db, QuarantinePolicy::default()) {
+                        Ok(Some(ver)) => {
+                            self.status_message = format!(
+                                "QUARANTINED: harness {} exceeded failure threshold — press u to rollback!",
+                                ver.version_tag
+                            );
+                        }
+                        Ok(None) => {
+                            self.status_message = format!(
+                                "Run finished: status={} duration={}ms",
+                                out.status.as_str(),
+                                out.duration_ms
+                            );
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Quarantine check error: {err}");
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.status_message = format!("Runner error: {err}");
+                }
+            }
+            self.reload_or_report();
+        } else {
+            self.running_rx = Some(rx);
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if self.is_running() {
+                self.cancel_active_run();
+            } else {
+                self.should_quit = true;
+            }
+            return;
+        }
+
+        // Ctrl+V pastes clipboard image (PNG/TIFF), copied Finder file, or plain text
+        if key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.paste_from_os_clipboard();
+            return;
+        }
+
+        match self.input_mode {
+            InputMode::NewTaskTitle => {
+                self.handle_input_key(key);
+                return;
+            }
+            InputMode::EditTaskTitle | InputMode::EditTaskDescription => {
+                self.handle_edit_task_key(key);
+                return;
+            }
+            InputMode::ConfirmDeleteTask => {
+                self.handle_confirm_delete_task_key(key);
+                return;
+            }
+            InputMode::SelectModel => {
+                self.handle_select_model_key(key);
+                return;
+            }
+            InputMode::CustomModelInput => {
+                self.handle_custom_model_key(key);
+                return;
+            }
+            InputMode::SelectSkill => {
+                self.handle_select_skill_key(key);
+                return;
+            }
+            InputMode::NewProjectName => {
+                self.handle_new_project_name_key(key);
+                return;
+            }
+            InputMode::NewProjectPath => {
+                self.handle_new_project_path_key(key);
+                return;
+            }
+            InputMode::ViewOutput | InputMode::ViewLiveOutput => {
+                self.handle_view_output_key(key);
+                return;
+            }
+            InputMode::Help => {
+                if matches!(
+                    key.code,
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter
+                ) {
+                    self.input_mode = InputMode::Normal;
+                }
+                return;
+            }
+            InputMode::ChatInput => {
+                self.handle_chat_input_key(key);
+                return;
+            }
+            InputMode::AskUserChoice => {
+                self.handle_ask_user_choice_key(key);
+                return;
+            }
+            InputMode::AskUserOtherInput => {
+                self.handle_ask_user_other_key(key);
+                return;
+            }
+            InputMode::ViewMemoryDetail => {
+                self.handle_view_memory_detail_key(key);
+                return;
+            }
+            InputMode::AttachFileInput => {
+                self.handle_attach_file_key(key);
+                return;
+            }
+            InputMode::Normal => {}
+        }
+
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.input_mode = InputMode::Help,
+            KeyCode::Char('1') => self.active_tab = ActiveTab::Board,
+            KeyCode::Char('2') => self.active_tab = ActiveTab::RsiMetrics,
+            KeyCode::Char('3') => self.active_tab = ActiveTab::Proposals,
+            KeyCode::Char('4') => self.active_tab = ActiveTab::Memory,
+            KeyCode::Char('5') => self.active_tab = ActiveTab::Chat,
+            KeyCode::Char('c') => {
+                self.active_tab = ActiveTab::Chat;
+                self.enter_chat_input();
+            }
+            KeyCode::Tab => self.active_tab = self.active_tab.next(),
+            KeyCode::Char('P') => self.open_new_project_modal(),
+            KeyCode::Char('R') => self.trigger_retro(),
+            KeyCode::Char('u') => self.trigger_rollback(),
+            KeyCode::Char('x') => self.cancel_active_run(),
+            _ => match self.active_tab {
+                ActiveTab::Board => self.handle_board_key(key),
+                ActiveTab::Proposals => self.handle_proposals_key(key),
+                ActiveTab::Chat => self.handle_chat_tab_key(key),
+                ActiveTab::Memory => self.handle_memory_tab_key(key),
+                ActiveTab::RsiMetrics => {}
+            },
+        }
+    }
+
+    fn handle_input_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Cancelled new task".to_string();
+            }
+            KeyCode::Enter => {
+                let title = self.input_buffer.trim().to_string();
+                self.clear_input();
+                self.input_mode = InputMode::Normal;
+                if !title.is_empty() {
+                    let mut task = Task::new(title, "", "claude", "implementer");
+                    task.project_id = self.active_project_id.clone();
+                    match self.db.insert_task(&task) {
+                        Ok(()) => {
+                            self.status_message = format!("Created task `{}`", task.title);
+                            self.reload_or_report();
+                        }
+                        Err(err) => self.status_message = format!("DB error: {err}"),
+                    }
+                }
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn open_new_project_modal(&mut self) {
+        self.clear_input();
+        self.pending_project_name.clear();
+        self.input_mode = InputMode::NewProjectName;
+        self.status_message =
+            "New Project — type project name and press Enter (Esc to cancel)".to_string();
+    }
+
+    fn handle_new_project_name_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Cancelled new project".to_string();
+            }
+            KeyCode::Enter => {
+                let name = self.input_buffer.trim().to_string();
+                if name.is_empty() {
+                    self.input_mode = InputMode::Normal;
+                    return;
+                }
+                let default_path = self.project_root.join(&name);
+                self.pending_project_name = name;
+                self.set_input(default_path.to_string_lossy().to_string());
+                self.input_mode = InputMode::NewProjectPath;
+                self.status_message =
+                    "New Project — confirm/edit directory path and press Enter".to_string();
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_new_project_path_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.pending_project_name.clear();
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Cancelled new project".to_string();
+            }
+            KeyCode::Enter => {
+                let path_str = self.input_buffer.trim().to_string();
+                let name = self.pending_project_name.trim().to_string();
+                self.clear_input();
+                self.pending_project_name.clear();
+                self.input_mode = InputMode::Normal;
+                if name.is_empty() || path_str.is_empty() {
+                    return;
+                }
+                let target_dir = Path::new(&path_str);
+                if let Err(err) = fs::create_dir_all(target_dir) {
+                    self.status_message = format!("Failed creating project dir: {err}");
+                    return;
+                }
+                let project = Project::new(name, path_str);
+                match self.db.insert_project(&project) {
+                    Ok(()) => {
+                        self.active_project_id = project.id.clone();
+                        self.live_output.clear();
+                        self.status_message =
+                            format!("Created & switched to project `{}`", project.name);
+                        self.reload_or_report();
+                        if let Some(idx) = self
+                            .projects
+                            .iter()
+                            .position(|p| p.id == self.active_project_id)
+                        {
+                            self.selected_project_idx = idx;
+                        }
+                    }
+                    Err(err) => self.status_message = format!("DB error creating project: {err}"),
+                }
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    pub fn can_approve_task(&self) -> bool {
+        self.selected_task()
+            .is_some_and(|task| task.kind == TaskKind::Task && task.status == TaskStatus::Review)
+            && !self.is_running()
+            && self.input_mode != InputMode::ViewLiveOutput
+    }
+
+    fn approve_selected_task(&mut self) {
+        if !self.can_approve_task() {
+            self.status_message = "Select a regular Review task after the run finishes".into();
+            return;
+        }
+        let Some(task) = self.selected_task() else {
+            return;
+        };
+        match self.db.approve_review_task(&task.id) {
+            Ok(true) => {
+                self.status_message = format!("Approved `{}` → Done", task.title);
+                self.live_output.clear();
+                self.input_mode = InputMode::Normal;
+                self.reload_or_report();
+            }
+            Ok(false) => {
+                self.status_message = "Task is no longer in Review".into();
+                self.input_mode = InputMode::Normal;
+                self.reload_or_report();
+            }
+            Err(err) => self.status_message = format!("Approval failed: {err}"),
+        }
+    }
+
+    fn open_task_editor(&mut self) {
+        let Some(task) = self
+            .selected_task()
+            .filter(|t| t.kind == TaskKind::Task)
+            .cloned()
+        else {
+            self.status_message = "Select a regular task to edit".into();
+            return;
+        };
+        self.set_input(task.title.clone());
+        self.editing_task = Some(task);
+        self.input_mode = InputMode::EditTaskTitle;
+        self.status_message = "Edit task title".into();
+    }
+
+    fn handle_edit_task_key(&mut self, key: KeyEvent) {
+        let Some(task) = self.editing_task.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => self.status_message = "Task edits cancelled".into(),
+            KeyCode::Enter if self.input_mode == InputMode::EditTaskTitle => {
+                let title = self.input_buffer.trim();
+                if title.is_empty() {
+                    self.status_message = "Task title is required".into();
+                    return;
+                }
+                task.title = title.to_string();
+                let description = std::mem::take(&mut task.description);
+                self.set_input(description);
+                self.input_mode = InputMode::EditTaskDescription;
+                self.status_message = "Edit task description".into();
+                return;
+            }
+            KeyCode::Enter => {
+                match self
+                    .db
+                    .update_task_text(&task.id, &task.title, &self.input_buffer)
+                {
+                    Ok(true) => self.status_message = format!("Saved `{}`", task.title),
+                    Ok(false) => self.status_message = "Task no longer available".into(),
+                    Err(err) => {
+                        self.status_message = format!("Save failed: {err}");
+                        return;
+                    }
+                }
+                self.reload_or_report();
+            }
+            _ => {
+                self.edit_input_key(key);
+                return;
+            }
+        }
+        self.editing_task = None;
+        self.clear_input();
+        self.input_mode = InputMode::Normal;
+    }
+
+    fn handle_view_output_key(&mut self, key: KeyEvent) {
+        let total_lines =
+            u16::try_from(self.active_output_text().lines().count()).unwrap_or(u16::MAX);
+        match key.code {
+            KeyCode::Char('a') if key.modifiers.is_empty() => self.approve_selected_task(),
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') => {
+                self.input_mode = InputMode::Normal;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.output_scroll = self.output_scroll.saturating_add(1).min(total_lines);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.output_scroll = self.output_scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                self.output_scroll = self.output_scroll.saturating_add(12).min(total_lines);
+            }
+            KeyCode::PageUp => {
+                self.output_scroll = self.output_scroll.saturating_sub(12);
+            }
+            KeyCode::Char('g') => {
+                self.output_scroll = 0;
+            }
+            KeyCode::Char('G') => {
+                self.output_scroll = total_lines.saturating_sub(10);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_confirm_delete_task_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                self.input_mode = InputMode::Normal;
+                if let Some(task) = self.selected_task().cloned() {
+                    match self.db.delete_task(&task.id) {
+                        Ok(()) => {
+                            self.live_output.clear();
+                            self.status_message = format!("Deleted task `{}`", task.title);
+                            self.reload_or_report();
+                        }
+                        Err(err) => self.status_message = format!("DB error deleting task: {err}"),
+                    }
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Cancelled delete task".to_string();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_board_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('b') {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+            if self.sidebar_collapsed {
+                self.board_focus = BoardFocus::Board;
+                self.status_message = "Sidebar collapsed (press b to expand)".to_string();
+            } else {
+                self.status_message =
+                    "Sidebar expanded (press s to focus, b to collapse)".to_string();
+            }
+            return;
+        }
+
+        if key.code == KeyCode::Char('s') {
+            if self.sidebar_collapsed {
+                self.sidebar_collapsed = false;
+                self.board_focus = BoardFocus::Sidebar;
+            } else {
+                self.board_focus = match self.board_focus {
+                    BoardFocus::Board => BoardFocus::Sidebar,
+                    BoardFocus::Sidebar => BoardFocus::Board,
+                };
+            }
+            self.status_message = match self.board_focus {
+                BoardFocus::Sidebar => {
+                    "Sidebar focused — j/k select project, Enter switch, P new project, b collapse, s back to Board".to_string()
+                }
+                BoardFocus::Board => "Board focused".to_string(),
+            };
+            return;
+        }
+
+        if self.board_focus == BoardFocus::Sidebar {
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if self.selected_project_idx + 1 < self.projects.len() {
+                        self.selected_project_idx += 1;
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.selected_project_idx = self.selected_project_idx.saturating_sub(1);
+                }
+                KeyCode::Enter => {
+                    if let Some(proj) = self.projects.get(self.selected_project_idx).cloned() {
+                        self.active_project_id = proj.id;
+                        self.live_output.clear();
+                        self.board_focus = BoardFocus::Board;
+                        self.status_message =
+                            format!("Switched to project `{}` ({})", proj.name, proj.root_path);
+                        self.reload_or_report();
+                    }
+                }
+                KeyCode::Char('l') | KeyCode::Right | KeyCode::Esc => {
+                    self.board_focus = BoardFocus::Board;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.selected_col = self.selected_col.saturating_sub(1);
+                self.clamp_board_row();
+                self.live_output.clear();
+                self.refresh_selected_task_output();
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                if self.selected_col + 1 < TaskStatus::ALL.len() {
+                    self.selected_col += 1;
+                }
+                self.clamp_board_row();
+                self.live_output.clear();
+                self.refresh_selected_task_output();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                let len = self.tasks_in_col(self.selected_col).len();
+                if self.selected_row + 1 < len {
+                    self.selected_row += 1;
+                    self.live_output.clear();
+                    self.refresh_selected_task_output();
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_row = self.selected_row.saturating_sub(1);
+                self.live_output.clear();
+                self.refresh_selected_task_output();
+            }
+            KeyCode::Char('n') => {
+                self.clear_input();
+                self.input_mode = InputMode::NewTaskTitle;
+                self.status_message =
+                    "Type new task title and press Enter (Esc to cancel)".to_string();
+            }
+            KeyCode::Char(']') => {
+                if let Some(task) = self.selected_task().cloned() {
+                    let next = task.status.next();
+                    match self.db.update_task_status(&task.id, next) {
+                        Ok(()) => {
+                            self.status_message =
+                                format!("Moved `{}` -> {}", task.title, next.label());
+                            self.reload_or_report();
+                        }
+                        Err(err) => self.status_message = format!("DB error: {err}"),
+                    }
+                }
+            }
+            KeyCode::Char('[') => {
+                if let Some(task) = self.selected_task().cloned() {
+                    let prev = task.status.prev();
+                    match self.db.update_task_status(&task.id, prev) {
+                        Ok(()) => {
+                            self.status_message =
+                                format!("Moved `{}` -> {}", task.title, prev.label());
+                            self.reload_or_report();
+                        }
+                        Err(err) => self.status_message = format!("DB error: {err}"),
+                    }
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('o') => {
+                let lines = u16::try_from(self.active_output_text().lines().count()).unwrap_or(0);
+                self.output_scroll = lines.saturating_sub(15);
+                self.input_mode = if self.is_running() {
+                    InputMode::ViewLiveOutput
+                } else {
+                    InputMode::ViewOutput
+                };
+            }
+            KeyCode::Char('a') if key.modifiers.is_empty() => self.approve_selected_task(),
+            KeyCode::Char('e') if key.modifiers.is_empty() => self.open_task_editor(),
+            KeyCode::Char('r') => self.spawn_selected_task(),
+            KeyCode::Char('A') => self.cycle_selected_task_agent(),
+            KeyCode::Char('m') => self.open_model_picker(false),
+            KeyCode::Char('S') => self.open_skill_picker(),
+            KeyCode::Char('f') => self.open_attach_file_modal(false),
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(title) = self.selected_task().map(|t| t.title.clone()) {
+                    self.input_mode = InputMode::ConfirmDeleteTask;
+                    self.status_message =
+                        format!("Delete task `{title}`? Press y/Enter to confirm, n/Esc to cancel");
+                } else {
+                    self.status_message = "No task selected to delete".to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn cycle_selected_task_agent(&mut self) {
+        let Some(task) = self.selected_task().cloned() else {
+            self.status_message = "No task selected".to_string();
+            return;
+        };
+        let next = next_agent(&task.assigned_agent);
+        match self.db.update_task_agent_model(&task.id, next, "") {
+            Ok(()) => {
+                self.status_message =
+                    format!("Switched `{}` agent -> {next} (default model)", task.title);
+                self.reload_or_report();
+            }
+            Err(err) => self.status_message = format!("DB error: {err}"),
+        }
+    }
+
+    fn open_model_picker(&mut self, for_chat: bool) {
+        let (agent, current_model, label) = if for_chat {
+            (
+                self.chat_agent.clone(),
+                self.chat_model.clone(),
+                "Chat Orchestrator".to_string(),
+            )
+        } else {
+            let Some(task) = self.selected_task().cloned() else {
+                self.status_message = "No task selected".to_string();
+                return;
+            };
+            (task.assigned_agent, task.model, task.title)
+        };
+        let options = load_models_for_agent(&self.project_root, &agent);
+        let initial_idx = options
+            .iter()
+            .position(|m| m == &current_model)
+            .unwrap_or(0);
+        self.model_options = options;
+        self.selected_model_idx = initial_idx;
+        self.model_picker_for_chat = for_chat;
+        self.input_mode = InputMode::SelectModel;
+        self.status_message =
+            format!("Select model for {agent} (`{label}`) — j/k move, Enter confirm, Esc cancel");
+    }
+
+    fn open_skill_picker(&mut self) {
+        let Some(task) = self.selected_task().cloned() else {
+            self.status_message = "No task selected".to_string();
+            return;
+        };
+        let skills = discover_skills(&self.project_root);
+        let initial_idx = skills
+            .iter()
+            .position(|s| s.name == task.skill)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        self.skill_options = skills;
+        self.selected_skill_idx = initial_idx;
+        self.input_mode = InputMode::SelectSkill;
+        self.status_message = format!(
+            "Select skill for `{}` — j/k move, Enter assign, Esc cancel",
+            task.title
+        );
+    }
+
+    fn handle_select_skill_key(&mut self, key: KeyEvent) {
+        let total = self.skill_options.len() + 1;
+        match key.code {
+            KeyCode::Esc => {
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Cancelled skill selection".to_string();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.selected_skill_idx + 1 < total {
+                    self.selected_skill_idx += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_skill_idx = self.selected_skill_idx.saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                let chosen = if self.selected_skill_idx == 0 {
+                    String::new()
+                } else {
+                    self.skill_options
+                        .get(self.selected_skill_idx - 1)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default()
+                };
+                self.input_mode = InputMode::Normal;
+                if let Some(task) = self.selected_task().cloned() {
+                    match self.db.update_task_skill(&task.id, &chosen) {
+                        Ok(()) => {
+                            let label = if chosen.is_empty() {
+                                "none"
+                            } else {
+                                chosen.as_str()
+                            };
+                            self.status_message = format!("Set `{}` skill -> {label}", task.title);
+                            self.reload_or_report();
+                        }
+                        Err(err) => self.status_message = format!("DB error: {err}"),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_select_model_key(&mut self, key: KeyEvent) {
+        // Total rows = model_options.len() + 1 ("Custom...")
+        let total = self.model_options.len() + 1;
+        match key.code {
+            KeyCode::Esc => {
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Cancelled model selection".to_string();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.selected_model_idx + 1 < total {
+                    self.selected_model_idx += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_model_idx = self.selected_model_idx.saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                if self.selected_model_idx == self.model_options.len() {
+                    self.clear_input();
+                    self.input_mode = InputMode::CustomModelInput;
+                    self.status_message =
+                        "Type custom model ID and press Enter (Esc to cancel)".to_string();
+                    return;
+                }
+                let chosen = self
+                    .model_options
+                    .get(self.selected_model_idx)
+                    .cloned()
+                    .unwrap_or_default();
+                self.input_mode = InputMode::Normal;
+                self.apply_selected_model(&chosen);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_custom_model_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Cancelled custom model input".to_string();
+            }
+            KeyCode::Enter => {
+                let model = self.input_buffer.trim().to_string();
+                self.clear_input();
+                self.input_mode = InputMode::Normal;
+                self.apply_selected_model(&model);
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn apply_selected_model(&mut self, model: &str) {
+        if self.model_picker_for_chat {
+            self.chat_model = model.to_string();
+            let label = if model.is_empty() { "default" } else { model };
+            self.status_message = format!("Chat AI model -> {}:{}", self.chat_agent, label);
+            return;
+        }
+        let Some(task) = self.selected_task().cloned() else {
+            return;
+        };
+        match self
+            .db
+            .update_task_agent_model(&task.id, &task.assigned_agent, model)
+        {
+            Ok(()) => {
+                let label = if model.is_empty() { "default" } else { model };
+                self.status_message = format!(
+                    "Set `{}` model -> {}:{}",
+                    task.title, task.assigned_agent, label
+                );
+                self.reload_or_report();
+            }
+            Err(err) => self.status_message = format!("DB error: {err}"),
+        }
+    }
+
+    fn handle_proposals_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.selected_proposal + 1 < self.proposals.len() {
+                    self.selected_proposal += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_proposal = self.selected_proposal.saturating_sub(1);
+            }
+            KeyCode::Char('a') => {
+                if let Some(prop) = self.selected_proposal().cloned() {
+                    match approve_and_promote(
+                        &self.project_root,
+                        &mut self.db,
+                        &prop.id,
+                        "Approved in TUI",
+                    ) {
+                        Ok(Some(ver)) => {
+                            let _ = record_proposal_to_memory(
+                                &self.db,
+                                &self.active_project_id,
+                                &prop,
+                                true,
+                            );
+                            self.status_message =
+                                format!("Promoted `{}` as harness {}", prop.title, ver.version_tag);
+                            self.reload_or_report();
+                        }
+                        Ok(None) => {
+                            let _ = record_proposal_to_memory(
+                                &self.db,
+                                &self.active_project_id,
+                                &prop,
+                                true,
+                            );
+                            self.status_message = format!("Promoted `{}`", prop.title);
+                            self.reload_or_report();
+                        }
+                        Err(err) => self.status_message = format!("Promote blocked: {err}"),
+                    }
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some(prop) = self.selected_proposal().cloned() {
+                    match reject_proposal(&self.db, &prop.id, "Rejected in TUI") {
+                        Ok(()) => {
+                            self.status_message = format!("Rejected `{}`", prop.title);
+                            self.reload_or_report();
+                        }
+                        Err(err) => self.status_message = format!("Reject error: {err}"),
+                    }
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(prop) = self.selected_proposal().cloned() {
+                    match run_shadow_eval(&self.project_root, &mut self.db, &prop.id) {
+                        Ok(eval) => {
+                            self.status_message = format!(
+                                "Shadow Eval {}: A={:.0}% -> B={:.0}% ({} golden task(s))",
+                                eval.verdict.as_str(),
+                                eval.pass_rate_a * 100.0,
+                                eval.pass_rate_b * 100.0,
+                                eval.golden_count
+                            );
+                            self.reload_or_report();
+                        }
+                        Err(err) => self.status_message = format!("Shadow Eval error: {err}"),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn clamp_board_row(&mut self) {
+        let len = self.tasks_in_col(self.selected_col).len();
+        if len == 0 {
+            self.selected_row = 0;
+        } else if self.selected_row >= len {
+            self.selected_row = len - 1;
+        }
+    }
+
+    fn project_root_for(&self, project_id: &str) -> PathBuf {
+        self.db
+            .get_project(project_id)
+            .ok()
+            .flatten()
+            .map(|p| PathBuf::from(p.root_path))
+            .unwrap_or_else(|| self.project_root.clone())
+    }
+
+    fn spawn_selected_task(&mut self) {
+        let Some(task) = self.selected_task().cloned() else {
+            self.status_message = "No task selected".to_string();
+            return;
+        };
+        self.spawn_task_direct(task);
+    }
+
+    fn cancel_active_run(&mut self) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+            self.status_message = "Cancelling active agent run...".to_string();
+        }
+        if let Some(flag) = &self.chat_cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+            self.status_message = "Cancelling active chat response...".to_string();
+        }
+    }
+
+    fn enter_chat_input(&mut self) {
+        self.input_buffer = self.chat_draft.clone();
+        let len = self.input_buffer.chars().count();
+        self.input_cursor = self.chat_draft_cursor.min(len);
+        self.input_mode = InputMode::ChatInput;
+        self.status_message =
+            "Type naturally (e.g. 'สร้าง task ...') or /help (Enter send, Esc keep draft)"
+                .to_string();
+    }
+
+    fn handle_chat_tab_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('i') | KeyCode::Enter => self.enter_chat_input(),
+            KeyCode::Char('A') => {
+                self.chat_agent = next_agent(&self.chat_agent).to_string();
+                self.chat_model.clear();
+                self.status_message = format!(
+                    "Chat AI agent switched -> {} (default model)",
+                    self.chat_agent
+                );
+            }
+            KeyCode::Char('m') => self.open_model_picker(true),
+            KeyCode::Char('f') => self.open_attach_file_modal(true),
+            _ => {}
+        }
+    }
+
+    fn open_attach_file_modal(&mut self, for_chat: bool) {
+        if !for_chat && self.selected_task().is_none() {
+            self.status_message = "No task selected".to_string();
+            return;
+        }
+        self.clear_input();
+        self.attach_for_chat = for_chat;
+        self.input_mode = InputMode::AttachFileInput;
+        self.status_message = if for_chat {
+            "Attach file to Chat — enter one path or a comma-separated list".to_string()
+        } else {
+            "Attach file to Task — enter one path or a comma-separated list".to_string()
+        };
+    }
+
+    fn handle_attach_file_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Cancelled file attachment".to_string();
+            }
+            KeyCode::Enter => {
+                let root = self.project_root_for(&self.active_project_id);
+                match attachment_batch(&root, &self.input_buffer) {
+                    Ok(paths) => {
+                        self.attach_paths_to_active_context(&paths);
+                        self.clear_input();
+                        self.input_mode = InputMode::Normal;
+                    }
+                    Err(path) => self.status_message = format!("File not found: `{path}`"),
+                }
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_chat_input_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.chat_draft = self.input_buffer.clone();
+                self.chat_draft_cursor = self.input_cursor;
+                self.input_mode = InputMode::Normal;
+                if !self.chat_draft.is_empty() {
+                    self.status_message =
+                        "Chat draft preserved (press i/Enter/c to continue editing)".to_string();
+                }
+            }
+            KeyCode::Enter => {
+                let text = self.input_buffer.trim().to_string();
+                self.clear_input();
+                self.chat_draft.clear();
+                self.chat_draft_cursor = 0;
+                if text.is_empty() {
+                    return;
+                }
+                self.submit_chat_message(&text);
+            }
+            _ => {
+                if self.edit_input_key(key) {
+                    self.chat_draft = self.input_buffer.clone();
+                    self.chat_draft_cursor = self.input_cursor;
+                }
+            }
+        }
+    }
+
+    fn submit_chat_message(&mut self, text: &str) {
+        let project_id = self.active_project_id.clone();
+        if let Err(err) = self
+            .db
+            .insert_chat_message(&project_id, ChatRole::User, text)
+        {
+            self.status_message = format!("DB error saving chat: {err}");
+            return;
+        }
+
+        let base_dir = self
+            .active_project()
+            .map(|p| PathBuf::from(&p.root_path))
+            .unwrap_or_else(|| self.project_root.clone());
+
+        match dispatch_chat_input(
+            &base_dir,
+            &self.db,
+            &project_id,
+            &mut self.chat_attachments,
+            text,
+        ) {
+            Ok(ChatDispatch::Handled {
+                reply,
+                switched_project_id,
+            }) => {
+                let target_pid = switched_project_id
+                    .as_deref()
+                    .unwrap_or(project_id.as_str());
+                let _ = self
+                    .db
+                    .insert_chat_message(target_pid, ChatRole::Assistant, &reply);
+                if let Some(new_pid) = switched_project_id {
+                    self.active_project_id = new_pid;
+                }
+                self.status_message = "Chat command executed".to_string();
+                self.reload_or_report();
+            }
+            Ok(ChatDispatch::DelegateToAgent { prompt }) => {
+                if self.is_chat_running() {
+                    self.status_message =
+                        "Chat AI is already responding (press x to cancel)".to_string();
+                    return;
+                }
+                let run_cwd = self
+                    .active_project()
+                    .map(|p| PathBuf::from(&p.root_path))
+                    .unwrap_or_else(|| self.project_root.clone());
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let req = RunRequest {
+                    task_id: new_id("chat"),
+                    agent: self.chat_agent.clone(),
+                    model: self.chat_model.clone(),
+                    role: "orchestrator".to_string(),
+                    command: AgentCommandSpec::for_agent_with_model(
+                        &self.chat_agent,
+                        &self.chat_model,
+                        &prompt,
+                    ),
+                    cwd: run_cwd,
+                    timeout: std::time::Duration::from_secs(180),
+                    harness_version: self.active_harness.as_ref().map(|h| h.version_tag.clone()),
+                    cancel_flag: cancel_flag.clone(),
+                };
+                let (tx, rx) = mpsc::channel();
+                self.chat_streaming.clear();
+                self.chat_rx = Some(rx);
+                self.chat_cancel_flag = Some(cancel_flag);
+                self.status_message = format!("Chat AI ({}) is thinking...", self.chat_agent);
+                self.reload_or_report();
+
+                thread::spawn(move || {
+                    let runner = PtyAgentRunner;
+                    let tx_chunk = tx.clone();
+                    let outcome = runner
+                        .execute(&req, &mut |chunk| {
+                            let _ = tx_chunk.send(ChatRunnerMessage::Chunk(chunk.to_string()));
+                        })
+                        .map_err(|err| err.to_string());
+                    let _ = tx.send(ChatRunnerMessage::Finished {
+                        project_id,
+                        outcome,
+                    });
+                });
+            }
+            Err(err) => {
+                let _ = self.db.insert_chat_message(
+                    &project_id,
+                    ChatRole::System,
+                    &format!("Error: {err}"),
+                );
+                self.status_message = format!("Chat error: {err}");
+                self.reload_or_report();
+            }
+        }
+    }
+
+    fn poll_chat_runner(&mut self) {
+        let Some(rx) = self.chat_rx.take() else {
+            return;
+        };
+        let mut finished = None;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ChatRunnerMessage::Chunk(chunk) => {
+                    self.chat_streaming.push_str(&strip_ansi(&chunk));
+                }
+                ChatRunnerMessage::Finished { .. } => {
+                    finished = Some(msg);
+                    break;
+                }
+            }
+        }
+
+        if let Some(ChatRunnerMessage::Finished {
+            project_id,
+            outcome,
+        }) = finished
+        {
+            self.chat_cancel_flag = None;
+            self.chat_streaming.clear();
+            match outcome {
+                Ok(out) => {
+                    let mut reply = strip_ansi(&out.output).trim().to_string();
+                    // Only execute [ACTION:...] directives and [ASK_USER] prompts when the run succeeded
+                    // (never mutate tasks/memory if the user cancelled or the run failed/timed out).
+                    if out.status == RunStatus::Passed {
+                        let base_dir = self.project_root_for(&project_id);
+                        if let Ok(actions) =
+                            execute_agent_actions(&base_dir, &self.db, &project_id, &reply)
+                            && !actions.is_empty()
+                        {
+                            reply.push_str("\n\n---\n**Executed Project Actions:**\n");
+                            for act in actions {
+                                reply.push_str("- ");
+                                reply.push_str(&act);
+                                reply.push('\n');
+                            }
+                        }
+                    }
+                    if reply.is_empty() {
+                        reply = format!("(Agent finished with status: {})", out.status.as_str());
+                    }
+                    let _ = self
+                        .db
+                        .insert_chat_message(&project_id, ChatRole::Assistant, &reply);
+                    if out.status == RunStatus::Passed
+                        && let Some(prompt) =
+                            parse_ask_user_directive(&reply, AskUserKind::ClarifyChat)
+                    {
+                        self.open_ask_user(prompt);
+                    }
+                    self.status_message = format!(
+                        "Chat AI finished: {} ({}ms)",
+                        out.status.as_str(),
+                        out.duration_ms
+                    );
+                }
+                Err(err) => {
+                    let _ = self.db.insert_chat_message(
+                        &project_id,
+                        ChatRole::System,
+                        &format!("Agent error: {err}"),
+                    );
+                    self.status_message = format!("Chat AI error: {err}");
+                }
+            }
+            self.reload_or_report();
+        } else {
+            self.chat_rx = Some(rx);
+        }
+    }
+
+    fn open_ask_user(&mut self, prompt: AskUserPrompt) {
+        self.status_message = prompt.question.clone();
+        self.active_ask = Some(prompt);
+        self.selected_ask_idx = 0;
+        self.input_mode = InputMode::AskUserChoice;
+    }
+
+    fn handle_ask_user_choice_key(&mut self, key: KeyEvent) {
+        let Some(prompt) = self.active_ask.clone() else {
+            self.input_mode = InputMode::Normal;
+            return;
+        };
+        // Last row is always "Other (type custom answer)..."
+        let total = prompt.options.len() + 1;
+        match key.code {
+            KeyCode::Esc => {
+                self.active_ask = None;
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Dismissed question".to_string();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.selected_ask_idx + 1 < total {
+                    self.selected_ask_idx += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_ask_idx = self.selected_ask_idx.saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                if self.selected_ask_idx == prompt.options.len() {
+                    self.clear_input();
+                    self.input_mode = InputMode::AskUserOtherInput;
+                    self.status_message =
+                        "Type your custom answer and press Enter (Esc to go back)".to_string();
+                    return;
+                }
+                let answer = prompt
+                    .options
+                    .get(self.selected_ask_idx)
+                    .cloned()
+                    .unwrap_or_default();
+                self.resolve_ask_user(prompt, &answer);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_ask_user_other_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.input_mode = InputMode::AskUserChoice;
+            }
+            KeyCode::Enter => {
+                let answer = self.input_buffer.trim().to_string();
+                self.clear_input();
+                if answer.is_empty() {
+                    self.input_mode = InputMode::AskUserChoice;
+                    return;
+                }
+                if let Some(prompt) = self.active_ask.clone() {
+                    self.resolve_ask_user(prompt, &answer);
+                } else {
+                    self.input_mode = InputMode::Normal;
+                }
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn resolve_ask_user(&mut self, prompt: AskUserPrompt, answer: &str) {
+        self.active_ask = None;
+        self.input_mode = InputMode::Normal;
+        match prompt.kind {
+            AskUserKind::SelectModelForRetry { task_id, agent } => {
+                if let Err(err) = self.db.update_task_agent_model(&task_id, &agent, answer) {
+                    self.status_message = format!("DB error updating model: {err}");
+                    return;
+                }
+                self.status_message = format!("Updated model -> {agent}:{answer} — retrying...");
+                self.reload_or_report();
+                self.spawn_task_by_id(&task_id);
+            }
+            AskUserKind::ClarifyTask { task_id } => {
+                if let Ok(Some(mut task)) = self.db.get_task(&task_id) {
+                    let note = format!("\nUser answered `{}`: {answer}", prompt.question);
+                    task.description.push_str(&note);
+                    // Re-run with user's clarification appended
+                    self.status_message = format!("Answer recorded: `{answer}` — resuming task...");
+                    self.spawn_task_direct(task);
+                }
+            }
+            AskUserKind::ClarifyChat => {
+                self.active_tab = ActiveTab::Chat;
+                self.submit_chat_message(&format!("Answer to `{}`: {answer}", prompt.question));
+            }
+        }
+    }
+
+    fn spawn_task_by_id(&mut self, task_id: &str) {
+        if let Ok(Some(task)) = self.db.get_task(task_id) {
+            self.spawn_task_direct(task);
+        }
+    }
+
+    fn build_enriched_task_request(&self, task: &Task) -> (RunRequest, Option<String>) {
+        let harness_ver = self.active_harness.as_ref().map(|h| h.version_tag.clone());
+        // Always resolve cwd, Graph Memory, and relative attachments from `task.project_id`,
+        // not `self.active_project_id`, so retries/background spawns stay scoped to the task's project.
+        let run_cwd = self.project_root_for(&task.project_id);
+        let mut enriched_task = task.clone();
+        let mut injected = String::new();
+        if let Some(skill_block) = load_skill_instructions(&self.project_root, &task.skill) {
+            injected.push_str(&skill_block);
+        }
+        let files_block = load_attachments_prompt_block(&run_cwd, &task.attachments);
+        if !files_block.is_empty() {
+            injected.push_str(&files_block);
+        }
+        if let Ok(graph) = GraphMemory::load(&self.db, Some(&task.project_id)) {
+            let ctx = graph.retrieve_context(&task.title, 2, 4);
+            let prefix = ctx.format_prompt_prefix();
+            if !prefix.is_empty() {
+                injected.push_str(&prefix);
+            }
+        }
+        if !injected.is_empty() {
+            enriched_task.description = if enriched_task.description.trim().is_empty() {
+                injected
+            } else {
+                format!("{injected}{}", enriched_task.description)
+            };
+        }
+        let ask_hint = "\nIf you are blocked or need a decision from the user, emit one line:\n[ASK_USER] <question> | <option 1> | <option 2>\n";
+        enriched_task.description.push_str(ask_hint);
+        (
+            RunRequest::for_task(&enriched_task, run_cwd, harness_ver.clone()),
+            harness_ver,
+        )
+    }
+
+    fn spawn_task_direct(&mut self, task: Task) {
+        if self.is_running() {
+            self.status_message = "An agent run is already active (press x to cancel)".to_string();
+            return;
+        }
+        let (req, harness_ver) = self.build_enriched_task_request(&task);
+        let cancel_flag = req.cancel_flag.clone();
+        let started_at = Utc::now();
+        let (tx, rx) = mpsc::channel();
+        if let Err(err) = self.db.update_task_status(&task.id, TaskStatus::InProgress) {
+            self.status_message = format!("DB error starting task: {err}");
+            return;
+        }
+        self.live_output.clear();
+        self.running_started = Some(Instant::now());
+        self.status_message = format!(
+            "Running `{}` with agent `{}`...",
+            task.title, task.assigned_agent
+        );
+        self.running_rx = Some(rx);
+        self.cancel_flag = Some(cancel_flag);
+        self.reload_or_report();
+
+        thread::spawn(move || {
+            let runner = PtyAgentRunner;
+            let tx_chunk = tx.clone();
+            let outcome = runner
+                .execute(&req, &mut |chunk| {
+                    let _ = tx_chunk.send(RunnerMessage::Chunk(chunk.to_string()));
+                })
+                .map_err(|err| err.to_string());
+            let _ = tx.send(RunnerMessage::Finished {
+                task_id: task.id,
+                agent: task.assigned_agent,
+                model: task.model,
+                role: task.role,
+                harness_version: harness_ver,
+                started_at,
+                outcome,
+            });
+        });
+    }
+
+    fn handle_memory_tab_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.selected_memory_idx + 1 < self.memory_hubs.len() {
+                    self.selected_memory_idx += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_memory_idx = self.selected_memory_idx.saturating_sub(1);
+            }
+            KeyCode::Enter | KeyCode::Char('o') => {
+                if self.selected_memory_hub().is_some() {
+                    self.memory_detail_scroll = 0;
+                    self.input_mode = InputMode::ViewMemoryDetail;
+                }
+            }
+            KeyCode::Char('a') => self.approve_selected_memory_node(),
+            KeyCode::Char('d') | KeyCode::Delete => self.delete_selected_memory_node(),
+            _ => {}
+        }
+    }
+
+    fn handle_view_memory_detail_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') => {
+                self.input_mode = InputMode::Normal;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.memory_detail_scroll = self.memory_detail_scroll.saturating_add(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.memory_detail_scroll = self.memory_detail_scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                self.memory_detail_scroll = self.memory_detail_scroll.saturating_add(10);
+            }
+            KeyCode::PageUp => {
+                self.memory_detail_scroll = self.memory_detail_scroll.saturating_sub(10);
+            }
+            KeyCode::Char('g') => self.memory_detail_scroll = 0,
+            KeyCode::Char('a') => {
+                self.input_mode = InputMode::Normal;
+                self.approve_selected_memory_node();
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                self.input_mode = InputMode::Normal;
+                self.delete_selected_memory_node();
+            }
+            _ => {}
+        }
+    }
+
+    fn approve_selected_memory_node(&mut self) {
+        let Some(hub) = self.selected_memory_hub().cloned() else {
+            self.status_message = "No memory node selected".to_string();
+            return;
+        };
+        let target_path = ".aiboard/harness/skills/memory-lessons.md";
+        let full_target = self.project_root.join(target_path);
+        let existing = fs::read_to_string(&full_target).unwrap_or_default();
+        let entry = format!("- [{}] {}", hub.node.kind.as_str(), hub.node.label);
+        let proposed = if existing.is_empty() {
+            format!("# Approved Graph Memory Lessons\n\n{entry}\n")
+        } else if existing.contains(&entry) {
+            existing.clone()
+        } else {
+            format!("{}\n{entry}\n", existing.trim_end())
+        };
+        let diff = build_unified_diff(target_path, &existing, &proposed);
+        let now = Utc::now();
+        let prop = RsiProposal {
+            id: new_id("rsi"),
+            category: ProposalCategory::SkillUpdate,
+            title: format!("Promote memory: {}", hub.node.key),
+            rationale: format!(
+                "Human approved Graph Memory node `{}` (degree={}, score={:.1}) after detail review.",
+                hub.node.key, hub.degree, hub.weighted_score
+            ),
+            target_path: target_path.to_string(),
+            failure_tag: FailureTag::MissingContext,
+            recurrence_count: hub.degree.max(1),
+            evidence_event_ids: Vec::new(),
+            proposed_content: proposed,
+            unified_diff: diff,
+            status: ProposalStatus::Pending,
+            eval_status: EvalStatus::NotRun,
+            decision_note: String::new(),
+            created_at: now,
+            decided_at: None,
+        };
+        if let Err(err) = self.db.insert_proposal(&prop) {
+            self.status_message = format!("DB error creating proposal: {err}");
+            return;
+        }
+        match approve_and_promote(
+            &self.project_root,
+            &mut self.db,
+            &prop.id,
+            "Approved from Memory Detail view",
+        ) {
+            Ok(Some(ver)) => {
+                self.status_message = format!(
+                    "Approved & promoted memory `{}` as harness {}",
+                    hub.node.key, ver.version_tag
+                );
+                self.reload_or_report();
+            }
+            Ok(None) => {
+                self.status_message = format!("Approved memory `{}`", hub.node.key);
+                self.reload_or_report();
+            }
+            Err(err) => self.status_message = format!("Approve failed: {err}"),
+        }
+    }
+
+    fn delete_selected_memory_node(&mut self) {
+        let Some(hub) = self.selected_memory_hub().cloned() else {
+            self.status_message = "No memory node selected".to_string();
+            return;
+        };
+        match self.db.delete_memory_node(&hub.node.id) {
+            Ok(()) => {
+                self.status_message = format!("Deleted memory node `{}`", hub.node.key);
+                self.reload_or_report();
+            }
+            Err(err) => self.status_message = format!("DB error deleting memory: {err}"),
+        }
+    }
+
+    fn trigger_retro(&mut self) {
+        match run_retrospective(&self.project_root, &self.db, GuardrailPolicy::default()) {
+            Ok(created) if created.is_empty() => {
+                self.status_message =
+                    "Retro complete: no new recurring patterns (>= 2) outside cooldown".to_string();
+            }
+            Ok(created) => {
+                self.status_message = format!(
+                    "Retro complete: queued {} [RSI] proposal(s) for human review",
+                    created.len()
+                );
+                self.reload_or_report();
+            }
+            Err(err) => self.status_message = format!("Retro error: {err}"),
+        }
+    }
+
+    fn trigger_rollback(&mut self) {
+        match rollback_harness(&self.project_root, &mut self.db) {
+            Ok(ver) => {
+                self.status_message = format!("Rolled back harness to {}", ver.version_tag);
+                self.reload_or_report();
+            }
+            Err(err) => self.status_message = format!("Rollback unavailable: {err}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn batch_attach_is_atomic_and_deduplicates_for_board_and_chat() {
+        let tmp = TempDir::new().expect("tempdir");
+        for name in ["brief one.md", "notes.md", "table, v2.csv"] {
+            fs::write(tmp.path().join(name), "fixture").expect("file");
+        }
+        // Keep the fixture independent of the runtime harness.
+        fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db = Database::open_in_memory().expect("db");
+        let task = Task::new("Batch", "", "codex", "implementer");
+        db.insert_task(&task).expect("task");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('f')));
+        app.set_input("brief one.md, missing.md".into());
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::AttachFileInput);
+        assert!(
+            app.selected_task()
+                .expect("selected")
+                .attachments
+                .is_empty()
+        );
+        app.set_input("brief one.md, notes.md, notes.md".into());
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.db
+                .get_task(&task.id)
+                .expect("read")
+                .expect("task")
+                .attachments,
+            ["brief one.md", "notes.md"]
+        );
+        app.submit_chat_message("/attach brief one.md, notes.md");
+        app.submit_chat_message("/attach table, v2.csv");
+        assert_eq!(
+            app.chat_attachments,
+            ["brief one.md", "notes.md", "table, v2.csv"]
+        );
+    }
+
+    #[test]
+    fn live_viewer_cannot_approve_another_review_card_after_completion() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut task = Task::new("Waiting", "", "codex", "implementer");
+        task.status = TaskStatus::Review;
+        db.insert_task(&task).expect("insert");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        app.selected_col = 2;
+        app.selected_task_output = "Waiting result".into();
+        app.live_output = "Other result".into();
+        let (_tx, rx) = mpsc::channel();
+        app.running_rx = Some(rx);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Enter));
+        app.running_rx = None;
+        assert_eq!(app.active_output_text(), "Other result");
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.db.get_task(&task.id).expect("read"), Some(task));
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.active_output_text(), "Waiting result");
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.tasks_in_col(2).len(), 1);
+    }
+
+    #[test]
+    fn live_output_truncation_handles_multibyte_utf8_without_panic() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+
+        // Thai characters are 3 bytes each in UTF-8; > 65536 bytes triggers truncation.
+        let chunk = "ทดสอบการตัดข้อความภาษาไทย🔥".repeat(1200);
+        app.append_live_output(&chunk);
+        assert!(app.live_output.len() <= 65_536);
+        assert!(app.live_output.is_char_boundary(0));
+    }
+
+    #[test]
+    fn strip_ansi_removes_escape_codes_cleanly() {
+        let raw = "\x1b[32mHello\x1b[0m \x1b[1;36mWorld\x1b[0m\r\n";
+        assert_eq!(strip_ansi(raw), "Hello World\n");
+    }
+
+    #[test]
+    fn input_cursor_moves_and_edits_thai_text_mid_string() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+
+        for ch in "สวัสดีโลก".chars() {
+            app.edit_input_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        // Move left 3 chars (before "โลก") and insert "ชาว"
+        for _ in 0..3 {
+            app.edit_input_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        }
+        for ch in "ชาว".chars() {
+            app.edit_input_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.input_buffer, "สวัสดีชาวโลก");
+
+        // Home + Delete removes first char 'ส'
+        app.edit_input_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        app.edit_input_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.input_buffer, "วัสดีชาวโลก");
+    }
+
+    #[test]
+    fn chat_draft_survives_esc_and_tab_switch() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        for ch in "ร่างข้อความค้างไว้".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        // Esc exits typing but preserves draft
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.chat_draft, "ร่างข้อความค้างไว้");
+
+        // Switch to Board (`1`) and back to Chat (`c`) -> draft restored!
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.input_buffer, "ร่างข้อความค้างไว้");
+    }
+
+    #[test]
+    fn parses_invalid_model_and_ask_user_prompts_with_other_option() {
+        let agy_err = "\
+error: invalid model selection (--model \"helium\" --effort \"\"): model helium is not recognized as a known model or custom model in settings
+Available models:
+  Gemini Neon (High)
+  Gemini Helium (Medium)
+  Claude Sonnet 5.5 (Medium)
+";
+        let prompt = parse_invalid_model_prompt(agy_err, "task-1", "agy", vec![])
+            .expect("must parse invalid model");
+        assert_eq!(prompt.options.len(), 3);
+        assert_eq!(prompt.options[1], "Gemini Helium (Medium)");
+
+        let ask = parse_ask_user_directive(
+            "Need clarification.\n[ASK_USER] เลือก database ตัวไหน? | SQLite | PostgreSQL",
+            AskUserKind::ClarifyChat,
+        )
+        .expect("must parse ASK_USER");
+        assert_eq!(ask.question, "เลือก database ตัวไหน?");
+        assert_eq!(ask.options, vec!["SQLite", "PostgreSQL"]);
+    }
+
+    #[test]
+    fn retry_uses_task_project_cwd_memory_and_attachments_not_active_project() {
+        let tmp = TempDir::new().expect("tempdir");
+        let proj_a_dir = tmp.path().join("proj-a");
+        let proj_b_dir = tmp.path().join("proj-b");
+        fs::create_dir_all(&proj_a_dir).expect("mkdir a");
+        fs::create_dir_all(&proj_b_dir).expect("mkdir b");
+        fs::write(proj_a_dir.join("notes.md"), "Secret from project A").expect("write a");
+
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+
+        let proj_a = Project::new("proj-a", proj_a_dir.to_string_lossy().to_string());
+        let proj_b = Project::new("proj-b", proj_b_dir.to_string_lossy().to_string());
+        app.db.insert_project(&proj_a).expect("insert a");
+        app.db.insert_project(&proj_b).expect("insert b");
+
+        app.db
+            .upsert_memory_node(
+                &proj_a.id,
+                MemoryNodeKind::Lesson,
+                "lesson:a",
+                "Lesson belonging only to project A",
+                2.0,
+            )
+            .expect("mem a");
+
+        app.active_project_id = proj_b.id.clone();
+        let mut task_a = Task::new("Use notes from project A", "", "claude", "implementer");
+        task_a.project_id = proj_a.id.clone();
+        task_a.attachments = vec!["notes.md".to_string()];
+
+        let (req, _) = app.build_enriched_task_request(&task_a);
+        assert_eq!(req.cwd, proj_a_dir);
+        let prompt_arg = req.command.args.last().expect("prompt arg");
+        assert!(prompt_arg.contains("Secret from project A"));
+        assert!(prompt_arg.contains("Lesson belonging only to project A"));
+    }
+
+    #[test]
+    fn cancelled_chat_run_does_not_execute_create_task_actions() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+
+        let (tx, rx) = mpsc::channel();
+        app.chat_rx = Some(rx);
+        tx.send(ChatRunnerMessage::Finished {
+            project_id: DEFAULT_PROJECT_ID.to_string(),
+            outcome: Ok(aiboard_runner::RunOutcome {
+                status: RunStatus::Cancelled,
+                exit_code: None,
+                duration_ms: 50,
+                output: "[ACTION:CREATE_TASK] Ghost task that must not be created\n".to_string(),
+            }),
+        })
+        .expect("send cancelled");
+
+        app.poll_chat_runner();
+        let tasks = app
+            .db
+            .list_tasks_for_project(DEFAULT_PROJECT_ID)
+            .expect("list tasks");
+        assert!(tasks.is_empty(), "cancelled chat must not create tasks");
+    }
+
+    #[test]
+    fn bracketed_paste_attaches_file_path_and_inserts_normal_text() {
+        let tmp = TempDir::new().expect("tempdir");
+        let img = tmp.path().join("screen.png");
+        fs::write(&img, b"\x89PNG\r\n\x1a\n").expect("write png");
+
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+
+        // Pasting a file path auto-attaches it to Chat
+        app.handle_paste(&img.to_string_lossy());
+        assert_eq!(app.chat_attachments.len(), 1);
+        assert!(app.chat_attachments[0].ends_with("screen.png"));
+
+        // Pasting normal text inserts at cursor
+        app.handle_paste("ช่วยดูภาพนี้หน่อย");
+        assert_eq!(app.input_buffer, "ช่วยดูภาพนี้หน่อย");
+
+        // Compact chip formatting shortens long Photos Library UUID paths
+        let chips = App::format_attachment_chips(
+            &[
+                "/Users/kong/Pictures/Photos Library.photoslibrary/originals/A/A487D352-8745-4660-A339-AD8676491FF9.jpeg".to_string(),
+                "/tmp/a.png".to_string(),
+                "/tmp/b.png".to_string(),
+            ],
+            2,
+        );
+        assert!(chips.contains("3 files:"));
+        assert!(chips.contains("+1 more"));
+        assert!(chips.contains("…"));
+    }
+}

@@ -1,0 +1,668 @@
+pub mod traces;
+
+use std::env;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use aiboard_core::{FailureTag, RunEvent, RunEventType, RunRecord, RunStatus, Task, new_id};
+use aiboard_db::{Database, DbError};
+use chrono::Utc;
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum RunnerError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("pty error: {0}")]
+    Pty(String),
+    #[error("database error: {0}")]
+    Db(#[from] DbError),
+    #[error("json parse error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentCommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl AgentCommandSpec {
+    pub fn for_agent(agent: &str, prompt: &str) -> Self {
+        Self::for_agent_with_model(agent, "", prompt)
+    }
+
+    pub fn for_agent_with_model(agent: &str, model: &str, prompt: &str) -> Self {
+        let model = model.trim();
+        match agent {
+            "claude" => {
+                let mut args = Vec::new();
+                if !model.is_empty() {
+                    args.push("--model".to_string());
+                    args.push(model.to_string());
+                }
+                args.push("-p".to_string());
+                args.push(prompt.to_string());
+                Self {
+                    program: "claude".to_string(),
+                    args,
+                }
+            }
+            "codex" => {
+                let mut args = vec!["exec".to_string()];
+                if !model.is_empty() {
+                    args.push("--model".to_string());
+                    args.push(model.to_string());
+                }
+                args.push(prompt.to_string());
+                Self {
+                    program: "codex".to_string(),
+                    args,
+                }
+            }
+            "agy" => {
+                let mut args = Vec::new();
+                if !model.is_empty() {
+                    args.push("--model".to_string());
+                    args.push(model.to_string());
+                }
+                args.push("-p".to_string());
+                args.push(prompt.to_string());
+                Self {
+                    program: "agy".to_string(),
+                    args,
+                }
+            }
+            custom => {
+                let mut args = Vec::new();
+                if !model.is_empty() {
+                    args.push("--model".to_string());
+                    args.push(model.to_string());
+                }
+                args.push(prompt.to_string());
+                Self {
+                    program: custom.to_string(),
+                    args,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RunRequest {
+    pub task_id: String,
+    pub agent: String,
+    pub model: String,
+    pub role: String,
+    pub command: AgentCommandSpec,
+    pub cwd: PathBuf,
+    pub timeout: Duration,
+    pub harness_version: Option<String>,
+    pub cancel_flag: Arc<AtomicBool>,
+}
+
+impl RunRequest {
+    pub fn for_task(task: &Task, cwd: PathBuf, harness_version: Option<String>) -> Self {
+        let prompt = if task.description.trim().is_empty() {
+            task.title.clone()
+        } else {
+            format!("{}\n\n{}", task.title, task.description)
+        };
+        Self {
+            task_id: task.id.clone(),
+            agent: task.assigned_agent.clone(),
+            model: task.model.clone(),
+            role: task.role.clone(),
+            command: AgentCommandSpec::for_agent_with_model(
+                &task.assigned_agent,
+                &task.model,
+                &prompt,
+            ),
+            cwd,
+            timeout: Duration::from_secs(300),
+            harness_version,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOutcome {
+    pub status: RunStatus,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub output: String,
+}
+
+pub trait AgentRunner: Send + Sync {
+    fn execute(
+        &self,
+        req: &RunRequest,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<RunOutcome, RunnerError>;
+}
+
+/// Checks if a program exists either as an explicit path or on `PATH`.
+pub fn resolve_binary(program: &str) -> Option<PathBuf> {
+    let candidate = Path::new(program);
+    if candidate.components().count() > 1 {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let full = dir.join(program);
+        if full.is_file() {
+            return Some(full);
+        }
+    }
+    None
+}
+
+/// Real PTY-backed runner for interactive agent CLIs (`claude`, `codex`, `agy`).
+#[derive(Debug, Default)]
+pub struct PtyAgentRunner;
+
+impl AgentRunner for PtyAgentRunner {
+    fn execute(
+        &self,
+        req: &RunRequest,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<RunOutcome, RunnerError> {
+        let started = Instant::now();
+        let Some(binary) = resolve_binary(&req.command.program) else {
+            let msg = format!(
+                "agent CLI `{}` not found on PATH (status: unavailable)",
+                req.command.program
+            );
+            on_chunk(&msg);
+            return Ok(RunOutcome {
+                status: RunStatus::Unavailable,
+                exit_code: None,
+                duration_ms: 0,
+                output: msg,
+            });
+        };
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 32,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|err| RunnerError::Pty(err.to_string()))?;
+
+        let mut cmd = CommandBuilder::new(binary);
+        cmd.args(&req.command.args);
+        cmd.cwd(&req.cwd);
+
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|err| RunnerError::Pty(err.to_string()))?;
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|err| RunnerError::Pty(err.to_string()))?;
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let reader_handle = thread::spawn(move || {
+            let mut buf = [0_u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if tx.send(chunk).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut output = String::new();
+        let mut exit_code = None;
+
+        let status = loop {
+            while let Ok(chunk) = rx.try_recv() {
+                on_chunk(&chunk);
+                output.push_str(&chunk);
+            }
+
+            if req.cancel_flag.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break RunStatus::Cancelled;
+            }
+
+            if started.elapsed() >= req.timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                break RunStatus::Timeout;
+            }
+
+            match child.try_wait() {
+                Ok(Some(exit_status)) => {
+                    let code = i32::try_from(exit_status.exit_code()).unwrap_or(1);
+                    exit_code = Some(code);
+                    break if code == 0 {
+                        RunStatus::Passed
+                    } else {
+                        RunStatus::Failed
+                    };
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                Err(err) => return Err(RunnerError::Io(err)),
+            }
+        };
+
+        drop(pair.master);
+        let _ = reader_handle.join();
+        while let Ok(chunk) = rx.try_recv() {
+            on_chunk(&chunk);
+            output.push_str(&chunk);
+        }
+
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(RunOutcome {
+            status,
+            exit_code,
+            duration_ms,
+            output,
+        })
+    }
+}
+
+/// Non-PTY subprocess runner for headless environments and deterministic tests.
+#[derive(Debug, Default)]
+pub struct SubprocessRunner;
+
+impl AgentRunner for SubprocessRunner {
+    fn execute(
+        &self,
+        req: &RunRequest,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<RunOutcome, RunnerError> {
+        let started = Instant::now();
+        let Some(binary) = resolve_binary(&req.command.program) else {
+            let msg = format!(
+                "agent CLI `{}` not found on PATH (status: unavailable)",
+                req.command.program
+            );
+            on_chunk(&msg);
+            return Ok(RunOutcome {
+                status: RunStatus::Unavailable,
+                exit_code: None,
+                duration_ms: 0,
+                output: msg,
+            });
+        };
+
+        let mut child = Command::new(binary)
+            .args(&req.command.args)
+            .current_dir(&req.cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let mut handles = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let tx_out = tx.clone();
+            handles.push(thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    let _ = tx_out.send(format!("{line}\n"));
+                }
+            }));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let tx_err = tx.clone();
+            handles.push(thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let _ = tx_err.send(format!("{line}\n"));
+                }
+            }));
+        }
+        drop(tx);
+
+        let mut output = String::new();
+        let mut exit_code = None;
+
+        let status = loop {
+            while let Ok(chunk) = rx.try_recv() {
+                on_chunk(&chunk);
+                output.push_str(&chunk);
+            }
+
+            if req.cancel_flag.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break RunStatus::Cancelled;
+            }
+
+            if started.elapsed() >= req.timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                break RunStatus::Timeout;
+            }
+
+            match child.try_wait()? {
+                Some(exit_status) => {
+                    exit_code = exit_status.code();
+                    break if exit_status.success() {
+                        RunStatus::Passed
+                    } else {
+                        RunStatus::Failed
+                    };
+                }
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+        };
+
+        for handle in handles {
+            let _ = handle.join();
+        }
+        while let Ok(chunk) = rx.try_recv() {
+            on_chunk(&chunk);
+            output.push_str(&chunk);
+        }
+
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(RunOutcome {
+            status,
+            exit_code,
+            duration_ms,
+            output,
+        })
+    }
+}
+
+pub fn classify_failure(outcome: &RunOutcome) -> Option<(RunEventType, FailureTag, String)> {
+    let lower = outcome.output.to_ascii_lowercase();
+    match outcome.status {
+        RunStatus::Passed | RunStatus::Running => None,
+        RunStatus::Timeout => Some((
+            RunEventType::Timeout,
+            FailureTag::AgentLoop,
+            "run exceeded timeout threshold".to_string(),
+        )),
+        RunStatus::Cancelled => Some((
+            RunEventType::HumanReject,
+            FailureTag::BadPrompt,
+            "run cancelled by operator".to_string(),
+        )),
+        RunStatus::Unavailable => Some((
+            RunEventType::ToolError,
+            FailureTag::WrongAgentChoice,
+            "configured agent CLI binary unavailable on PATH".to_string(),
+        )),
+        RunStatus::Failed => {
+            let tag = if lower.contains("flaky") || lower.contains("timed out") {
+                FailureTag::TestFlaky
+            } else if lower.contains("not found") || lower.contains("unresolved") {
+                FailureTag::MissingContext
+            } else if lower.contains("deprecated") || lower.contains("stale") {
+                FailureTag::StaleDoc
+            } else {
+                FailureTag::WrongAssumption
+            };
+            let event_type = if lower.contains("clippy")
+                || lower.contains("test result: failed")
+                || lower.contains("gate")
+            {
+                RunEventType::GateFail
+            } else {
+                RunEventType::ToolError
+            };
+            let excerpt = outcome
+                .output
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("command exited with non-zero status")
+                .chars()
+                .take(180)
+                .collect();
+            Some((event_type, tag, excerpt))
+        }
+    }
+}
+
+/// Executes a task using the given `AgentRunner` and records `RunRecord` + any failure `RunEvent`
+/// into SQLite.
+pub fn run_and_record(
+    db: &Database,
+    runner: &dyn AgentRunner,
+    req: &RunRequest,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<(RunRecord, Option<RunEvent>), RunnerError> {
+    let attempt = db.next_attempt_for_task(&req.task_id)?;
+    let started_at = Utc::now();
+    let outcome = runner.execute(req, on_chunk)?;
+    let finished_at = Utc::now();
+
+    let excerpt: String = outcome.output.chars().take(1000).collect();
+    let run = RunRecord {
+        id: new_id("run"),
+        task_id: req.task_id.clone(),
+        agent: req.agent.clone(),
+        model: req.model.clone(),
+        role: req.role.clone(),
+        attempt,
+        status: outcome.status,
+        first_pass: attempt == 1 && outcome.status == RunStatus::Passed,
+        exit_code: outcome.exit_code,
+        duration_ms: outcome.duration_ms,
+        tokens_in: 0,
+        tokens_out: 0,
+        cost_usd: 0.0,
+        harness_version: req.harness_version.clone(),
+        log_excerpt: excerpt,
+        started_at,
+        finished_at: Some(finished_at),
+    };
+    db.insert_run(&run)?;
+
+    let recorded_event =
+        if let Some((event_type, failure_tag, summary)) = classify_failure(&outcome) {
+            let mut event = RunEvent {
+                id: 0,
+                run_id: run.id.clone(),
+                task_id: req.task_id.clone(),
+                event_type,
+                failure_tag: Some(failure_tag),
+                summary,
+                error_sig: outcome
+                    .exit_code
+                    .map(|c| format!("exit:{c}"))
+                    .unwrap_or_else(|| outcome.status.as_str().to_string()),
+                created_at: finished_at,
+            };
+            event.id = db.insert_run_event(&event)?;
+            Some(event)
+        } else {
+            None
+        };
+
+    Ok((run, recorded_event))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env::current_dir;
+
+    #[test]
+    fn missing_binary_returns_unavailable_without_panic() {
+        let runner = SubprocessRunner;
+        let req = RunRequest {
+            task_id: "task-1".to_string(),
+            agent: "nonexistent".to_string(),
+            model: String::new(),
+            role: "implementer".to_string(),
+            command: AgentCommandSpec {
+                program: "definitely-not-installed-agent-cli-xyz".to_string(),
+                args: vec![],
+            },
+            cwd: current_dir().expect("cwd"),
+            timeout: Duration::from_secs(5),
+            harness_version: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        };
+
+        let mut streamed = String::new();
+        let outcome = runner
+            .execute(&req, &mut |chunk| streamed.push_str(chunk))
+            .expect("outcome");
+        assert_eq!(outcome.status, RunStatus::Unavailable);
+        assert!(streamed.contains("unavailable"));
+    }
+
+    #[test]
+    fn subprocess_runner_captures_output_failure_and_timeout() {
+        let db = Database::open_in_memory().expect("db");
+        let task = Task::new("Echo check", "Run shell echo", "sh", "implementer");
+        db.insert_task(&task).expect("insert task");
+
+        let runner = SubprocessRunner;
+        let ok_req = RunRequest {
+            task_id: task.id.clone(),
+            agent: "sh".to_string(),
+            model: String::new(),
+            role: "implementer".to_string(),
+            command: AgentCommandSpec {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), "echo hello-rsi".to_string()],
+            },
+            cwd: current_dir().expect("cwd"),
+            timeout: Duration::from_secs(5),
+            harness_version: Some("v1".to_string()),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        };
+
+        let (run_ok, ev_ok) = run_and_record(&db, &runner, &ok_req, &mut |_| {}).expect("ok run");
+        assert_eq!(run_ok.status, RunStatus::Passed);
+        assert!(run_ok.first_pass);
+        assert!(run_ok.log_excerpt.contains("hello-rsi"));
+        assert!(ev_ok.is_none());
+
+        let fail_req = RunRequest {
+            command: AgentCommandSpec {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "echo 'error: unresolved import foo' >&2; exit 1".to_string(),
+                ],
+            },
+            ..ok_req.clone()
+        };
+        let (run_fail, ev_fail) =
+            run_and_record(&db, &runner, &fail_req, &mut |_| {}).expect("fail run");
+        assert_eq!(run_fail.status, RunStatus::Failed);
+        assert!(!run_fail.first_pass);
+        let ev = ev_fail.expect("failure event");
+        assert_eq!(ev.failure_tag, Some(FailureTag::MissingContext));
+
+        let timeout_req = RunRequest {
+            command: AgentCommandSpec {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), "sleep 3".to_string()],
+            },
+            timeout: Duration::from_millis(120),
+            ..ok_req
+        };
+        let (run_to, ev_to) =
+            run_and_record(&db, &runner, &timeout_req, &mut |_| {}).expect("timeout run");
+        assert_eq!(run_to.status, RunStatus::Timeout);
+        assert_eq!(
+            ev_to.expect("timeout event").event_type,
+            RunEventType::Timeout
+        );
+    }
+
+    #[test]
+    fn pty_runner_executes_real_command() {
+        let runner = PtyAgentRunner;
+        let req = RunRequest {
+            task_id: "task-pty".to_string(),
+            agent: "sh".to_string(),
+            model: String::new(),
+            role: "implementer".to_string(),
+            command: AgentCommandSpec {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), "echo pty-ok".to_string()],
+            },
+            cwd: current_dir().expect("cwd"),
+            timeout: Duration::from_secs(5),
+            harness_version: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        };
+        let outcome = runner.execute(&req, &mut |_| {}).expect("pty execute");
+        assert_eq!(outcome.status, RunStatus::Passed);
+        assert!(outcome.output.contains("pty-ok"));
+    }
+
+    #[test]
+    fn cancel_flag_terminates_running_subprocess() {
+        let runner = SubprocessRunner;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = cancel_flag.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            flag_clone.store(true, Ordering::Relaxed);
+        });
+        let req = RunRequest {
+            task_id: "task-cancel".to_string(),
+            agent: "sh".to_string(),
+            model: String::new(),
+            role: "implementer".to_string(),
+            command: AgentCommandSpec {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), "sleep 5".to_string()],
+            },
+            cwd: current_dir().expect("cwd"),
+            timeout: Duration::from_secs(5),
+            harness_version: None,
+            cancel_flag,
+        };
+        let outcome = runner.execute(&req, &mut |_| {}).expect("cancel execute");
+        assert_eq!(outcome.status, RunStatus::Cancelled);
+    }
+
+    #[test]
+    fn command_spec_injects_model_flag_for_supported_agents() {
+        let claude_default = AgentCommandSpec::for_agent_with_model("claude", "", "hi");
+        assert_eq!(claude_default.args, vec!["-p", "hi"]);
+
+        let claude_model = AgentCommandSpec::for_agent_with_model("claude", "opus", "hi");
+        assert_eq!(claude_model.args, vec!["--model", "opus", "-p", "hi"]);
+
+        let codex_model = AgentCommandSpec::for_agent_with_model("codex", "o3", "hi");
+        assert_eq!(codex_model.args, vec!["exec", "--model", "o3", "hi"]);
+
+        let agy_default = AgentCommandSpec::for_agent_with_model("agy", "", "hi");
+        assert_eq!(agy_default.args, vec!["-p", "hi"]);
+
+        let agy_model = AgentCommandSpec::for_agent_with_model("agy", "gemini-2.5-pro", "hi");
+        assert_eq!(
+            agy_model.args,
+            vec!["--model", "gemini-2.5-pro", "-p", "hi"]
+        );
+    }
+}

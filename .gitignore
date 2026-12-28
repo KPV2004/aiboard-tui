@@ -1,0 +1,10 @@
+/target
+Cargo.lock
+.adlc/
+.aiboard/aiboard.db
+.aiboard/aiboard.db-wal
+.aiboard/aiboard.db-shm
+.aiboard/logs/
+.aiboard/attachments/
+.aiboard/harness/
+.DS_Store

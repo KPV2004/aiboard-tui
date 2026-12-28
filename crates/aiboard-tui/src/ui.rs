@@ -1,0 +1,1807 @@
+use aiboard_core::{ChatRole, EvalStatus, ProposalStatus, TaskKind, TaskStatus};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Cell, Clear, List, ListItem, Padding, Paragraph, Row, Table, Wrap,
+};
+
+use crate::app::{ActiveTab, App, BoardFocus, InputMode};
+use crate::markdown::render_markdown;
+use crate::theme::{
+    self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_MAGENTA, ACCENT_PRIMARY, ACCENT_RED,
+    BORDER_DANGER, BORDER_FOCUS, BORDER_LIVE, BORDER_MUTED, SURFACE_CARD_ACTIVE, SURFACE_MODAL,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+
+pub fn draw(frame: &mut Frame<'_>, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(10),
+            Constraint::Length(2),
+        ])
+        .split(frame.area());
+
+    draw_header(frame, app, chunks[0]);
+    match app.active_tab {
+        ActiveTab::Board => draw_board_tab(frame, app, chunks[1]),
+        ActiveTab::RsiMetrics => draw_metrics_tab(frame, app, chunks[1]),
+        ActiveTab::Proposals => draw_proposals_tab(frame, app, chunks[1]),
+        ActiveTab::Memory => draw_memory_tab(frame, app, chunks[1]),
+        ActiveTab::Chat => draw_chat_tab(frame, app, chunks[1]),
+    }
+    draw_footer(frame, app, chunks[2]);
+
+    match app.input_mode {
+        InputMode::NewTaskTitle => draw_text_input_modal(
+            frame,
+            app,
+            " New Task Title ",
+            "Enter to create · Esc to cancel",
+            ACCENT_PRIMARY,
+        ),
+        InputMode::EditTaskTitle | InputMode::EditTaskDescription => draw_task_editor(frame, app),
+        InputMode::ConfirmDeleteTask => draw_confirm_delete_modal(frame, app),
+        InputMode::SelectModel => draw_model_picker_modal(frame, app),
+        InputMode::CustomModelInput => draw_text_input_modal(
+            frame,
+            app,
+            " Custom Model ID ",
+            "Type model slug (e.g. opus, o3, gemini-2.5-pro) · Enter save · Esc cancel",
+            ACCENT_AMBER,
+        ),
+        InputMode::SelectSkill => draw_skill_picker_modal(frame, app),
+        InputMode::NewProjectName => draw_text_input_modal(
+            frame,
+            app,
+            " New Project — Step 1/2: Name ",
+            "Enter project name · Esc to cancel",
+            ACCENT_GREEN,
+        ),
+        InputMode::NewProjectPath => draw_text_input_modal(
+            frame,
+            app,
+            " New Project — Step 2/2: Directory Path ",
+            "Confirm or edit directory path · Enter to create · Esc to cancel",
+            ACCENT_GREEN,
+        ),
+        InputMode::ViewOutput | InputMode::ViewLiveOutput => draw_output_viewer_modal(frame, app),
+        InputMode::Help => draw_help_modal(frame),
+        InputMode::AskUserChoice => draw_ask_user_modal(frame, app),
+        InputMode::AskUserOtherInput => draw_text_input_modal(
+            frame,
+            app,
+            " Custom Answer (Other) ",
+            "Type your custom answer · Enter submit · Esc back to choices",
+            ACCENT_AMBER,
+        ),
+        InputMode::ViewMemoryDetail => draw_memory_detail_modal(frame, app),
+        InputMode::AttachFileInput => draw_text_input_modal(
+            frame,
+            app,
+            if app.attach_for_chat {
+                " Attach File to Chat "
+            } else {
+                " Attach File to Task "
+            },
+            "Paths separated by commas · Enter attach · Esc cancel",
+            ACCENT_CYAN,
+        ),
+        InputMode::Normal | InputMode::ChatInput => {}
+    }
+}
+
+fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let quarantined = app.active_harness.as_ref().is_some_and(|h| h.quarantined);
+    let project_name = app
+        .active_project()
+        .map(|p| p.name.as_str())
+        .unwrap_or("default");
+    let harness_tag = app
+        .active_harness
+        .as_ref()
+        .map(|h| h.version_tag.as_str())
+        .unwrap_or("none");
+
+    let border_color = if quarantined {
+        BORDER_DANGER
+    } else {
+        BORDER_MUTED
+    };
+
+    let mut spans = vec![
+        Span::styled(
+            " ◆ AI BOARD ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled("▸ ", Style::default().fg(ACCENT_GREEN)),
+        Span::styled(
+            project_name,
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            format!("harness {harness_tag}"),
+            Style::default().fg(ACCENT_CYAN),
+        ),
+    ];
+
+    if quarantined {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            " ⚠ QUARANTINED (press u to rollback) ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_RED)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    spans.push(Span::styled("    ", Style::default()));
+
+    let tab_defs = [
+        (ActiveTab::Board, "1", "Board"),
+        (ActiveTab::RsiMetrics, "2", "Metrics"),
+        (ActiveTab::Proposals, "3", "Proposals"),
+        (ActiveTab::Memory, "4", "Memory"),
+        (ActiveTab::Chat, "5", "Chat"),
+    ];
+    for (tab, key, label) in tab_defs {
+        let active = app.active_tab == tab;
+        if active {
+            spans.push(Span::styled(
+                format!(" {key} {label} "),
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!(" {key} "),
+                Style::default().fg(TEXT_MUTED),
+            ));
+            spans.push(Span::styled(
+                format!("{label} "),
+                Style::default().fg(TEXT_SECONDARY),
+            ));
+        }
+        spans.push(Span::raw(" "));
+    }
+
+    let header = Paragraph::new(Line::from(spans)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border_color))
+            .style(Style::default().fg(TEXT_PRIMARY)),
+    );
+    frame.render_widget(header, area);
+}
+
+fn draw_board_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let board_area = if app.sidebar_collapsed {
+        area
+    } else {
+        let main_split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(24), Constraint::Min(48)])
+            .split(area);
+        draw_projects_sidebar(frame, app, main_split[0]);
+        main_split[1]
+    };
+
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(board_area);
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+        ])
+        .split(vertical[0]);
+
+    let col_accents = [
+        ("○", TEXT_SECONDARY),
+        ("◐", ACCENT_AMBER),
+        ("◎", ACCENT_CYAN),
+        ("✓", ACCENT_GREEN),
+    ];
+
+    for (idx, status) in TaskStatus::ALL.iter().enumerate() {
+        let col_tasks = app.tasks_in_col(idx);
+        let is_active_col = app.board_focus == BoardFocus::Board && idx == app.selected_col;
+        let (dot, accent) = col_accents[idx];
+
+        let items: Vec<ListItem<'_>> = if col_tasks.is_empty() {
+            vec![ListItem::new(Line::from(Span::styled(
+                "No tasks",
+                Style::default().fg(TEXT_MUTED),
+            )))]
+        } else {
+            col_tasks
+                .iter()
+                .enumerate()
+                .map(|(row_idx, task)| {
+                    let is_selected = is_active_col && row_idx == app.selected_row;
+                    let row_bg = if is_selected {
+                        SURFACE_CARD_ACTIVE
+                    } else {
+                        Color::Reset
+                    };
+                    let marker = if is_selected { "▌ " } else { "  " };
+                    let marker_color = if is_selected {
+                        ACCENT_PRIMARY
+                    } else {
+                        TEXT_MUTED
+                    };
+
+                    let mut title_spans = vec![Span::styled(
+                        marker,
+                        Style::default().fg(marker_color).bg(row_bg),
+                    )];
+                    if task.kind == TaskKind::Rsi {
+                        title_spans.push(Span::styled(
+                            "RSI ",
+                            Style::default()
+                                .fg(SURFACE_MODAL)
+                                .bg(ACCENT_MAGENTA)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        title_spans.push(Span::styled(" ", Style::default().bg(row_bg)));
+                    }
+                    title_spans.push(Span::styled(
+                        task.title.clone(),
+                        Style::default()
+                            .fg(TEXT_PRIMARY)
+                            .bg(row_bg)
+                            .add_modifier(if is_selected {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ));
+
+                    let base_meta = if task.model.is_empty() {
+                        format!("  {} · {}", task.assigned_agent, task.role)
+                    } else {
+                        format!("  {}:{} · {}", task.assigned_agent, task.model, task.role)
+                    };
+                    let mut meta_label = if task.skill.is_empty() {
+                        base_meta
+                    } else {
+                        format!("{base_meta} · ⚡{}", task.skill)
+                    };
+                    if !task.attachments.is_empty() {
+                        meta_label.push_str(&format!(" · 📎{}", task.attachments.len()));
+                    }
+                    let meta_line = Line::from(Span::styled(
+                        meta_label,
+                        Style::default().fg(TEXT_MUTED).bg(row_bg),
+                    ));
+
+                    ListItem::new(vec![Line::from(title_spans), meta_line])
+                })
+                .collect()
+        };
+
+        let border_color = if is_active_col {
+            BORDER_FOCUS
+        } else {
+            BORDER_MUTED
+        };
+        let list = List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(border_color))
+                .padding(Padding::horizontal(1))
+                .title(Line::from(vec![
+                    Span::styled(format!(" {dot} "), Style::default().fg(accent)),
+                    Span::styled(
+                        status.label(),
+                        Style::default()
+                            .fg(if is_active_col {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" ({}) ", col_tasks.len()),
+                        Style::default().fg(TEXT_MUTED),
+                    ),
+                ])),
+        );
+        frame.render_widget(list, cols[idx]);
+    }
+
+    draw_output_preview(frame, app, vertical[1]);
+}
+
+fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let raw_output = app.active_output_text();
+    let detail_text = if !raw_output.is_empty() {
+        raw_output.to_string()
+    } else if app.is_running() {
+        format!(
+            "{} Agent is working... ({})\nStreaming output will appear here as soon as the first chunk arrives.",
+            app.spinner_frame(),
+            app.elapsed_label()
+        )
+    } else if let Some(task) = app.selected_task() {
+        let model_label = if task.model.is_empty() {
+            "default"
+        } else {
+            task.model.as_str()
+        };
+        let skill_label = if task.skill.is_empty() {
+            "none (press S to attach skill)"
+        } else {
+            task.skill.as_str()
+        };
+        let files_label = if task.attachments.is_empty() {
+            "none (press f to attach file)".to_string()
+        } else {
+            App::format_attachment_chips(&task.attachments, 3)
+        };
+        format!(
+            "### {}\n- **Agent:** `{}`  ·  **Model:** `{}`  ·  **Skill:** `{}`  ·  **Role:** `{}`\n- **Files:** `{}`\n{}",
+            task.title,
+            task.assigned_agent,
+            model_label,
+            skill_label,
+            task.role,
+            files_label,
+            task.description
+        )
+    } else {
+        "Press `n` to create a task, `P` for New Project, `s` to focus Projects Sidebar, or `?` for all shortcuts.".to_string()
+    };
+
+    let inner_width = usize::from(area.width.saturating_sub(4)).max(24);
+    let rendered_lines = render_markdown(&detail_text, inner_width);
+    let line_count = rendered_lines.len();
+    let inner_height = usize::from(area.height.saturating_sub(2)).max(1);
+    let auto_scroll = u16::try_from(line_count.saturating_sub(inner_height)).unwrap_or(u16::MAX);
+
+    let (title_line, border_color) = if app.is_running() {
+        (
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} LIVE ", app.spinner_frame()),
+                    Style::default()
+                        .fg(SURFACE_MODAL)
+                        .bg(BORDER_LIVE)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {} · {} lines ", app.elapsed_label(), line_count),
+                    Style::default().fg(BORDER_LIVE),
+                ),
+                Span::styled(
+                    " (Enter/o expand · x cancel) ",
+                    Style::default().fg(TEXT_MUTED),
+                ),
+            ]),
+            BORDER_LIVE,
+        )
+    } else {
+        (
+            Line::from(vec![
+                Span::styled(
+                    " Output Preview ",
+                    Style::default()
+                        .fg(TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("· {line_count} lines · Enter/o Full View "),
+                    Style::default().fg(TEXT_MUTED),
+                ),
+            ]),
+            BORDER_MUTED,
+        )
+    };
+
+    let output = Paragraph::new(rendered_lines)
+        .wrap(Wrap { trim: false })
+        .scroll((auto_scroll, 0))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(border_color))
+                .style(Style::default().fg(TEXT_PRIMARY))
+                .padding(Padding::horizontal(1))
+                .title(title_line),
+        );
+    frame.render_widget(output, area);
+}
+
+fn draw_projects_sidebar(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let focused = app.board_focus == BoardFocus::Sidebar;
+    let items: Vec<ListItem<'_>> = app
+        .projects
+        .iter()
+        .enumerate()
+        .map(|(idx, proj)| {
+            let is_active = proj.id == app.active_project_id;
+            let is_cursor = focused && idx == app.selected_project_idx;
+            let prefix = if is_active { "▸ " } else { "  " };
+            let bg = if is_cursor {
+                SURFACE_CARD_ACTIVE
+            } else {
+                Color::Reset
+            };
+            let fg = if is_cursor {
+                ACCENT_CYAN
+            } else if is_active {
+                ACCENT_GREEN
+            } else {
+                TEXT_SECONDARY
+            };
+            let style = Style::default()
+                .fg(fg)
+                .bg(bg)
+                .add_modifier(if is_active || is_cursor {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                });
+            ListItem::new(Line::from(Span::styled(
+                format!("{prefix}{}", proj.name),
+                style,
+            )))
+        })
+        .collect();
+
+    let sidebar = List::new(items).block(theme::panel_block(" Projects (s/P) ", focused));
+    frame.render_widget(sidebar, area);
+}
+
+fn draw_metrics_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let split = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
+        .split(area);
+
+    let header = Row::new([
+        "Agent / Model",
+        "Role",
+        "Runs",
+        "1st-Pass",
+        "Avg Att",
+        "Avg ms",
+        "Avg $",
+    ])
+    .style(
+        Style::default()
+            .fg(ACCENT_AMBER)
+            .add_modifier(Modifier::BOLD),
+    )
+    .bottom_margin(1);
+
+    let rows: Vec<Row<'_>> = app
+        .metrics
+        .by_agent
+        .iter()
+        .map(|row| {
+            let agent_model = if row.model.is_empty() {
+                row.agent.clone()
+            } else {
+                format!("{}:{}", row.agent, row.model)
+            };
+            Row::new([
+                Cell::from(agent_model),
+                Cell::from(row.role.as_str()),
+                Cell::from(row.total_runs.to_string()),
+                Cell::from(format!("{:.0}%", row.first_pass_rate * 100.0)),
+                Cell::from(format!("{:.1}", row.avg_attempts)),
+                Cell::from(format!("{:.0}", row.avg_duration_ms)),
+                Cell::from(format!("${:.3}", row.avg_cost_usd)),
+            ])
+            .style(Style::default().fg(TEXT_PRIMARY))
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(22),
+            Constraint::Percentage(16),
+            Constraint::Percentage(10),
+            Constraint::Percentage(14),
+            Constraint::Percentage(12),
+            Constraint::Percentage(13),
+            Constraint::Percentage(13),
+        ],
+    )
+    .header(header)
+    .block(theme::panel_block(
+        format!(
+            " Agent / Role Performance · {} runs · {:.2} avg retries/task ",
+            app.metrics.total_runs, app.metrics.avg_retries_per_task
+        ),
+        true,
+    ));
+    frame.render_widget(table, split[0]);
+
+    let right_split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .split(split[1]);
+
+    let tag_items: Vec<ListItem<'_>> = if app.metrics.top_failures.is_empty() {
+        vec![ListItem::new(Span::styled(
+            "No failure events recorded yet.",
+            Style::default().fg(TEXT_MUTED),
+        ))]
+    } else {
+        app.metrics
+            .top_failures
+            .iter()
+            .map(|f| {
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("{:<20}", f.failure_tag.as_str()),
+                        Style::default().fg(ACCENT_RED),
+                    ),
+                    Span::styled(format!(" {}x", f.count), Style::default().fg(TEXT_PRIMARY)),
+                ]))
+            })
+            .collect()
+    };
+    let tags_list = List::new(tag_items).block(theme::panel_block(" Top Failure Tags ", false));
+    frame.render_widget(tags_list, right_split[0]);
+
+    let routing_items: Vec<ListItem<'_>> = if app.metrics.routing_scoreboard.is_empty() {
+        vec![ListItem::new(Span::styled(
+            "No agent runs yet.",
+            Style::default().fg(TEXT_MUTED),
+        ))]
+    } else {
+        app.metrics
+            .routing_scoreboard
+            .iter()
+            .map(|r| {
+                let badge = if r.recommended { "★ " } else { "  " };
+                let style = if r.recommended {
+                    Style::default()
+                        .fg(ACCENT_GREEN)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT_SECONDARY)
+                };
+                ListItem::new(Line::from(Span::styled(
+                    format!("{badge}{}: {} (score {:.0})", r.role, r.agent, r.score),
+                    style,
+                )))
+            })
+            .collect()
+    };
+    let routing_list =
+        List::new(routing_items).block(theme::panel_block(" Agent Routing Scoreboard ", false));
+    frame.render_widget(routing_list, right_split[1]);
+}
+
+fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let split = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+        .split(area);
+
+    let items: Vec<ListItem<'_>> = if app.proposals.is_empty() {
+        vec![ListItem::new(Span::styled(
+            "No [RSI] proposals queued. Press `R` to run Retrospective.",
+            Style::default().fg(TEXT_MUTED),
+        ))]
+    } else {
+        app.proposals
+            .iter()
+            .enumerate()
+            .map(|(idx, prop)| {
+                let is_sel = idx == app.selected_proposal;
+                let bg = if is_sel {
+                    SURFACE_CARD_ACTIVE
+                } else {
+                    Color::Reset
+                };
+                let status_color = match prop.status {
+                    ProposalStatus::Pending => ACCENT_AMBER,
+                    ProposalStatus::Approved | ProposalStatus::Promoted => ACCENT_GREEN,
+                    ProposalStatus::Rejected => ACCENT_RED,
+                    ProposalStatus::RolledBack => ACCENT_CYAN,
+                };
+                let eval_color = match prop.eval_status {
+                    EvalStatus::Passed => ACCENT_GREEN,
+                    EvalStatus::Regressed => ACCENT_RED,
+                    EvalStatus::NotRun => TEXT_MUTED,
+                };
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(
+                            if is_sel { "▌ " } else { "  " },
+                            Style::default().fg(ACCENT_PRIMARY).bg(bg),
+                        ),
+                        Span::styled(
+                            format!("[{}] ", prop.status.as_str()),
+                            Style::default().fg(status_color).bg(bg),
+                        ),
+                        Span::styled(
+                            prop.title.clone(),
+                            Style::default()
+                                .fg(TEXT_PRIMARY)
+                                .bg(bg)
+                                .add_modifier(if is_sel {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("  ", Style::default().bg(bg)),
+                        Span::styled(
+                            format!("eval:{} ", prop.eval_status.as_str()),
+                            Style::default().fg(eval_color).bg(bg),
+                        ),
+                        Span::styled(
+                            format!("· {}x {}", prop.recurrence_count, prop.failure_tag.as_str()),
+                            Style::default().fg(TEXT_MUTED).bg(bg),
+                        ),
+                    ]),
+                ])
+            })
+            .collect()
+    };
+
+    let list = List::new(items).block(theme::panel_block(" [RSI] Proposals ", true));
+    frame.render_widget(list, split[0]);
+
+    let diff_lines: Vec<Line<'_>> = if let Some(prop) = app.selected_proposal() {
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    "Target: ",
+                    Style::default()
+                        .fg(TEXT_SECONDARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(prop.target_path.as_str(), Style::default().fg(ACCENT_CYAN)),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    "Rationale: ",
+                    Style::default()
+                        .fg(TEXT_SECONDARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(prop.rationale.as_str(), Style::default().fg(TEXT_PRIMARY)),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    "Evidence IDs: ",
+                    Style::default()
+                        .fg(TEXT_SECONDARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{:?}", prop.evidence_event_ids),
+                    Style::default().fg(TEXT_MUTED),
+                ),
+            ]),
+        ];
+        if let Some(eval) = app.latest_evals.get(&prop.id) {
+            let verdict_style = if eval.verdict == EvalStatus::Passed {
+                Style::default()
+                    .fg(ACCENT_GREEN)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(ACCENT_RED).add_modifier(Modifier::BOLD)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "Shadow A/B Eval: ",
+                    Style::default()
+                        .fg(TEXT_SECONDARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "{} · {} golden · Pass A {:.0}% → B {:.0}% · Retries A {:.1} → B {:.1}",
+                        eval.verdict.as_str(),
+                        eval.golden_count,
+                        eval.pass_rate_a * 100.0,
+                        eval.pass_rate_b * 100.0,
+                        eval.avg_retries_a,
+                        eval.avg_retries_b
+                    ),
+                    verdict_style,
+                ),
+            ]));
+        }
+        lines.push(Line::from(""));
+        for diff_line in prop.unified_diff.lines() {
+            let style = if diff_line.starts_with('+') && !diff_line.starts_with("+++") {
+                Style::default().fg(ACCENT_GREEN)
+            } else if diff_line.starts_with('-') && !diff_line.starts_with("---") {
+                Style::default().fg(ACCENT_RED)
+            } else if diff_line.starts_with("@@") {
+                Style::default().fg(ACCENT_CYAN)
+            } else {
+                Style::default().fg(TEXT_SECONDARY)
+            };
+            lines.push(Line::from(Span::styled(diff_line.to_string(), style)));
+        }
+        lines
+    } else {
+        vec![Line::from(Span::styled(
+            "Select a proposal to inspect its unified diff and trace evidence.",
+            Style::default().fg(TEXT_MUTED),
+        ))]
+    };
+
+    let diff_panel =
+        Paragraph::new(diff_lines)
+            .wrap(Wrap { trim: false })
+            .block(theme::panel_block(
+                " Proposal Diff & Trace Evidence ",
+                false,
+            ));
+    frame.render_widget(diff_panel, split[1]);
+}
+
+fn draw_memory_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let split = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+        .split(area);
+
+    let hub_items: Vec<ListItem<'_>> = if app.memory_hubs.is_empty() {
+        vec![ListItem::new(Span::styled(
+            "No graph memory nodes yet. Run tasks or use `/remember` in Chat.",
+            Style::default().fg(TEXT_MUTED),
+        ))]
+    } else {
+        app.memory_hubs
+            .iter()
+            .enumerate()
+            .map(|(idx, hub)| {
+                let is_sel = idx == app.selected_memory_idx;
+                let bg = if is_sel {
+                    SURFACE_CARD_ACTIVE
+                } else {
+                    Color::Reset
+                };
+                let preview: String = hub.node.label.chars().take(48).collect();
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(
+                            if is_sel { "▌ " } else { "  " },
+                            Style::default().fg(ACCENT_PRIMARY).bg(bg),
+                        ),
+                        Span::styled(
+                            format!("[{}] ", hub.node.kind.as_str()),
+                            Style::default().fg(ACCENT_CYAN).bg(bg),
+                        ),
+                        Span::styled(
+                            preview,
+                            Style::default()
+                                .fg(TEXT_PRIMARY)
+                                .bg(bg)
+                                .add_modifier(if is_sel {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                    ]),
+                    Line::from(Span::styled(
+                        format!(
+                            "  deg={} · score={:.1} · key={}",
+                            hub.degree, hub.weighted_score, hub.node.key
+                        ),
+                        Style::default().fg(TEXT_MUTED).bg(bg),
+                    )),
+                ])
+            })
+            .collect()
+    };
+
+    let hubs_list = List::new(hub_items).block(theme::panel_block(
+        format!(
+            " Graph Memory Hubs · {} nodes · {} edges ",
+            app.memory_node_count, app.memory_edge_count
+        ),
+        true,
+    ));
+    frame.render_widget(hubs_list, split[0]);
+
+    let detail_md = app.format_selected_memory_detail();
+    let inner_width = usize::from(split[1].width.saturating_sub(4)).max(24);
+    let rendered = render_markdown(&detail_md, inner_width);
+    let detail_panel =
+        Paragraph::new(rendered)
+            .wrap(Wrap { trim: false })
+            .block(theme::panel_block(
+                " Memory Detail Inspector (Enter/o Full · a Approve & Promote · d Delete) ",
+                false,
+            ));
+    frame.render_widget(detail_panel, split[1]);
+}
+
+fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(8), Constraint::Length(3)])
+        .split(area);
+
+    let inner_width = usize::from(vertical[0].width.saturating_sub(4)).max(24);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if app.chat_messages.is_empty() && !app.is_chat_running() {
+        lines.push(Line::from(Span::styled(
+            "Welcome to Project Control Chat!",
+            Style::default()
+                .fg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        lines.extend(render_markdown(
+            "- `/task <title>` หรือ `สร้าง task <title>` — สร้างการ์ดงานใหม่\n\
+             - `/remember <lesson>` หรือ `จำไว้ว่า <lesson>` — บันทึกบทเรียนลง Graph Memory\n\
+             - `/memory query <topic>` · `/memory hubs` — ค้นหา Graph Memory\n\
+             - `/project <name>` · `/retro` · `/status` · `/help`\n\
+             - หรือพิมพ์คุยภาษาคนทั่วไปให้ AI ช่วยวางแผนและสั่งสร้าง task / บันทึก memory อัตโนมัติ",
+            inner_width,
+        ));
+    } else {
+        for msg in &app.chat_messages {
+            let (badge, color) = match msg.role {
+                ChatRole::User => (" YOU ", ACCENT_PRIMARY),
+                ChatRole::Assistant => (" AI CONTROL ", ACCENT_GREEN),
+                ChatRole::System => (" SYSTEM ", ACCENT_AMBER),
+            };
+            lines.push(Line::from(Span::styled(
+                badge,
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(color)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.extend(render_markdown(&msg.content, inner_width));
+            lines.push(Line::from(""));
+        }
+    }
+
+    if app.is_chat_running() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {} AI CONTROL ({}) — streaming... ",
+                app.spinner_frame(),
+                app.chat_agent
+            ),
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(BORDER_LIVE)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if !app.chat_streaming.is_empty() {
+            lines.extend(render_markdown(&app.chat_streaming, inner_width));
+        }
+    }
+
+    let inner_height = usize::from(vertical[0].height.saturating_sub(2)).max(1);
+    let auto_scroll = u16::try_from(lines.len().saturating_sub(inner_height)).unwrap_or(u16::MAX);
+    let chat_agent_label = if app.chat_model.is_empty() {
+        app.chat_agent.clone()
+    } else {
+        format!("{}:{}", app.chat_agent, app.chat_model)
+    };
+    let transcript = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((auto_scroll, 0))
+        .block(theme::panel_block(
+            format!(
+                " Project Control Chat · Agent: {chat_agent_label} (A agent · m model · i/Enter type) "
+            ),
+            app.input_mode != InputMode::ChatInput,
+        ));
+    frame.render_widget(transcript, vertical[0]);
+
+    let typing = app.input_mode == InputMode::ChatInput;
+    let (input_text, input_style) = if typing {
+        (
+            format!("> {}", app.input_with_cursor()),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if !app.chat_draft.is_empty() {
+        (
+            format!("[Draft] {}  (press i/Enter to resume)", app.chat_draft),
+            Style::default().fg(ACCENT_AMBER),
+        )
+    } else {
+        (
+            "Press `i` or `Enter` to type naturally or /help...".to_string(),
+            Style::default().fg(TEXT_MUTED),
+        )
+    };
+    let input_title = if app.chat_attachments.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " 📎 {} ",
+            App::format_attachment_chips(&app.chat_attachments, 2)
+        )
+    };
+    let mut input_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if typing { BORDER_FOCUS } else { BORDER_MUTED }))
+        .padding(Padding::horizontal(1));
+    if !input_title.is_empty() {
+        input_block = input_block
+            .title(input_title)
+            .title_style(Style::default().fg(ACCENT_CYAN));
+    }
+    let input_box =
+        Paragraph::new(Line::from(Span::styled(input_text, input_style))).block(input_block);
+    frame.render_widget(input_box, vertical[1]);
+}
+
+fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let quarantined = app.active_harness.as_ref().is_some_and(|h| h.quarantined);
+    let status_line = if quarantined {
+        Line::from(vec![
+            Span::styled(
+                " ⚠ QUARANTINED — press u to rollback ",
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_RED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(app.status_message.as_str(), Style::default().fg(ACCENT_RED)),
+        ])
+    } else if app.is_running() {
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", app.spinner_frame()),
+                Style::default().fg(BORDER_LIVE),
+            ),
+            Span::styled(
+                app.status_message.as_str(),
+                Style::default().fg(TEXT_PRIMARY),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" ● ", Style::default().fg(ACCENT_PRIMARY)),
+            Span::styled(
+                app.status_message.as_str(),
+                Style::default().fg(TEXT_SECONDARY),
+            ),
+        ])
+    };
+
+    let hints: &[(&str, &str)] = match app.active_tab {
+        ActiveTab::Board if app.board_focus == BoardFocus::Sidebar => &[
+            ("j/k", "Select Project"),
+            ("Enter", "Switch"),
+            ("P", "New Project"),
+            ("s", "Back to Board"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ],
+        ActiveTab::Board if app.can_approve_task() => &[
+            ("a", "Approve → Done"),
+            ("e", "Edit"),
+            ("Enter/o", "Output"),
+            ("r", "Run"),
+            ("?", "Help"),
+        ],
+        ActiveTab::Board => &[
+            ("n", "New"),
+            ("e", "Edit"),
+            ("d", "Del"),
+            ("r", "Run"),
+            ("Enter/o", "Output"),
+            ("c", "Chat"),
+            ("A/m/S/f", "Agent/Model/Skill/File"),
+            ("b", "Sidebar"),
+            ("?", "Help"),
+        ],
+        ActiveTab::Proposals => &[
+            ("j/k", "Select"),
+            ("e", "Shadow Eval A/B"),
+            ("a", "Approve"),
+            ("d", "Reject"),
+            ("u", "Rollback"),
+            ("c", "Chat"),
+            ("?", "Help"),
+        ],
+        ActiveTab::Chat => &[
+            ("i/Enter", "Type"),
+            ("Ctrl+V", "Paste Img/File"),
+            ("f", "Attach File"),
+            ("A", "Agent"),
+            ("m", "Model"),
+            ("1-5", "Tabs"),
+            ("?", "Help"),
+        ],
+        ActiveTab::Memory => &[
+            ("j/k", "Select Node"),
+            ("Enter/o", "Full Detail"),
+            ("a", "Approve & Promote"),
+            ("d", "Delete"),
+            ("u", "Rollback"),
+            ("?", "Help"),
+        ],
+        ActiveTab::RsiMetrics => &[
+            ("1-5", "Switch Tab"),
+            ("c", "Chat"),
+            ("R", "Retro"),
+            ("u", "Rollback"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ],
+    };
+
+    let mut hint_spans = vec![Span::raw(" ")];
+    for (idx, (key, desc)) in hints.iter().enumerate() {
+        if idx > 0 {
+            hint_spans.push(Span::styled(" · ", Style::default().fg(TEXT_MUTED)));
+        }
+        hint_spans.push(Span::styled(
+            format!("[{key}]"),
+            Style::default()
+                .fg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        ));
+        hint_spans.push(Span::styled(
+            format!(" {desc}"),
+            Style::default().fg(TEXT_MUTED),
+        ));
+    }
+
+    let footer = Paragraph::new(vec![status_line, Line::from(hint_spans)]);
+    frame.render_widget(footer, area);
+}
+
+fn draw_text_input_modal(frame: &mut Frame<'_>, app: &App, title: &str, hint: &str, accent: Color) {
+    let area = centered_rect(60, 22, frame.area());
+    frame.render_widget(Clear, area);
+    let content = vec![
+        Line::from(Span::styled(
+            app.input_with_cursor(),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(hint, Style::default().fg(TEXT_MUTED))),
+    ];
+    let modal = Paragraph::new(content).block(theme::modal_block(title, accent));
+    frame.render_widget(modal, area);
+}
+
+fn draw_task_editor(frame: &mut Frame<'_>, app: &App) {
+    let (title, hint) = if app.input_mode == InputMode::EditTaskTitle {
+        (
+            " Edit Task · Title ",
+            "Enter next · Ctrl+U clear to start · Esc cancel",
+        )
+    } else {
+        (
+            " Edit Task · Description ",
+            "Enter save · Ctrl+U clear to start · Esc cancel",
+        )
+    };
+    let area = centered_rect(80, 44, frame.area());
+    frame.render_widget(Clear, area);
+    let block = theme::modal_block(title, ACCENT_CYAN);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [field, footer] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    let input = app.input_with_cursor();
+    let width = usize::from(field.width).max(1);
+    let mut lines = Vec::new();
+    let mut cursor_row = 0;
+    let mut offset = 0;
+    for line in input.split('\n') {
+        let mut row = String::new();
+        let mut used = 0;
+        for grapheme in Line::from(line).styled_graphemes(Style::default()) {
+            let size = Span::raw(grapheme.symbol).width();
+            if used + size > width {
+                lines.push(Line::from(row));
+                row = String::new();
+                used = 0;
+            }
+            if offset == app.input_cursor {
+                cursor_row = lines.len();
+            }
+            row.push_str(grapheme.symbol);
+            used += size;
+            offset += grapheme.symbol.chars().count();
+        }
+        lines.push(Line::from(row));
+        offset += 1;
+    }
+    let start = (cursor_row + 1).saturating_sub(usize::from(field.height));
+    frame.render_widget(
+        Paragraph::new(lines.split_off(start)).style(Style::default().fg(TEXT_PRIMARY)),
+        field,
+    );
+    frame.render_widget(
+        Paragraph::new(hint).style(Style::default().fg(TEXT_MUTED)),
+        footer,
+    );
+}
+
+fn draw_confirm_delete_modal(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(56, 22, frame.area());
+    frame.render_widget(Clear, area);
+    let title = app
+        .selected_task()
+        .map(|t| t.title.as_str())
+        .unwrap_or("(none)");
+    let content = vec![
+        Line::from(Span::styled(
+            format!("Delete task `{title}`?"),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Press [y] or [Enter] to confirm · [n] or [Esc] to cancel",
+            Style::default().fg(TEXT_MUTED),
+        )),
+    ];
+    let modal =
+        Paragraph::new(content).block(theme::modal_block(" Confirm Delete Task ", ACCENT_RED));
+    frame.render_widget(modal, area);
+}
+
+fn draw_model_picker_modal(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(54, 44, frame.area());
+    frame.render_widget(Clear, area);
+
+    let agent_name = if app.model_picker_for_chat {
+        app.chat_agent.as_str()
+    } else {
+        app.selected_task()
+            .map(|t| t.assigned_agent.as_str())
+            .unwrap_or("agent")
+    };
+
+    let mut items: Vec<ListItem<'_>> = app
+        .model_options
+        .iter()
+        .enumerate()
+        .map(|(idx, model)| {
+            let label = if model.is_empty() {
+                "(default CLI model)".to_string()
+            } else {
+                model.clone()
+            };
+            let style = if idx == app.selected_model_idx {
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT_PRIMARY)
+            };
+            ListItem::new(Line::from(Span::styled(format!("  {label}  "), style)))
+        })
+        .collect();
+
+    let custom_style = if app.selected_model_idx == app.model_options.len() {
+        Style::default()
+            .fg(SURFACE_MODAL)
+            .bg(ACCENT_AMBER)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(ACCENT_AMBER)
+    };
+    items.push(ListItem::new(Line::from(Span::styled(
+        "  + Custom model ID...  ",
+        custom_style,
+    ))));
+
+    let list = List::new(items).block(theme::modal_block(
+        format!(" Select Model for {agent_name} (j/k · Enter · Esc) "),
+        ACCENT_CYAN,
+    ));
+    frame.render_widget(list, area);
+}
+
+fn draw_skill_picker_modal(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(64, 58, frame.area());
+    frame.render_widget(Clear, area);
+
+    let mut items: Vec<ListItem<'_>> = Vec::with_capacity(app.skill_options.len() + 1);
+    let none_style = if app.selected_skill_idx == 0 {
+        Style::default()
+            .fg(SURFACE_MODAL)
+            .bg(ACCENT_MAGENTA)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(TEXT_SECONDARY)
+    };
+    items.push(ListItem::new(Line::from(Span::styled(
+        "  (none — no skill attached)  ",
+        none_style,
+    ))));
+
+    for (idx, skill) in app.skill_options.iter().enumerate() {
+        let row_idx = idx + 1;
+        let is_sel = row_idx == app.selected_skill_idx;
+        let style = if is_sel {
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_MAGENTA)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT_PRIMARY)
+        };
+        items.push(ListItem::new(Line::from(Span::styled(
+            format!("  ⚡ {} [{}]  ", skill.name, skill.source),
+            style,
+        ))));
+    }
+
+    let list = List::new(items).block(theme::modal_block(
+        " Attach Skill to Task (j/k · Enter · Esc) ",
+        ACCENT_MAGENTA,
+    ));
+    frame.render_widget(list, area);
+}
+
+fn draw_ask_user_modal(frame: &mut Frame<'_>, app: &App) {
+    let Some(prompt) = &app.active_ask else {
+        return;
+    };
+    let area = centered_rect(68, 62, frame.area());
+    frame.render_widget(Clear, area);
+
+    let outer = theme::modal_block(prompt.title.clone(), ACCENT_AMBER);
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(5)])
+        .split(inner);
+
+    let question = Paragraph::new(Line::from(Span::styled(
+        prompt.question.as_str(),
+        Style::default()
+            .fg(TEXT_PRIMARY)
+            .add_modifier(Modifier::BOLD),
+    )))
+    .wrap(Wrap { trim: false });
+    frame.render_widget(question, split[0]);
+
+    let mut items: Vec<ListItem<'_>> = prompt
+        .options
+        .iter()
+        .enumerate()
+        .map(|(idx, opt)| {
+            let is_sel = idx == app.selected_ask_idx;
+            let style = if is_sel {
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT_PRIMARY)
+            };
+            ListItem::new(Line::from(Span::styled(
+                format!("  {}. {}  ", idx + 1, opt),
+                style,
+            )))
+        })
+        .collect();
+
+    let other_sel = app.selected_ask_idx == prompt.options.len();
+    let other_style = if other_sel {
+        Style::default()
+            .fg(SURFACE_MODAL)
+            .bg(ACCENT_AMBER)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(ACCENT_AMBER)
+    };
+    items.push(ListItem::new(Line::from(Span::styled(
+        format!(
+            "  {}. Other (type custom answer)...  ",
+            prompt.options.len() + 1
+        ),
+        other_style,
+    ))));
+
+    let list = List::new(items);
+    frame.render_widget(list, split[1]);
+}
+
+fn draw_memory_detail_modal(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(86, 82, frame.area());
+    frame.render_widget(Clear, area);
+
+    let detail_md = app.format_selected_memory_detail();
+    let inner_width = usize::from(area.width.saturating_sub(6)).max(24);
+    let rendered = render_markdown(&detail_md, inner_width);
+    let total = rendered.len().max(1);
+    let current = (usize::from(app.memory_detail_scroll) + 1).min(total);
+
+    let viewer = Paragraph::new(rendered)
+        .wrap(Wrap { trim: false })
+        .scroll((app.memory_detail_scroll, 0))
+        .block(theme::modal_block(
+            format!(
+                " Memory Node Detail · Line {current}/{total} · [a] Approve & Promote · [d] Delete · [Esc] Close "
+            ),
+            ACCENT_CYAN,
+        ));
+    frame.render_widget(viewer, area);
+}
+
+fn draw_output_viewer_modal(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(92, 88, frame.area());
+    frame.render_widget(Clear, area);
+
+    let text = if app.active_output_text().is_empty() {
+        "(No output recorded for this task yet. Press `r` on the Board to run the agent.)"
+    } else {
+        app.active_output_text()
+    };
+    let inner_width = usize::from(area.width.saturating_sub(6)).max(24);
+    let rendered = render_markdown(text, inner_width);
+    let total_lines = rendered.len().max(1);
+    let current_line = (usize::from(app.output_scroll) + 1).min(total_lines);
+
+    let title = if app.is_running() {
+        format!(
+            " {} Full Output Viewer [LIVE {}] · Line {}/{} · j/k PgUp/PgDn g/G Esc ",
+            app.spinner_frame(),
+            app.elapsed_label(),
+            current_line,
+            total_lines
+        )
+    } else if app.can_approve_task() {
+        format!(
+            " Full Output Viewer · [a] Approve → Done · {current_line}/{total_lines} · Esc close "
+        )
+    } else {
+        format!(
+            " Full Output Viewer · Line {}/{} · j/k PgUp/PgDn g top G bottom Esc close ",
+            current_line, total_lines
+        )
+    };
+    let accent = if app.is_running() {
+        BORDER_LIVE
+    } else {
+        ACCENT_CYAN
+    };
+    let viewer = Paragraph::new(rendered)
+        .wrap(Wrap { trim: false })
+        .scroll((app.output_scroll, 0))
+        .block(theme::modal_block(title, accent));
+    frame.render_widget(viewer, area);
+}
+
+fn draw_help_modal(frame: &mut Frame<'_>) {
+    let area = centered_rect(64, 62, frame.area());
+    frame.render_widget(Clear, area);
+
+    let rows = [
+        (
+            "1 / 2 / 3 / 4 / Tab",
+            "Switch Tabs (Board / Metrics / Proposals / Memory)",
+        ),
+        ("h / j / k / l", "Navigate Kanban columns & cards"),
+        ("a / e", "Board: Approve Review → Done / Edit task"),
+        ("[ / ]", "Move selected task left / right across columns"),
+        ("n / d", "Create new task / Delete selected task"),
+        (
+            "A / m / S / f / Ctrl+V",
+            "Agent / Model / Skill / Attach File / Paste Image or File",
+        ),
+        ("r / x / Ctrl+C", "Run Agent CLI / Cancel active run"),
+        ("Enter / o", "Open Full-Screen Markdown Output Viewer"),
+        (
+            "b / s / P",
+            "Collapse Sidebar / Focus Sidebar / New Project",
+        ),
+        ("R", "Run RSI Retrospective Engine (detect >= 2 failures)"),
+        (
+            "e / a / d",
+            "Proposals: Run Shadow A/B Eval / Approve / Reject",
+        ),
+        ("u", "One-key Harness Rollback to previous git version"),
+        ("? / q", "Toggle Help / Quit"),
+    ];
+
+    let lines: Vec<Line<'_>> = rows
+        .into_iter()
+        .map(|(k, desc)| {
+            Line::from(vec![
+                Span::styled(
+                    format!("{k:<22}"),
+                    Style::default()
+                        .fg(ACCENT_CYAN)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(desc, Style::default().fg(TEXT_PRIMARY)),
+            ])
+        })
+        .collect();
+
+    let help = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(
+            " Keyboard Shortcuts (Esc or ? to close) ",
+            ACCENT_PRIMARY,
+        ));
+    frame.render_widget(help, area);
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vertical[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aiboard_core::{
+        FailureTag, GoldenTask, RunEvent, RunEventType, RunRecord, RunStatus, Task, new_id,
+    };
+    use aiboard_db::Database;
+    use chrono::Utc;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use tempfile::TempDir;
+
+    fn render_to_string(app: &App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| draw(f, app)).expect("draw");
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn review_approval_from_board_and_saved_output() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut task = Task::new("First", "", "codex", "implementer");
+        db.insert_task(&task).expect("insert");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(
+            app.selected_task().expect("task").status,
+            TaskStatus::Backlog
+        );
+        app.db
+            .update_task_status(&task.id, TaskStatus::Review)
+            .expect("review");
+        let first_id = task.id;
+        task = Task::new("Second", "", "codex", "implementer");
+        task.status = TaskStatus::Review;
+        app.db.insert_task(&task).expect("second");
+        app.reload().expect("reload");
+        app.selected_col = 2;
+        assert!(render_to_string(&app, 80, 24).contains("Approve"));
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.tasks_in_col(3)[0].id, first_id);
+        assert_eq!(app.selected_task().expect("second").id, task.id);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(render_to_string(&app, 80, 24).contains("Approve"));
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.tasks_in_col(3).len(), 2);
+        assert!(
+            app.db
+                .list_tasks()
+                .expect("tasks")
+                .iter()
+                .all(|t| t.status == TaskStatus::Done)
+        );
+    }
+
+    #[test]
+    fn edit_task_preserves_metadata_and_cancels_both_fields() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut task = Task::new("Old", "Details", "codex", "implementer");
+        task.attachments.push("brief.md".into());
+        db.insert_task(&task).expect("insert");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('e')));
+        assert!(render_to_string(&app, 80, 24).contains("Edit Task"));
+        assert_eq!(app.input_buffer, "Old");
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.input_buffer.is_empty());
+        app.handle_paste("แก้ไข");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_buffer, "Details");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.db.get_task(&task.id).expect("read"), Some(task.clone()));
+        app.handle_key(key(KeyCode::Char('e')));
+        app.handle_paste(" title");
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_paste(" ใหม่");
+        app.handle_key(key(KeyCode::Enter));
+        let saved = app.db.get_task(&task.id).expect("read").expect("task");
+        task.title = "Old title".into();
+        task.description = "Details ใหม่".into();
+        task.updated_at = saved.updated_at;
+        assert_eq!(saved, task);
+    }
+
+    #[test]
+    fn renders_all_three_tabs_and_handles_full_rsi_keyboard_flow() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+
+        // Seed 2 failures so pressing `R` generates a proposal
+        let task = Task::new("Build auth", "Token validation", "claude", "implementer");
+        db.insert_task(&task).expect("insert task");
+        let now = Utc::now();
+        let run = RunRecord {
+            id: new_id("run"),
+            task_id: task.id.clone(),
+            agent: "claude".to_string(),
+            model: "sonnet".to_string(),
+            role: "implementer".to_string(),
+            attempt: 1,
+            status: RunStatus::Failed,
+            first_pass: false,
+            exit_code: Some(1),
+            duration_ms: 850,
+            tokens_in: 100,
+            tokens_out: 50,
+            cost_usd: 0.01,
+            harness_version: Some("v1".to_string()),
+            log_excerpt: "missing context".to_string(),
+            started_at: now,
+            finished_at: Some(now),
+        };
+        db.insert_run(&run).expect("insert run");
+        for idx in 0..2 {
+            let ev = RunEvent {
+                id: 0,
+                run_id: run.id.clone(),
+                task_id: task.id.clone(),
+                event_type: RunEventType::GateFail,
+                failure_tag: Some(FailureTag::MissingContext),
+                summary: format!("missing symbol #{idx}"),
+                error_sig: "E0425".to_string(),
+                created_at: now,
+            };
+            db.insert_run_event(&ev).expect("insert event");
+        }
+
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+
+        // Tab 1: Board at 100x28
+        let board_view = render_to_string(&app, 100, 28);
+        assert!(board_view.contains("AI BOARD"));
+        assert!(board_view.contains("Backlog"));
+        assert!(board_view.contains("Build auth"));
+
+        // Create a new task via keyboard (`n`, type, Enter)
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        for ch in "New TUI card".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.tasks.len(), 2);
+
+        // Move task to In Progress (`]`)
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        assert_eq!(app.tasks_in_col(1).len(), 1);
+
+        // Switch agent (`A`) on selected task in Backlog (`claude` -> `codex`) and pick model (`m`)
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert_eq!(
+            app.selected_task().map(|t| t.assigned_agent.as_str()),
+            Some("codex")
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        let picker_view = render_to_string(&app, 100, 30);
+        assert!(picker_view.contains("Select Model for codex"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.selected_task().map(|t| t.model.as_str()),
+            Some("gpt-5-codex")
+        );
+
+        // Run Retrospective (`R`) -> creates [RSI] proposal
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT));
+        assert_eq!(app.proposals.len(), 1);
+
+        // Tab 2: RSI & Metrics at 100x30 (includes Agent Routing Scoreboard)
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        let metrics_view = render_to_string(&app, 100, 30);
+        assert!(metrics_view.contains("Agent / Role Performance"));
+        assert!(metrics_view.contains("Agent Routing Scoreboard"));
+        assert!(metrics_view.contains("missing_context"));
+
+        // Register a golden task and press `e` in Tab 3 to run Shadow A/B Replay Eval
+        let golden = GoldenTask::new(
+            "Checklist mentions adlc-gate context",
+            "grep -q 'adlc-gate context' \"$AIBOARD_HARNESS_DIR/skills/context-checklist.md\"",
+            Some(FailureTag::MissingContext),
+        );
+        app.db.insert_golden_task(&golden).expect("insert golden");
+
+        // Tab 3: Proposals at 120x35 -> run Shadow Eval (`e`), inspect A/B diff, approve (`a`), rollback (`u`)
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        let prop_view = render_to_string(&app, 120, 35);
+        assert!(prop_view.contains("Proposal Diff & Trace Evidence"));
+        assert!(prop_view.contains("context-checklist.md"));
+        assert!(prop_view.contains("Shadow A/B Eval:"));
+        assert!(prop_view.contains("passed"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(
+            app.active_harness.as_ref().map(|h| h.version_tag.as_str()),
+            Some("v2")
+        );
+
+        // Simulate quarantine flag on v2 and verify header displays red QUARANTINED banner
+        let v2_id = app.active_harness.as_ref().expect("v2").id;
+        app.db
+            .set_harness_quarantined(v2_id, true)
+            .expect("set quarantined");
+        app.reload().expect("reload");
+        let quarantined_view = render_to_string(&app, 120, 35);
+        assert!(quarantined_view.contains("QUARANTINED"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(
+            app.active_harness.as_ref().map(|h| h.version_tag.as_str()),
+            Some("v1")
+        );
+
+        // V4: Projects Sidebar + New Project (`P`) + Output Viewer (`o`)
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        let board_with_sidebar = render_to_string(&app, 110, 30);
+        assert!(board_with_sidebar.contains("Projects (s/P)"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT));
+        for ch in "demo-app".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.projects.len(), 2);
+        assert_eq!(
+            app.active_project().map(|p| p.name.as_str()),
+            Some("demo-app")
+        );
+        assert!(app.tasks.is_empty());
+
+        // Open Full-Screen Output Viewer (`o`) and verify modal renders & closes cleanly
+        app.live_output = "line 1\nline 2\nline 3\n".to_string();
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        let viewer_screen = render_to_string(&app, 100, 30);
+        assert!(viewer_screen.contains("Full Output Viewer"));
+        assert!(viewer_screen.contains("line 3"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input_mode, InputMode::Normal);
+
+        // Help modal (`?`) opens and closes cleanly
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        let help_screen = render_to_string(&app, 100, 30);
+        assert!(help_screen.contains("Keyboard Shortcuts"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input_mode, InputMode::Normal);
+
+        // V5: Tab 4 (Graph Memory) renders hubs & Detail Inspector + Full Detail Modal (`Enter`)
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        let mem_view = render_to_string(&app, 110, 30);
+        assert!(mem_view.contains("Graph Memory Hubs"));
+        assert!(mem_view.contains("Memory Detail Inspector"));
+        if !app.memory_hubs.is_empty() {
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            let detail_modal = render_to_string(&app, 110, 30);
+            assert!(detail_modal.contains("Memory Node Detail"));
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+
+        // V6: Quick-jump `c` into Tab 5 (Project Control Chat), create task & remember lesson
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.active_tab, ActiveTab::Chat);
+        assert_eq!(app.input_mode, InputMode::ChatInput);
+        for ch in "/task Chat created card".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.tasks.len(), 1);
+        let chat_view = render_to_string(&app, 110, 30);
+        assert!(chat_view.contains("Project Control Chat"));
+        assert!(chat_view.contains("Chat created card"));
+
+        // V7: Skill Picker (`S`) on Board attaches local project skill to task
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        let skill_view = render_to_string(&app, 110, 30);
+        assert!(skill_view.contains("Attach Skill to Task"));
+        assert!(skill_view.contains("context-checklist"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.selected_task().map(|t| t.skill.as_str()),
+            Some("context-checklist")
+        );
+
+        // Collapse Sidebar (`b`) hides sidebar, expands board; pressing `b` again restores it
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(app.sidebar_collapsed);
+        let collapsed_view = render_to_string(&app, 110, 30);
+        assert!(!collapsed_view.contains("Projects (s/P)"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(!app.sidebar_collapsed);
+
+        // Delete selected task (`d` -> confirm `y`)
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let confirm_view = render_to_string(&app, 110, 30);
+        assert!(confirm_view.contains("Confirm Delete Task"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(app.tasks.is_empty());
+    }
+}
