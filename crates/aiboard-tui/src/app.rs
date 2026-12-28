@@ -2394,20 +2394,20 @@ impl App {
             return;
         };
         let mut stopped = false;
-        while let Ok(ev) = rx.try_recv() {
-            match ev {
-                GoalLoopEvent::Started { worktree, .. } => {
+        loop {
+            match rx.try_recv() {
+                Ok(GoalLoopEvent::Started { worktree, .. }) => {
                     self.goal_live_phase = Some(format!("worktree {worktree}"));
                 }
-                GoalLoopEvent::Phase { phase, .. } => {
+                Ok(GoalLoopEvent::Phase { phase, .. }) => {
                     self.goal_live_phase = Some(phase);
                 }
-                GoalLoopEvent::IterationVerified {
+                Ok(GoalLoopEvent::IterationVerified {
                     iteration,
                     passed,
                     summary,
                     ..
-                } => {
+                }) => {
                     self.goal_live_phase = Some(format!(
                         "iter {iteration} {}",
                         if passed { "PASS" } else { "FAIL" }
@@ -2415,12 +2415,12 @@ impl App {
                     self.status_message = summary;
                     self.reload_or_report();
                 }
-                GoalLoopEvent::Stopped {
+                Ok(GoalLoopEvent::Stopped {
                     status,
                     reason,
                     detail,
                     ..
-                } => {
+                }) => {
                     stopped = true;
                     self.goal_live_phase = None;
                     self.goal_flags = None;
@@ -2430,6 +2430,17 @@ impl App {
                         reason.as_str()
                     );
                     self.reload_or_report();
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    stopped = true;
+                    self.goal_live_phase = None;
+                    self.goal_flags = None;
+                    self.status_message =
+                        "Error: Goal RSI background thread disconnected".to_string();
+                    self.reload_or_report();
+                    break;
                 }
             }
         }

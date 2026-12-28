@@ -209,6 +209,7 @@ impl GoalLoopEngine {
         if !db.update_goal_fenced(goal, lease_owner)? {
             return Err(RsiError::LeaseUnavailable(goal.id.clone()));
         }
+        goal.state_version += 1;
 
         on_event(GoalLoopEvent::Started {
             goal_id: goal.id.clone(),
@@ -304,13 +305,14 @@ impl GoalLoopEngine {
                 if !db.update_goal_fenced(goal, lease_owner)? {
                     return Err(RsiError::LeaseUnavailable(goal.id.clone()));
                 }
+                goal.state_version += 1;
                 let _ = db.insert_goal_audit_event(&GoalAuditInput {
                     goal_id: &goal.id,
                     actor: "loop_engine",
                     action: "stop",
                     from_status: GoalStatus::Active.as_str(),
                     to_status: target_status.as_str(),
-                    state_version: goal.state_version + 1,
+                    state_version: goal.state_version,
                     detail: reason.as_str(),
                 });
                 on_event(GoalLoopEvent::Stopped {
@@ -428,14 +430,16 @@ impl GoalLoopEngine {
                 goal.current_iteration = iter;
                 goal.status = GoalStatus::Failed;
                 goal.stop_reason = Some(LoopStopReason::IntegrityViolation.as_str().to_string());
-                let _ = db.update_goal_fenced(goal, lease_owner);
+                if db.update_goal_fenced(goal, lease_owner).unwrap_or(false) {
+                    goal.state_version += 1;
+                }
                 let _ = db.insert_goal_audit_event(&GoalAuditInput {
                     goal_id: &goal.id,
                     actor: "loop_engine",
                     action: "integrity_violation",
                     from_status: GoalStatus::Active.as_str(),
                     to_status: GoalStatus::Failed.as_str(),
-                    state_version: goal.state_version + 1,
+                    state_version: goal.state_version,
                     detail: &detail,
                 });
                 on_event(GoalLoopEvent::Stopped {
@@ -480,6 +484,7 @@ impl GoalLoopEngine {
             if !db.update_goal_fenced(goal, lease_owner)? {
                 return Err(RsiError::LeaseUnavailable(goal.id.clone()));
             }
+            goal.state_version += 1;
             on_event(GoalLoopEvent::IterationVerified {
                 goal_id: goal.id.clone(),
                 iteration: iter,
@@ -772,5 +777,58 @@ mod tests {
         );
         // Approve MUST fail from AwaitingClarification
         assert!(approve_goal(&db, &goal.id, after.state_version, "", "human", "nope").is_err());
+
+        // Answer clarification -> bumps resume_epoch, resets counters, and propagates answer into objective
+        let resumed = transition_goal_human(
+            &db,
+            &GoalTransitionRequest {
+                goal_id: &goal.id,
+                expected_state_version: after.state_version,
+                expected_tree_hash: None,
+                new_status: GoalStatus::Active,
+                bump_resume_epoch: true,
+                actor: "human",
+                action: "answer",
+                detail: "Use TOML format",
+            },
+        )
+        .expect("answer");
+        assert_eq!(resumed.resume_epoch, 1);
+        assert_eq!(resumed.current_iteration, 0);
+        assert!(resumed.objective.contains("Use TOML format"));
+
+        // Second run receives the human answer in the worker prompt and reaches AwaitingFinalSignOff
+        let saw_answer = Arc::new(AtomicBool::new(false));
+        let saw_clone = saw_answer.clone();
+        let runner2 = ScriptedRunner {
+            action: Box::new(move |req| {
+                if req
+                    .command
+                    .args
+                    .iter()
+                    .any(|a| a.contains("Use TOML format"))
+                {
+                    saw_clone.store(true, Ordering::Relaxed);
+                }
+                fs::write(req.cwd.join("status.txt"), "ok\n").expect("fix");
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 10,
+                    output: "Done".to_string(),
+                })
+            }),
+        };
+        let done = GoalLoopEngine::run_goal(
+            repo.path(),
+            &db,
+            &goal.id,
+            &runner2,
+            GoalControlFlags::default(),
+            |_| {},
+        )
+        .expect("run 2");
+        assert!(saw_answer.load(Ordering::Relaxed));
+        assert_eq!(done.status, GoalStatus::AwaitingFinalSignOff);
     }
 }

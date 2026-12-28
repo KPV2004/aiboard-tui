@@ -151,7 +151,7 @@ impl FromStr for A2aVerdict {
             "changes_requested" => Ok(Self::ChangesRequested),
             "skipped" => Ok(Self::Skipped),
             other => Err(ParseEnumError::InvalidValue {
-                kind: "goal_status",
+                kind: "a2a_verdict",
                 value: other.to_string(),
             }),
         }
@@ -440,21 +440,48 @@ pub fn validate_follow_up_proposal(
             return Err(GuardrailError::ImmutableEvalTarget(raw.clone()));
         }
 
-        // Ancestor symlink escape check
+        // Ancestor + leaf symlink escape check (fail-closed on dangling or protected-target symlinks)
         let mut cursor = worktree_root.to_path_buf();
         for comp in Path::new(normalized).components() {
             cursor.push(comp);
             if let Ok(meta) = std::fs::symlink_metadata(&cursor)
                 && meta.file_type().is_symlink()
-                && let Ok(resolved) = cursor.canonicalize()
-                && !resolved.starts_with(&canon_root)
             {
-                return Err(GuardrailError::UnsafeTargetPath(raw.clone()));
+                let Ok(resolved) = cursor.canonicalize() else {
+                    return Err(GuardrailError::UnsafeTargetPath(raw.clone()));
+                };
+                if !resolved.starts_with(&canon_root) {
+                    return Err(GuardrailError::UnsafeTargetPath(raw.clone()));
+                }
+                if let Ok(rel_resolved) = resolved.strip_prefix(&canon_root) {
+                    let rel_low = rel_resolved
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .to_ascii_lowercase();
+                    if is_protected_follow_up_path(&rel_low) {
+                        return Err(GuardrailError::ImmutableEvalTarget(raw.clone()));
+                    }
+                }
             }
         }
     }
 
     Ok(())
+}
+
+fn is_protected_follow_up_path(lower: &str) -> bool {
+    lower == "constraints.md"
+        || lower.ends_with("/constraints.md")
+        || lower == ".git"
+        || lower.starts_with(".git/")
+        || lower.contains("/.git/")
+        || lower == ".aiboard"
+        || lower.starts_with(".aiboard/")
+        || lower.contains("/.aiboard/")
+        || lower == ".adlc"
+        || lower.starts_with(".adlc/")
+        || lower.contains("gate_thresholds")
+        || lower.contains("eval_suite")
 }
 
 #[cfg(test)]

@@ -136,13 +136,26 @@ pub fn approve_and_promote(
     db.update_proposal_decision(proposal_id, ProposalStatus::Approved, decision_note, now)?;
 
     let normalized_target = proposal.target_path.trim().trim_start_matches("./");
+    let canon_root = project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf());
+    // Validate every existing ancestor and leaf component BEFORE creating directories or writing
+    let mut cursor = project_root.to_path_buf();
+    for comp in Path::new(normalized_target).components() {
+        cursor.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cursor)
+            && meta.file_type().is_symlink()
+        {
+            return Err(RsiError::Guardrail(
+                aiboard_core::guardrails::GuardrailError::UnsafeTargetPath(
+                    proposal.target_path.clone(),
+                ),
+            ));
+        }
+    }
     let target_full = project_root.join(normalized_target);
     if let Some(parent) = target_full.parent() {
         fs::create_dir_all(parent)?;
-        // Canonical parent-dir symlink escape check
-        let canon_root = project_root
-            .canonicalize()
-            .unwrap_or_else(|_| project_root.to_path_buf());
         let canon_parent = parent.canonicalize()?;
         if !canon_parent.starts_with(&canon_root) {
             return Err(RsiError::Guardrail(

@@ -380,6 +380,27 @@ impl Database {
         } else {
             current.resume_epoch
         };
+        let (next_iter, next_consec_fail, next_heldout_fail) = if req.bump_resume_epoch {
+            (0_i64, 0_i64, 0_i64)
+        } else {
+            (
+                i64::from(current.current_iteration),
+                i64::from(current.consecutive_failures),
+                i64::from(current.heldout_failures),
+            )
+        };
+        let next_objective = if matches!(req.action, "answer" | "request_changes")
+            && !req.detail.trim().is_empty()
+        {
+            format!(
+                "{}\n\n[Human {} (epoch {next_epoch})]: {}",
+                current.objective.trim_end(),
+                req.action,
+                req.detail.trim()
+            )
+        } else {
+            current.objective.clone()
+        };
         let next_version = current.state_version + 1;
         let now = Utc::now().to_rfc3339();
         let clear_question = matches!(
@@ -397,14 +418,22 @@ impl Database {
              SET status = ?2,
                  state_version = ?3,
                  resume_epoch = ?4,
-                 pending_question = ?5,
-                 updated_at = ?6
-             WHERE id = ?1 AND state_version = ?7",
+                 current_iteration = ?5,
+                 consecutive_failures = ?6,
+                 heldout_failures = ?7,
+                 objective = ?8,
+                 pending_question = ?9,
+                 updated_at = ?10
+             WHERE id = ?1 AND state_version = ?11",
             params![
                 req.goal_id,
                 req.new_status.as_str(),
                 next_version,
                 next_epoch,
+                next_iter,
+                next_consec_fail,
+                next_heldout_fail,
+                next_objective,
                 next_question,
                 now,
                 req.expected_state_version,
