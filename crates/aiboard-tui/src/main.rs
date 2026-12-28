@@ -2,6 +2,7 @@ mod app;
 mod chat;
 mod clipboard;
 mod goal_ui;
+mod jobs;
 mod markdown;
 mod theme;
 mod ui;

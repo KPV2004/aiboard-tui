@@ -26,6 +26,11 @@ Add a safe, bounded **Goal-Driven RSI Mode** (inner-loop autonomous goal executi
 4. **Slice 4 — TUI Async Integration, Human Approval UX & Background Shadow Eval:**
    - Wire non-blocking `GoalLoopEvent` channel in `App` + Goal status banner, Goal creation modal, and pinned `(goal_id, state_version, verified_tree_hash)` human decision modals (`PausedStuck`, `PausedBudget`, `AwaitingClarification`, `AwaitingFinalSignOff`).
    - Move `run_shadow_eval` onto a background thread so the TUI never blocks during golden-suite execution.
+5. **Slice 5 — Chat Background Job Manager (Sub-Agents & Terminal Commands):**
+   - Add non-blocking `ChatJobManager` supporting parallel background `SubAgent` and `Terminal` jobs with streaming output, process-group kill (`x` / `/kill`), and completion summaries posted back to Chat.
+   - Support `/term <cmd>` (`/sh <cmd>`), `/subagent <agent> <prompt>` (`/spawn <prompt>`), `/jobs`, `/kill <id>`, `[ACTION:SPAWN_SUBAGENT]`, and human-confirmed `[ACTION:RUN_TERM]` (never runs AI-proposed shell commands without confirmation).
+6. **Slice 6 — Live Jobs Monitor Panel in `5 Chat`:**
+   - Add toggleable (`M`, auto-shown when jobs are active) Live Jobs Monitor side panel inside `5 Chat` with job list (`SUB`/`TERM`, spinner, elapsed timer, status badge), live streaming output pane, `j`/`k` selection, `x` kill, and `Tab`/`M` focus switching.
 
 ## Acceptance Criteria
 
@@ -39,6 +44,8 @@ Add a safe, bounded **Goal-Driven RSI Mode** (inner-loop autonomous goal executi
 - **AC8 (Headless `aiboard goal` CLI & Subprocess Guard):** `aiboard goal` supports `create|run|status|pause|resume|answer|approve|request-changes|reject|cancel` and refuses mutating actions when `AIBOARD_WORKER_SUBPROCESS=1`.
 - **AC9 (Non-Blocking TUI Goal Mode & Background Shadow Eval):** TUI renders Goal status banner, pinned human decision modals rejecting stale `state_version`/`verified_tree_hash`, and runs Shadow A/B Eval asynchronously on a background thread.
 - **AC10 (Quality Floor):** `cargo fmt --all -- --check`, `cargo clippy --offline --workspace --all-targets -- -D warnings`, and `cargo test --offline --workspace` pass with zero warnings and zero regressions.
+- **AC11 (Chat Sub-Agents & Terminal Jobs):** `/term`, `/subagent`, `/jobs`, `/kill`, `[ACTION:SPAWN_SUBAGENT]`, and confirmation-gated `[ACTION:RUN_TERM]` spawn/manage parallel background jobs without blocking the TUI and kill process groups cleanly.
+- **AC12 (Live Jobs Monitor UI):** `5 Chat` renders a toggleable (`M`) Live Jobs Monitor panel showing active/completed `SUB` and `TERM` jobs, elapsed time, live output tail, and kill/scroll controls.
 
 ## Non-Goals
 

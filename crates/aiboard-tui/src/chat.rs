@@ -19,6 +19,19 @@ pub enum ChatDispatch {
     DelegateToAgent {
         prompt: String,
     },
+    SpawnTerminal {
+        command: String,
+    },
+    SpawnSubAgent {
+        label: String,
+        agent: String,
+        model: String,
+        prompt: String,
+    },
+    ListJobs,
+    KillJob {
+        job_id: String,
+    },
 }
 
 /// Extracts valid `@path/to/file` mentions from chat input that exist relative to `project_root`.
@@ -119,6 +132,9 @@ pub fn dispatch_chat_input(
 - `/attachments` · `/clear-files` — ดูรายการไฟล์แนบ / ล้างไฟล์แนบใน Chat
 - `/task <title>` — สร้างการ์ดงานด่วนแบบไม่รอ AI
 - `/goal <title> | <verify_cmd>` · `/goals` — สร้าง/ดู Goal-Driven RSI Mode
+- `/term <cmd>` (หรือ `/sh <cmd>`) — รันคำสั่งเทอร์มินัลใน background พร้อมดูผลสด
+- `/subagent <agent> <prompt>` (หรือ `/spawn <prompt>`) — แตก sub-agent รันคู่ขนาน
+- `/jobs` · `/kill <id>` — ดู/หยุดงาน background (กด `M` เปิดแผง Live Monitor)
 - `/project <name> [path]` — สร้างและสลับไปโปรเจกต์ใหม่
 - `/remember <lesson>` — บันทึก Lesson ลง Graph Memory (`petgraph`)
 - `/memory query <topic>` · `/memory hubs` — ค้นหา 2-hop Graph Memory / ดู Hubs
@@ -316,6 +332,59 @@ pub fn dispatch_chat_input(
         });
     }
 
+    if input == "/jobs" {
+        return Ok(ChatDispatch::ListJobs);
+    }
+
+    if let Some(id) = input.strip_prefix("/kill ") {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return Ok(ChatDispatch::KillJob {
+                job_id: trimmed.to_string(),
+            });
+        }
+    }
+
+    if let Some(cmd) = input
+        .strip_prefix("/term ")
+        .or_else(|| input.strip_prefix("/sh "))
+    {
+        let trimmed = cmd.trim();
+        if !trimmed.is_empty() {
+            return Ok(ChatDispatch::SpawnTerminal {
+                command: trimmed.to_string(),
+            });
+        }
+    }
+
+    if let Some(rest) = input
+        .strip_prefix("/subagent ")
+        .or_else(|| input.strip_prefix("/spawn "))
+    {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() {
+            let default_agent = db
+                .get_project_default_agent(active_project_id)
+                .unwrap_or_else(|_| "agy".to_string());
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let first = parts.next().unwrap_or("");
+            let second = parts.next().map(str::trim).unwrap_or("");
+            let (agent, prompt) =
+                if matches!(first, "claude" | "codex" | "agy") && !second.is_empty() {
+                    (first.to_string(), second.to_string())
+                } else {
+                    (default_agent, trimmed.to_string())
+                };
+            let label: String = prompt.chars().take(40).collect();
+            return Ok(ChatDispatch::SpawnSubAgent {
+                label,
+                agent,
+                model: String::new(),
+                prompt,
+            });
+        }
+    }
+
     if input == "/goals" {
         let goals = db.list_goals_for_project(active_project_id)?;
         let reply = if goals.is_empty() {
@@ -482,6 +551,8 @@ pub fn dispatch_chat_input(
          exact action lines at the end of your reply so AI Board executes them automatically:\n\
          [ACTION:CREATE_TASK] <concise task title> | <optional skill_name> | <optional agent: claude/codex/agy> | <optional model> | <optional comma-separated attached file paths needed for this task>\n\
          [ACTION:CREATE_GOAL] <concise goal title> | <verify_cmd e.g. cargo test> | <optional agent: claude/codex/agy> | <optional model>\n\
+         [ACTION:SPAWN_SUBAGENT] <short role/label> | <prompt> | <optional agent: claude/codex/agy> | <optional model>\n\
+         [ACTION:RUN_TERM] <shell command to ask user confirmation before running>\n\
          [ACTION:ADD_MEMORY] <durable lesson or gotcha>\n\
          [ACTION:RUN_RETRO]\n\
          If any attached files from this chat are needed for a created task, include them in the 5th field.\n\
@@ -627,6 +698,58 @@ fn strip_any_prefix<'a>(input: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubAgentSpec {
+    pub label: String,
+    pub prompt: String,
+    pub agent: String,
+    pub model: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ChatJobActions {
+    pub subagents: Vec<SubAgentSpec>,
+    pub terminal_commands: Vec<String>,
+}
+
+/// Extracts `[ACTION:SPAWN_SUBAGENT]` and `[ACTION:RUN_TERM]` directives from Chat AI output.
+pub fn parse_chat_job_actions(agent_output: &str, default_agent: &str) -> ChatJobActions {
+    let mut actions = ChatJobActions::default();
+    for raw_line in agent_output.lines() {
+        let line = raw_line.trim().trim_start_matches("- ").trim();
+        if let Some(payload) = line.strip_prefix("[ACTION:SPAWN_SUBAGENT]") {
+            let parts: Vec<&str> = payload.split('|').map(str::trim).collect();
+            let label = parts.first().copied().unwrap_or("");
+            let prompt = parts.get(1).copied().unwrap_or(label);
+            if !prompt.is_empty() {
+                let agent = parts
+                    .get(2)
+                    .copied()
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or(default_agent);
+                let model = parts.get(3).copied().unwrap_or("");
+                let final_label = if label.is_empty() {
+                    prompt.chars().take(40).collect()
+                } else {
+                    label.to_string()
+                };
+                actions.subagents.push(SubAgentSpec {
+                    label: final_label,
+                    prompt: prompt.to_string(),
+                    agent: agent.to_string(),
+                    model: model.to_string(),
+                });
+            }
+        } else if let Some(cmd) = line.strip_prefix("[ACTION:RUN_TERM]") {
+            let trimmed = cmd.trim();
+            if !trimmed.is_empty() {
+                actions.terminal_commands.push(trimmed.to_string());
+            }
+        }
+    }
+    actions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,7 +814,7 @@ mod tests {
         .expect("query");
         match q {
             ChatDispatch::Handled { reply, .. } => assert!(reply.contains("agy")),
-            ChatDispatch::DelegateToAgent { .. } => panic!("expected handled"),
+            _ => panic!("expected handled"),
         }
 
         let actions = execute_agent_actions(
@@ -723,13 +846,13 @@ mod tests {
         .expect("goal cmd")
         {
             ChatDispatch::Handled { reply, .. } => assert!(reply.contains("Ship parser")),
-            ChatDispatch::DelegateToAgent { .. } => panic!("expected handled"),
+            _ => panic!("expected handled"),
         }
         match dispatch_chat_input(tmp.path(), &db, DEFAULT_PROJECT_ID, &mut no_files, "/goals")
             .expect("goals list")
         {
             ChatDispatch::Handled { reply, .. } => assert!(reply.contains("Ship parser")),
-            ChatDispatch::DelegateToAgent { .. } => panic!("expected handled"),
+            _ => panic!("expected handled"),
         }
         let goal_actions = execute_agent_actions(
             tmp.path(),

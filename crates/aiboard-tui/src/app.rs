@@ -36,9 +36,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::chat::{
     ChatDispatch, attachment_batch, dispatch_chat_input, execute_agent_actions, extend_attachments,
+    parse_chat_job_actions,
 };
 use crate::clipboard::{ClipboardPayload, extract_existing_paths, read_clipboard};
 use crate::goal_ui::PinnedGoalDecision;
+use crate::jobs::{ChatJobManager, JobStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -171,6 +173,10 @@ pub enum AskUserKind {
     RecoverTask {
         task_id: String,
         current_agent: String,
+    },
+    ConfirmTerminalCmd {
+        project_id: String,
+        command: String,
     },
 }
 
@@ -394,6 +400,9 @@ pub struct App {
     pub attach_for_chat: bool,
     pub chat_agent: String,
     pub chat_model: String,
+    pub job_manager: ChatJobManager,
+    pub show_jobs_monitor: bool,
+    pub jobs_monitor_focused: bool,
     pub active_harness: Option<HarnessVersion>,
     pub live_output: String,
     pub selected_task_output: String,
@@ -491,6 +500,9 @@ impl App {
             attach_for_chat: false,
             chat_agent: "claude".to_string(),
             chat_model: String::new(),
+            job_manager: ChatJobManager::default(),
+            show_jobs_monitor: false,
+            jobs_monitor_focused: false,
             active_harness: None,
             live_output: String::new(),
             selected_task_output: String::new(),
@@ -1155,6 +1167,7 @@ impl App {
 
     pub fn poll_runner(&mut self) {
         self.poll_chat_runner();
+        self.poll_chat_jobs();
         self.poll_eval_runner();
         self.poll_goal_runner();
         let Some(rx) = self.running_rx.take() else {
@@ -2926,6 +2939,61 @@ impl App {
     }
 
     fn handle_chat_tab_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('M') {
+            self.show_jobs_monitor = !self.show_jobs_monitor;
+            self.jobs_monitor_focused = self.show_jobs_monitor;
+            self.status_message = if self.show_jobs_monitor {
+                "Jobs Monitor opened (j/k select job · J/K scroll output · x kill · h/l switch focus · M hide)"
+                    .to_string()
+            } else {
+                "Jobs Monitor hidden (press M to reopen)".to_string()
+            };
+            return;
+        }
+        if self.show_jobs_monitor && matches!(key.code, KeyCode::Char('h') | KeyCode::Left) {
+            self.jobs_monitor_focused = false;
+            return;
+        }
+        if self.show_jobs_monitor && matches!(key.code, KeyCode::Char('l') | KeyCode::Right) {
+            self.jobs_monitor_focused = true;
+            return;
+        }
+
+        if self.show_jobs_monitor && self.jobs_monitor_focused {
+            match key.code {
+                KeyCode::Char('i') | KeyCode::Enter => self.enter_chat_input(),
+                KeyCode::Char('j') | KeyCode::Down => self.job_manager.select_next(),
+                KeyCode::Char('k') | KeyCode::Up => self.job_manager.select_prev(),
+                KeyCode::Char('J') | KeyCode::PageDown => {
+                    self.job_manager.output_scroll =
+                        self.job_manager.output_scroll.saturating_add(4);
+                }
+                KeyCode::Char('K') | KeyCode::PageUp => {
+                    self.job_manager.output_scroll =
+                        self.job_manager.output_scroll.saturating_sub(4);
+                }
+                KeyCode::Char('x') => {
+                    if let Some(id) = self.job_manager.kill_selected() {
+                        self.status_message = format!("Sent kill signal to job `{id}`");
+                    } else {
+                        self.status_message = "Selected job is not running".to_string();
+                    }
+                }
+                KeyCode::Char('A') => {
+                    self.chat_agent = next_agent(&self.chat_agent).to_string();
+                    self.chat_model.clear();
+                    self.status_message = format!(
+                        "Chat AI agent switched -> {} (default model)",
+                        self.chat_agent
+                    );
+                }
+                KeyCode::Char('m') => self.open_model_picker(true),
+                KeyCode::Char('f') => self.open_attach_file_modal(true),
+                _ => {}
+            }
+            return;
+        }
+
         match key.code {
             KeyCode::Char('i') | KeyCode::Enter => self.enter_chat_input(),
             KeyCode::Char('j') | KeyCode::Down => {
@@ -3073,6 +3141,81 @@ impl App {
                 self.status_message = "Chat command executed".to_string();
                 self.reload_or_report();
             }
+            Ok(ChatDispatch::SpawnTerminal { command }) => {
+                let id =
+                    self.job_manager
+                        .spawn_terminal(project_id.clone(), base_dir, command.clone());
+                self.show_jobs_monitor = true;
+                let _ = self.db.insert_chat_message(
+                    &project_id,
+                    ChatRole::System,
+                    &format!("Started terminal job `{id}`: `{command}` (press `M` to focus Live Monitor, `/kill {id}` to stop)"),
+                );
+                self.status_message = format!("Running terminal job `{id}`: {command}");
+                self.reload_or_report();
+            }
+            Ok(ChatDispatch::SpawnSubAgent {
+                label,
+                agent,
+                model,
+                prompt,
+            }) => {
+                let id = self.job_manager.spawn_subagent(
+                    project_id.clone(),
+                    base_dir,
+                    label.clone(),
+                    agent.clone(),
+                    model,
+                    prompt,
+                );
+                self.show_jobs_monitor = true;
+                let _ = self.db.insert_chat_message(
+                    &project_id,
+                    ChatRole::System,
+                    &format!("Spawned sub-agent `{id}` ({agent}): **{label}** (press `M` to watch live, `/kill {id}` to stop)"),
+                );
+                self.status_message = format!("Sub-agent `{id}` ({agent}) running in background");
+                self.reload_or_report();
+            }
+            Ok(ChatDispatch::ListJobs) => {
+                let reply = if self.job_manager.jobs.is_empty() {
+                    "No background jobs yet. Use `/term <cmd>` or `/subagent <agent> <prompt>`."
+                        .to_string()
+                } else {
+                    let mut out = format!(
+                        "### Background Jobs ({} running / {} total)\n",
+                        self.job_manager.running_count(),
+                        self.job_manager.jobs.len()
+                    );
+                    for j in &self.job_manager.jobs {
+                        out.push_str(&format!(
+                            "- `{}` [{} · {}] {} — `{}`\n",
+                            j.id,
+                            j.kind.badge(),
+                            j.status.label(),
+                            j.elapsed_label(),
+                            j.label
+                        ));
+                    }
+                    out
+                };
+                let _ = self
+                    .db
+                    .insert_chat_message(&project_id, ChatRole::Assistant, &reply);
+                self.reload_or_report();
+            }
+            Ok(ChatDispatch::KillJob { job_id }) => {
+                let msg = if self.job_manager.kill_job(&job_id) {
+                    format!("Sent kill signal to job `{job_id}`.")
+                } else {
+                    format!("Job `{job_id}` not found or already finished.")
+                };
+                let _ = self
+                    .db
+                    .insert_chat_message(&project_id, ChatRole::System, &msg);
+                self.status_message = msg;
+                self.reload_or_report();
+            }
             Ok(ChatDispatch::DelegateToAgent { prompt }) => {
                 if self.is_chat_running() {
                     self.status_message =
@@ -3168,12 +3311,50 @@ impl App {
                     // (never mutate tasks/memory if the user cancelled or the run failed/timed out).
                     if out.status == RunStatus::Passed {
                         let base_dir = self.project_root_for(&project_id);
-                        if let Ok(actions) =
+                        let mut executed =
                             execute_agent_actions(&base_dir, &self.db, &project_id, &reply)
-                            && !actions.is_empty()
-                        {
+                                .unwrap_or_default();
+
+                        let default_agent = self
+                            .db
+                            .get_project_default_agent(&project_id)
+                            .unwrap_or_else(|_| self.chat_agent.clone());
+                        let job_actions = parse_chat_job_actions(&reply, &default_agent);
+                        for spec in job_actions.subagents {
+                            let id = self.job_manager.spawn_subagent(
+                                project_id.clone(),
+                                base_dir.clone(),
+                                spec.label.clone(),
+                                spec.agent.clone(),
+                                spec.model,
+                                spec.prompt,
+                            );
+                            self.show_jobs_monitor = true;
+                            executed.push(format!(
+                                "Spawned sub-agent `{id}` ({}): `{}`",
+                                spec.agent, spec.label
+                            ));
+                        }
+                        if let Some(cmd) = job_actions.terminal_commands.into_iter().next() {
+                            executed
+                                .push(format!("Requested terminal command confirmation: `{cmd}`"));
+                            self.open_ask_user(AskUserPrompt {
+                                title: " Confirm Terminal Command from Chat AI ".to_string(),
+                                question: format!(
+                                    "Chat AI wants to run this command in `{}`:\n`{cmd}`",
+                                    base_dir.display()
+                                ),
+                                options: vec!["Run command now".to_string(), "Cancel".to_string()],
+                                kind: AskUserKind::ConfirmTerminalCmd {
+                                    project_id: project_id.clone(),
+                                    command: cmd,
+                                },
+                            });
+                        }
+
+                        if !executed.is_empty() {
                             reply.push_str("\n\n---\n**Executed Project Actions:**\n");
-                            for act in actions {
+                            for act in executed {
                                 reply.push_str("- ");
                                 reply.push_str(&act);
                                 reply.push('\n');
@@ -3238,6 +3419,54 @@ impl App {
         } else {
             self.chat_rx = Some(rx);
         }
+    }
+
+    fn poll_chat_jobs(&mut self) {
+        let notices = self.job_manager.poll();
+        if notices.is_empty() {
+            return;
+        }
+        for n in notices {
+            let status_word = match n.status {
+                JobStatus::Passed => "PASS",
+                JobStatus::Failed => "FAIL",
+                JobStatus::Cancelled => "CANCELLED",
+                JobStatus::Running => "RUNNING",
+            };
+            let header = if n.status == JobStatus::Failed {
+                format!(
+                    "Error ({} `{}` {} · exit={:?} · {:.1}s): `{}`",
+                    n.kind_badge,
+                    n.id,
+                    status_word,
+                    n.exit_code,
+                    n.duration_ms as f64 / 1000.0,
+                    n.label
+                )
+            } else {
+                format!(
+                    "**[{} `{}` {} · {:.1}s]** `{}`",
+                    n.kind_badge,
+                    n.id,
+                    status_word,
+                    n.duration_ms as f64 / 1000.0,
+                    n.label
+                )
+            };
+            let body = if n.summary_tail.trim().is_empty() {
+                header.clone()
+            } else {
+                format!("{header}\n```text\n{}\n```", n.summary_tail)
+            };
+            let role = if n.status == JobStatus::Failed {
+                ChatRole::System
+            } else {
+                ChatRole::Assistant
+            };
+            let _ = self.db.insert_chat_message(&n.project_id, role, &body);
+            self.status_message = header;
+        }
+        self.reload_or_report();
     }
 
     fn open_ask_user(&mut self, prompt: AskUserPrompt) {
@@ -3506,6 +3735,27 @@ impl App {
                 }
                 self.reload_or_report();
                 self.spawn_task_by_id(&task_id);
+            }
+            AskUserKind::ConfirmTerminalCmd {
+                project_id,
+                command,
+            } => {
+                if answer.trim().eq_ignore_ascii_case("Run command now") {
+                    let cwd = self.project_root_for(&project_id);
+                    let id =
+                        self.job_manager
+                            .spawn_terminal(project_id.clone(), cwd, command.clone());
+                    self.show_jobs_monitor = true;
+                    let _ = self.db.insert_chat_message(
+                        &project_id,
+                        ChatRole::System,
+                        &format!("Approved & started terminal job `{id}`: `{command}`"),
+                    );
+                    self.status_message = format!("Running terminal job `{id}`: {command}");
+                    self.reload_or_report();
+                } else {
+                    self.status_message = format!("Cancelled terminal command `{command}`");
+                }
             }
         }
     }

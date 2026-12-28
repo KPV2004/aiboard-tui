@@ -10,6 +10,7 @@ use ratatui::widgets::{
 };
 
 use crate::app::{ActiveTab, App, BoardFocus, InputMode, PROPOSAL_CATEGORIES};
+use crate::jobs::JobStatus;
 use crate::markdown::render_markdown;
 use crate::theme::{
     self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_MAGENTA, ACCENT_PRIMARY, ACCENT_RED,
@@ -1270,7 +1271,17 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .constraints([Constraint::Min(8), Constraint::Length(3)])
         .split(area);
 
-    let inner_width = usize::from(vertical[0].width.saturating_sub(4)).max(24);
+    let (transcript_area, monitor_area) = if app.show_jobs_monitor {
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(vertical[0]);
+        (split[0], Some(split[1]))
+    } else {
+        (vertical[0], None)
+    };
+
+    let inner_width = usize::from(transcript_area.width.saturating_sub(4)).max(24);
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     if app.chat_messages.is_empty() && !app.is_chat_running() {
@@ -1284,10 +1295,10 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         lines.extend(render_markdown(
             "- `/task <title>` หรือ `สร้าง task <title>` — สร้างการ์ดงานใหม่\n\
              - `/goal <title> | <verify_cmd>` · `/goals` — สร้าง/ดู Goal-Driven RSI Mode\n\
+             - `/term <cmd>` · `/subagent <agent> <prompt>` · `/jobs` · `/kill <id>` — รัน Terminal & Sub-Agent พร้อม Live Monitor (`M`)\n\
              - `/remember <lesson>` หรือ `จำไว้ว่า <lesson>` — บันทึกบทเรียนลง Graph Memory\n\
-             - `/memory query <topic>` · `/memory hubs` — ค้นหา Graph Memory\n\
-             - `/project <name>` · `/retro` · `/status` · `/help`\n\
-             - หรือพิมพ์คุยภาษาคนทั่วไปให้ AI ช่วยวางแผนและสั่งสร้าง task / บันทึก memory อัตโนมัติ",
+             - `/memory query <topic>` · `/memory hubs` · `/project <name>` · `/retro` · `/status` · `/help`\n\
+             - หรือพิมพ์คุยภาษาคนทั่วไปให้ AI ช่วยวางแผน แตก sub-agent หรือสร้าง task/goal อัตโนมัติ",
             inner_width,
         ));
     } else {
@@ -1359,7 +1370,7 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
 
     let total_visual = visual_line_count(&lines, inner_width);
-    let inner_height = usize::from(vertical[0].height.saturating_sub(2)).max(1);
+    let inner_height = usize::from(transcript_area.height.saturating_sub(2)).max(1);
     let max_scroll = u16::try_from(total_visual.saturating_sub(inner_height)).unwrap_or(u16::MAX);
     let scroll_y = match app.chat_scroll {
         Some(offset) => offset.min(max_scroll),
@@ -1369,6 +1380,14 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         app.chat_agent.clone()
     } else {
         format!("{}:{}", app.chat_agent, app.chat_model)
+    };
+    let running_jobs = app.job_manager.running_count();
+    let jobs_badge = if running_jobs > 0 {
+        format!(" · {running_jobs} job(s) LIVE")
+    } else if !app.job_manager.jobs.is_empty() {
+        format!(" · {} job(s)", app.job_manager.jobs.len())
+    } else {
+        String::new()
     };
     let scroll_hint = if app.chat_scroll.is_some() {
         "SCROLL (G bottom)"
@@ -1381,10 +1400,16 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .wrap(Wrap { trim: false })
         .scroll((scroll_y, 0))
         .block(theme::panel_block(
-            format!(" Project Control Chat · Agent: {chat_agent_label} · {scroll_hint} "),
-            app.input_mode != InputMode::ChatInput,
+            format!(
+                " Project Control Chat · Agent: {chat_agent_label}{jobs_badge} · {scroll_hint} "
+            ),
+            app.input_mode != InputMode::ChatInput && !app.jobs_monitor_focused,
         ));
-    frame.render_widget(transcript, vertical[0]);
+    frame.render_widget(transcript, transcript_area);
+
+    if let Some(m_area) = monitor_area {
+        draw_jobs_monitor_panel(frame, app, m_area);
+    }
 
     let typing = app.input_mode == InputMode::ChatInput;
     let (input_text, input_style) = if typing {
@@ -1426,6 +1451,129 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let input_box =
         Paragraph::new(Line::from(Span::styled(input_text, input_style))).block(input_block);
     frame.render_widget(input_box, vertical[1]);
+}
+
+fn draw_jobs_monitor_panel(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+        .split(area);
+
+    let focused = app.jobs_monitor_focused && app.input_mode != InputMode::ChatInput;
+    let items: Vec<ListItem<'_>> = if app.job_manager.jobs.is_empty() {
+        vec![
+            ListItem::new(Span::styled(
+                "No background jobs yet.",
+                Style::default().fg(TEXT_MUTED),
+            )),
+            ListItem::new(Span::styled(
+                "Try `/term cargo test` or `/subagent agy ...`",
+                Style::default().fg(TEXT_SECONDARY),
+            )),
+        ]
+    } else {
+        app.job_manager
+            .jobs
+            .iter()
+            .enumerate()
+            .map(|(idx, job)| {
+                let is_sel = idx == app.job_manager.selected_idx;
+                let bg = if is_sel {
+                    SURFACE_CARD_ACTIVE
+                } else {
+                    Color::Reset
+                };
+                let (status_txt, status_color) = match job.status {
+                    JobStatus::Running => (format!("{} RUN", app.spinner_frame()), BORDER_LIVE),
+                    JobStatus::Passed => ("✓ OK".to_string(), ACCENT_GREEN),
+                    JobStatus::Failed => ("✖ ERR".to_string(), ACCENT_RED),
+                    JobStatus::Cancelled => ("■ STOP".to_string(), TEXT_MUTED),
+                };
+                let kind_color = match job.kind {
+                    crate::jobs::JobKind::SubAgent { .. } => ACCENT_MAGENTA,
+                    crate::jobs::JobKind::Terminal { .. } => ACCENT_CYAN,
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        if is_sel { "▌ " } else { "  " },
+                        Style::default().fg(ACCENT_PRIMARY).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("[{}] ", job.kind.badge()),
+                        Style::default()
+                            .fg(kind_color)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{status_txt} "),
+                        Style::default()
+                            .fg(status_color)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{} ", job.elapsed_label()),
+                        Style::default().fg(TEXT_MUTED).bg(bg),
+                    ),
+                    Span::styled(job.label.clone(), Style::default().fg(TEXT_PRIMARY).bg(bg)),
+                ]))
+            })
+            .collect()
+    };
+
+    let list_title = format!(
+        " Jobs Monitor ({} run / {}) · j/k x kill ",
+        app.job_manager.running_count(),
+        app.job_manager.jobs.len()
+    );
+    let list = List::new(items).block(theme::panel_block(list_title, focused));
+    frame.render_widget(list, split[0]);
+
+    let (out_title, out_lines): (String, Vec<Line<'_>>) =
+        if let Some(job) = app.job_manager.selected() {
+            let title = format!(" {} ({}) · J/K scroll ", job.id, job.status.label());
+            let lines = if job.output.trim().is_empty() {
+                vec![Line::from(Span::styled(
+                    if job.status == JobStatus::Running {
+                        format!(
+                            "{} {} Running `{}`...",
+                            app.spinner_frame(),
+                            app.pulse_bar(),
+                            job.label
+                        )
+                    } else {
+                        "(No output)".to_string()
+                    },
+                    Style::default().fg(TEXT_MUTED),
+                ))]
+            } else {
+                job.output
+                    .lines()
+                    .map(|l| {
+                        Line::from(Span::styled(
+                            l.to_string(),
+                            Style::default().fg(TEXT_PRIMARY),
+                        ))
+                    })
+                    .collect()
+            };
+            (title, lines)
+        } else {
+            (
+                " Job Output ".to_string(),
+                vec![Line::from(Span::styled(
+                    "Select a job above to watch live output.",
+                    Style::default().fg(TEXT_MUTED),
+                ))],
+            )
+        };
+
+    let output_box = Paragraph::new(out_lines)
+        .wrap(Wrap { trim: false })
+        .scroll((app.job_manager.output_scroll, 0))
+        .block(theme::panel_block(out_title, false));
+    frame.render_widget(output_box, split[1]);
 }
 
 fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -1530,11 +1678,13 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ],
         ActiveTab::Chat => &[
             ("i/Enter", "Type"),
+            ("M", "Jobs Monitor"),
+            ("h/l", "Focus"),
             ("j/k/G", "Scroll"),
-            ("Ctrl+V", "Paste Img/File"),
+            ("Ctrl+V", "Paste"),
             ("f", "Attach"),
             ("A/m", "Agent/Model"),
-            ("x", "Cancel"),
+            ("x", "Cancel/Kill"),
             ("?", "Help"),
         ],
         ActiveTab::Memory => &[
@@ -2572,5 +2722,35 @@ mod tests {
         );
         app.chat_streaming = "Line 1\nLine 2\n".to_string();
         assert!(app.chat_activity_label().contains("Streaming response"));
+    }
+
+    #[test]
+    fn chat_jobs_monitor_toggles_and_renders_terminal_job() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        app.handle_key(key(KeyCode::Char('5')));
+        app.handle_key(key(KeyCode::Char('M')));
+        assert!(app.show_jobs_monitor);
+        let empty_monitor = render_to_string(&app, 120, 30);
+        assert!(empty_monitor.contains("Jobs Monitor"));
+
+        let id = app.job_manager.spawn_terminal(
+            app.active_project_id.clone(),
+            tmp.path().to_path_buf(),
+            "echo monitor-ok".to_string(),
+        );
+        for _ in 0..80 {
+            app.poll_runner();
+            if app.job_manager.running_count() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let populated = render_to_string(&app, 120, 30);
+        assert!(populated.contains(&id));
+        assert!(populated.contains("monitor-ok"));
     }
 }
