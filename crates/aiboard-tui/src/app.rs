@@ -36,7 +36,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::chat::{
     ChatDispatch, attachment_batch, dispatch_chat_input, execute_agent_actions, extend_attachments,
-    parse_chat_job_actions,
+    format_recent_chat_history, parse_chat_job_actions,
 };
 use crate::clipboard::{ClipboardPayload, extract_existing_paths, read_clipboard};
 use crate::goal_ui::PinnedGoalDecision;
@@ -3804,6 +3804,31 @@ impl App {
             if !prefix.is_empty() {
                 injected.push_str(&prefix);
             }
+        }
+        // Short-term run context: include previous attempt's outcome/excerpt on retries
+        if let Ok(Some(prev_run)) = self.db.latest_run_for_task(&task.id) {
+            let cleaned = strip_ansi(&prev_run.log_excerpt);
+            let tail: String = cleaned
+                .chars()
+                .rev()
+                .take(1_500)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            injected.push_str(&format!(
+                "<previous_run_context attempt=\"{}\" status=\"{}\" exit_code=\"{:?}\">\n{}\n</previous_run_context>\n\n",
+                prev_run.attempt,
+                prev_run.status.as_str(),
+                prev_run.exit_code,
+                tail.trim()
+            ));
+        }
+        // Short-term project chat context (bounded to 4 recent turns / 1,500 chars)
+        if let Ok(chat_ctx) = format_recent_chat_history(&self.db, &task.project_id, "", 4, 1_500)
+            && !chat_ctx.is_empty()
+        {
+            injected.push_str(&chat_ctx);
         }
         if !injected.is_empty() {
             enriched_task.description = if enriched_task.description.trim().is_empty() {

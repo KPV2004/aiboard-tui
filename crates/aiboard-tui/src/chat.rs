@@ -537,6 +537,8 @@ pub fn dispatch_chat_input(
             .join("\n")
     };
 
+    let recent_history = format_recent_chat_history(db, active_project_id, input, 10, 6_000)?;
+
     let prompt = format!(
         "You are the Project Control Orchestrator inside AI Board for project `{project_name}`.\n\
          Current board tasks:\n{task_summary}\n\n\
@@ -546,6 +548,7 @@ pub fn dispatch_chat_input(
          Files currently attached in this chat: {attached_names}\n\n\
          {attachments_block}\
          {mem_prefix}\
+         {recent_history}\
          IMPORTANT: Whenever the user asks to create tasks, create a Goal-Driven RSI objective, \
          record durable lessons into Graph Memory, or run RSI retro, you MUST emit one or more \
          exact action lines at the end of your reply so AI Board executes them automatically:\n\
@@ -562,6 +565,63 @@ pub fn dispatch_chat_input(
     );
 
     Ok(ChatDispatch::DelegateToAgent { prompt })
+}
+
+/// Formats bounded short-term conversation history for `active_project_id`,
+/// excluding a trailing duplicate of `current_input`.
+pub fn format_recent_chat_history(
+    db: &Database,
+    project_id: &str,
+    current_input: &str,
+    max_turns: usize,
+    max_total_chars: usize,
+) -> Result<String> {
+    let mut msgs = db.list_chat_messages_for_project(project_id, max_turns + 2)?;
+    if let Some(last) = msgs.last()
+        && last.role == aiboard_core::ChatRole::User
+        && last.content.trim() == current_input.trim()
+    {
+        msgs.pop();
+    }
+    if msgs.is_empty() {
+        return Ok(String::new());
+    }
+
+    let start = msgs.len().saturating_sub(max_turns);
+    let slice = &msgs[start..];
+    let per_turn_cap = (max_total_chars / slice.len().max(1)).clamp(200, 800);
+    let mut entries = Vec::new();
+    let mut used = 0_usize;
+
+    for msg in slice.iter().rev() {
+        let role = match msg.role {
+            aiboard_core::ChatRole::User => "USER",
+            aiboard_core::ChatRole::Assistant => "ASSISTANT",
+            aiboard_core::ChatRole::System => "SYSTEM",
+        };
+        let snippet: String = msg.content.trim().chars().take(per_turn_cap).collect();
+        let truncated = if msg.content.trim().chars().count() > per_turn_cap {
+            format!("{snippet}...")
+        } else {
+            snippet
+        };
+        let entry = format!("[{role}]: {truncated}");
+        let entry_len = entry.chars().count();
+        if used + entry_len > max_total_chars && !entries.is_empty() {
+            break;
+        }
+        used += entry_len;
+        entries.push(entry);
+    }
+
+    if entries.is_empty() {
+        return Ok(String::new());
+    }
+    entries.reverse();
+    Ok(format!(
+        "<recent_chat_history>\n{}\n</recent_chat_history>\n\n",
+        entries.join("\n")
+    ))
 }
 
 /// Parses and executes safe `[ACTION:...]` directives emitted by an Agent CLI chat response.
@@ -867,5 +927,44 @@ mod tests {
             .expect("list goals");
         assert_eq!(goals.len(), 2);
         assert!(goals.iter().any(|g| g.title == "Harden auth"));
+
+        // Short-term conversation history is injected into delegated chat prompts
+        db.insert_chat_message(
+            DEFAULT_PROJECT_ID,
+            aiboard_core::ChatRole::User,
+            "Compare Zontes 150X and PCX 160",
+        )
+        .expect("u1");
+        db.insert_chat_message(
+            DEFAULT_PROJECT_ID,
+            aiboard_core::ChatRole::Assistant,
+            "Zontes 150X has dual-channel ABS and TCS.",
+        )
+        .expect("a1");
+        db.insert_chat_message(
+            DEFAULT_PROJECT_ID,
+            aiboard_core::ChatRole::User,
+            "Which one has cheaper maintenance?",
+        )
+        .expect("u2");
+        match dispatch_chat_input(
+            tmp.path(),
+            &db,
+            DEFAULT_PROJECT_ID,
+            &mut no_files,
+            "Which one has cheaper maintenance?",
+        )
+        .expect("delegate")
+        {
+            ChatDispatch::DelegateToAgent { prompt } => {
+                assert!(prompt.contains("<recent_chat_history>"));
+                assert!(prompt.contains("Compare Zontes 150X and PCX 160"));
+                assert!(prompt.contains("dual-channel ABS"));
+                // Current message is NOT duplicated inside <recent_chat_history>
+                let hist_end = prompt.find("</recent_chat_history>").expect("end tag");
+                assert!(!prompt[..hist_end].contains("Which one has cheaper maintenance?"));
+            }
+            _ => panic!("expected DelegateToAgent"),
+        }
     }
 }
