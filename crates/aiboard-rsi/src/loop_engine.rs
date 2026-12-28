@@ -88,8 +88,16 @@ fn escape_xml_text(raw: &str) -> String {
 
 /// Parses a standalone top-level `[ASK_USER] <question> | <opt1> | <opt2>` line from worker output.
 pub fn parse_standalone_ask_user(output: &str) -> Option<(String, Vec<String>)> {
+    let mut in_fence = false;
     for raw in output.lines() {
         let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("[ASK_USER]") {
             let parts: Vec<String> = rest
                 .split('|')
@@ -97,6 +105,9 @@ pub fn parse_standalone_ask_user(output: &str) -> Option<(String, Vec<String>)> 
                 .filter(|s| !s.is_empty())
                 .collect();
             if let Some((q, opts)) = parts.split_first() {
+                if q.starts_with('<') && q.ends_with('>') {
+                    continue;
+                }
                 return Some((q.clone(), opts.to_vec()));
             }
         }

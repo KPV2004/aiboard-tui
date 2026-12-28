@@ -250,8 +250,17 @@ pub fn parse_invalid_model_prompt(
 
 /// Parses `[ASK_USER] <question> | <opt1> | <opt2> ...` emitted by a blocked agent.
 pub fn parse_ask_user_directive(output: &str, kind: AskUserKind) -> Option<AskUserPrompt> {
+    let mut in_fence = false;
     for raw_line in output.lines() {
-        let line = raw_line.trim().trim_start_matches("- ").trim();
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let line = trimmed.trim_start_matches("- ").trim();
         if let Some(payload) = line.strip_prefix("[ASK_USER]") {
             let parts: Vec<String> = payload
                 .split('|')
@@ -259,6 +268,9 @@ pub fn parse_ask_user_directive(output: &str, kind: AskUserKind) -> Option<AskUs
                 .filter(|s| !s.is_empty())
                 .collect();
             if let Some((question, opts)) = parts.split_first() {
+                if question.starts_with('<') && question.ends_with('>') {
+                    continue;
+                }
                 return Some(AskUserPrompt {
                     title: " Agent Needs Your Input ".to_string(),
                     question: question.clone(),
@@ -399,6 +411,7 @@ pub struct App {
     pub memory_detail_scroll: u16,
     pub chat_messages: Vec<ChatMessage>,
     pub chat_streaming: String,
+    pub show_raw_chat: bool,
     chat_run_project: Option<String>,
     pub chat_scroll: Option<u16>,
     pub chat_draft: String,
@@ -415,6 +428,7 @@ pub struct App {
     pub live_output: String,
     pub selected_task_output: String,
     pub output_scroll: usize,
+    pub show_raw_output: bool,
     pub output_layout: RefCell<crate::markdown::OutputLayout>,
     pub output_last_scroll: Cell<usize>,
     pub output_follow_tail: bool,
@@ -502,6 +516,7 @@ impl App {
             memory_detail_scroll: 0,
             chat_messages: Vec::new(),
             chat_streaming: String::new(),
+            show_raw_chat: false,
             chat_run_project: None,
             chat_scroll: None,
             chat_draft: String::new(),
@@ -518,6 +533,7 @@ impl App {
             live_output: String::new(),
             selected_task_output: String::new(),
             output_scroll: 0,
+            show_raw_output: false,
             output_layout: RefCell::default(),
             output_last_scroll: Cell::default(),
             output_follow_tail: false,
@@ -1777,6 +1793,9 @@ impl App {
         }
         self.output_scroll = self.output_scroll.min(last_scroll);
         match key.code {
+            KeyCode::Char('v') if key.modifiers.is_empty() => {
+                self.show_raw_output = !self.show_raw_output;
+            }
             KeyCode::Char('a') if key.modifiers.is_empty() => self.approve_selected_task(),
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') => {
                 self.input_mode = InputMode::Normal;
@@ -1960,6 +1979,7 @@ impl App {
             KeyCode::Enter | KeyCode::Char('o') => {
                 self.output_scroll = 0;
                 self.output_follow_tail = true;
+                self.show_raw_output = false;
                 self.input_mode = if self.is_selected_task_running() {
                     InputMode::ViewLiveOutput
                 } else {
@@ -3037,6 +3057,11 @@ impl App {
     }
 
     fn handle_chat_tab_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('v') && key.modifiers.is_empty() {
+            self.show_raw_chat = !self.show_raw_chat;
+            return;
+        }
+
         if key.code == KeyCode::Char('M') {
             self.show_jobs_monitor = !self.show_jobs_monitor;
             self.jobs_monitor_focused = self.show_jobs_monitor;
@@ -3582,7 +3607,8 @@ impl App {
                             Some(code) => format!("{}, exit {code}", out.status.as_str()),
                             None => out.status.as_str().to_string(),
                         };
-                        let first_line: String = reply
+                        let visible_reply = crate::markdown::visible_agent_output(&reply);
+                        let first_line: String = visible_reply
                             .lines()
                             .find(|l| !l.trim().is_empty())
                             .unwrap_or("Agent failed")
