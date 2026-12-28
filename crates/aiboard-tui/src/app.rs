@@ -2437,7 +2437,10 @@ impl App {
                         &prompt,
                     ),
                     cwd: run_cwd,
-                    timeout: std::time::Duration::from_secs(180),
+                    timeout: aiboard_runner::resolve_timeout_from_env(
+                        "AIBOARD_CHAT_TIMEOUT_SECS",
+                        aiboard_runner::DEFAULT_CHAT_TIMEOUT_SECS,
+                    ),
                     harness_version: self.active_harness.as_ref().map(|h| h.version_tag.clone()),
                     cancel_flag: cancel_flag.clone(),
                 };

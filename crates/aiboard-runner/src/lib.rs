@@ -109,6 +109,19 @@ pub struct RunRequest {
     pub cancel_flag: Arc<AtomicBool>,
 }
 
+pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 1800;
+pub const DEFAULT_CHAT_TIMEOUT_SECS: u64 = 900;
+
+/// Resolves a timeout duration from an optional environment variable (in seconds).
+/// Setting `0` disables the timeout (`Duration::ZERO`).
+pub fn resolve_timeout_from_env(var_name: &str, default_secs: u64) -> Duration {
+    let secs = env::var(var_name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default_secs);
+    Duration::from_secs(secs)
+}
+
 impl RunRequest {
     pub fn for_task(task: &Task, cwd: PathBuf, harness_version: Option<String>) -> Self {
         let prompt = if task.description.trim().is_empty() {
@@ -127,7 +140,10 @@ impl RunRequest {
                 &prompt,
             ),
             cwd,
-            timeout: Duration::from_secs(300),
+            timeout: resolve_timeout_from_env(
+                "AIBOARD_TASK_TIMEOUT_SECS",
+                DEFAULT_TASK_TIMEOUT_SECS,
+            ),
             harness_version,
             cancel_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -236,9 +252,11 @@ impl AgentRunner for PtyAgentRunner {
 
         let mut output = String::new();
         let mut exit_code = None;
+        let mut last_activity = started;
 
         let status = loop {
             while let Ok(chunk) = rx.try_recv() {
+                last_activity = Instant::now();
                 on_chunk(&chunk);
                 output.push_str(&chunk);
             }
@@ -249,7 +267,7 @@ impl AgentRunner for PtyAgentRunner {
                 break RunStatus::Cancelled;
             }
 
-            if started.elapsed() >= req.timeout {
+            if !req.timeout.is_zero() && last_activity.elapsed() >= req.timeout {
                 let _ = child.kill();
                 let _ = child.wait();
                 break RunStatus::Timeout;
@@ -343,9 +361,11 @@ impl AgentRunner for SubprocessRunner {
 
         let mut output = String::new();
         let mut exit_code = None;
+        let mut last_activity = started;
 
         let status = loop {
             while let Ok(chunk) = rx.try_recv() {
+                last_activity = Instant::now();
                 on_chunk(&chunk);
                 output.push_str(&chunk);
             }
@@ -356,7 +376,7 @@ impl AgentRunner for SubprocessRunner {
                 break RunStatus::Cancelled;
             }
 
-            if started.elapsed() >= req.timeout {
+            if !req.timeout.is_zero() && last_activity.elapsed() >= req.timeout {
                 let _ = child.kill();
                 let _ = child.wait();
                 break RunStatus::Timeout;
@@ -664,5 +684,54 @@ mod tests {
             agy_model.args,
             vec!["--model", "gemini-2.5-pro", "-p", "hi"]
         );
+    }
+
+    #[test]
+    fn idle_timeout_resets_on_streaming_output_and_zero_disables_timeout() {
+        let runner = SubprocessRunner;
+        // Total runtime ~240ms (> 150ms timeout), but emits a line every 60ms so idle timeout resets
+        let streaming_req = RunRequest {
+            task_id: "t-stream".to_string(),
+            agent: "codex".to_string(),
+            model: String::new(),
+            role: "implementer".to_string(),
+            command: AgentCommandSpec {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "for i in 1 2 3 4; do echo step-$i; sleep 0.06; done".to_string(),
+                ],
+            },
+            cwd: std::env::temp_dir(),
+            timeout: Duration::from_millis(150),
+            harness_version: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        };
+        let out = runner
+            .execute(&streaming_req, &mut |_| {})
+            .expect("streaming run");
+        assert_eq!(out.status, RunStatus::Passed);
+        assert!(out.output.contains("step-4"));
+
+        // Duration::ZERO disables timeout completely
+        let no_timeout_req = RunRequest {
+            task_id: "t-zero".to_string(),
+            agent: "codex".to_string(),
+            model: String::new(),
+            role: "implementer".to_string(),
+            command: AgentCommandSpec {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), "sleep 0.05; echo ok".to_string()],
+            },
+            cwd: std::env::temp_dir(),
+            timeout: Duration::ZERO,
+            harness_version: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        };
+        let out_zero = runner
+            .execute(&no_timeout_req, &mut |_| {})
+            .expect("zero timeout run");
+        assert_eq!(out_zero.status, RunStatus::Passed);
+        assert!(out_zero.output.contains("ok"));
     }
 }

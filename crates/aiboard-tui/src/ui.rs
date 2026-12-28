@@ -2022,6 +2022,7 @@ fn is_error_status(status: &str) -> bool {
         || lower.contains("failed (")
         || lower.contains("timed_out")
         || lower.contains("timed out")
+        || lower.contains("status=timeout")
         || lower.contains("not found:")
         || lower.contains("failed to ")
 }
