@@ -258,8 +258,11 @@ impl GoalLoopEngine {
                 summary,
             });
             if passed && heldout_ok.unwrap_or(true) {
-                goal.verified_tree_hash = Some(tree_hash);
-                verified_green = true;
+                // Baseline is already green (common for new-feature goals): do NOT short-circuit
+                // before Iteration 1; always run at least one worker iteration to implement the objective.
+                last_verify_summary = format!(
+                    "{last_verify_summary} (baseline green — running Iteration 1 to implement objective)"
+                );
             } else {
                 latest_sig = Some((tree_hash, error_sig));
             }
@@ -842,5 +845,50 @@ mod tests {
         .expect("run 2");
         assert!(saw_answer.load(Ordering::Relaxed));
         assert_eq!(done.status, GoalStatus::AwaitingFinalSignOff);
+    }
+
+    #[test]
+    fn goal_loop_runs_worker_even_when_baseline_verify_already_passes() {
+        let repo = init_git_repo();
+        let db = Database::open_in_memory().expect("db");
+        // Verify command ALREADY passes at Iter 0 (typical for new-feature goals)
+        let goal = Goal::new(
+            "proj-1",
+            "Add feature file",
+            "Create feature.txt",
+            "true",
+            "agy",
+            "",
+        );
+        db.insert_goal(&goal).expect("insert");
+
+        let ran_worker = Arc::new(AtomicBool::new(false));
+        let ran_clone = ran_worker.clone();
+        let runner = ScriptedRunner {
+            action: Box::new(move |req| {
+                ran_clone.store(true, Ordering::Relaxed);
+                fs::write(req.cwd.join("feature.txt"), "new feature\n").expect("write");
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 15,
+                    output: "Implemented feature.txt".to_string(),
+                })
+            }),
+        };
+
+        let after = GoalLoopEngine::run_goal(
+            repo.path(),
+            &db,
+            &goal.id,
+            &runner,
+            GoalControlFlags::default(),
+            |_| {},
+        )
+        .expect("run goal");
+
+        assert!(ran_worker.load(Ordering::Relaxed));
+        assert_eq!(after.current_iteration, 1);
+        assert_eq!(after.status, GoalStatus::AwaitingFinalSignOff);
     }
 }
