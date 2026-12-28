@@ -402,6 +402,7 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let inner_height = usize::from(area.height.saturating_sub(2)).max(1);
     let auto_scroll = line_count.saturating_sub(inner_height);
 
+    let output_is_error = !app.is_running() && !raw_output.is_empty() && is_error_text(raw_output);
     let (title_line, border_color) = if app.is_running() {
         (
             Line::from(vec![
@@ -423,6 +424,23 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ]),
             BORDER_LIVE,
         )
+    } else if output_is_error {
+        (
+            Line::from(vec![
+                Span::styled(
+                    " ✖ ERROR ",
+                    Style::default()
+                        .fg(SURFACE_MODAL)
+                        .bg(ACCENT_RED)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" · {line_count} lines · Enter/o Full View "),
+                    Style::default().fg(ACCENT_RED),
+                ),
+            ]),
+            BORDER_DANGER,
+        )
     } else {
         (
             Line::from(vec![
@@ -441,15 +459,22 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
         )
     };
 
-    let output = Paragraph::new(rendered_lines[auto_scroll..].to_vec()).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(border_color))
-            .style(Style::default().fg(TEXT_PRIMARY))
-            .padding(Padding::horizontal(1))
-            .title(title_line),
-    );
+    let preview_lines = if output_is_error {
+        render_error_block(&detail_text)
+    } else {
+        rendered_lines[auto_scroll..].to_vec()
+    };
+    let output = Paragraph::new(preview_lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(border_color))
+                .style(Style::default().fg(TEXT_PRIMARY))
+                .padding(Padding::horizontal(1))
+                .title(title_line),
+        );
     frame.render_widget(output, area);
 }
 
@@ -892,10 +917,15 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ));
     } else {
         for msg in &app.chat_messages {
-            let (badge, color) = match msg.role {
-                ChatRole::User => (" YOU ", ACCENT_PRIMARY),
-                ChatRole::Assistant => (" AI CONTROL ", ACCENT_GREEN),
-                ChatRole::System => (" SYSTEM ", ACCENT_AMBER),
+            let is_err = msg.role != ChatRole::User && is_error_text(&msg.content);
+            let (badge, color) = if is_err {
+                (" ✖ ERROR ", ACCENT_RED)
+            } else {
+                match msg.role {
+                    ChatRole::User => (" YOU ", ACCENT_PRIMARY),
+                    ChatRole::Assistant => (" AI CONTROL ", ACCENT_GREEN),
+                    ChatRole::System => (" SYSTEM ", ACCENT_AMBER),
+                }
             };
             lines.push(Line::from(Span::styled(
                 badge,
@@ -904,7 +934,11 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     .bg(color)
                     .add_modifier(Modifier::BOLD),
             )));
-            lines.extend(render_markdown(&msg.content, inner_width));
+            if is_err {
+                lines.extend(render_error_block(&msg.content));
+            } else {
+                lines.extend(render_markdown(&msg.content, inner_width));
+            }
             lines.push(Line::from(""));
         }
     }
@@ -1019,6 +1053,21 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Span::styled(
                 app.status_message.as_str(),
                 Style::default().fg(TEXT_PRIMARY),
+            ),
+        ])
+    } else if is_error_status(&app.status_message) {
+        Line::from(vec![
+            Span::styled(
+                " ✖ ERROR ",
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_RED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                app.status_message.as_str(),
+                Style::default().fg(ACCENT_RED).add_modifier(Modifier::BOLD),
             ),
         ])
     } else {
@@ -1407,8 +1456,11 @@ fn draw_output_viewer_modal(frame: &mut Frame<'_>, app: &App) {
     } else {
         log
     };
+    let is_err = !app.is_running() && !log.is_empty() && is_error_text(log);
     let accent = if app.is_running() {
         BORDER_LIVE
+    } else if is_err {
+        BORDER_DANGER
     } else {
         ACCENT_CYAN
     };
@@ -1439,6 +1491,11 @@ fn draw_output_viewer_modal(frame: &mut Frame<'_>, app: &App) {
     } else if app.can_approve_task() {
         format!(
             " Full Output Viewer · [a] Approve → Done · {current_line}/{total_lines} · Esc close "
+        )
+    } else if is_err {
+        format!(
+            " ✖ ERROR · Full Output Viewer · Line {}/{} · j/k PgUp/PgDn g/G Esc close ",
+            current_line, total_lines
         )
     } else {
         format!(
@@ -1525,6 +1582,79 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vertical[1])[1]
+}
+
+fn is_error_text(content: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "error:",
+        "error (",
+        "agent error:",
+        "chat error:",
+        "failed to authenticate",
+        "authentication failed",
+        "unauthorized",
+        "fatal:",
+        "permission denied",
+        "invalid model",
+        "db error",
+        "command failed",
+        "panicked at",
+    ];
+    for line in content.lines().filter(|l| !l.trim().is_empty()).take(3) {
+        let lower = line.trim().to_ascii_lowercase();
+        if PREFIXES.iter().any(|p| lower.starts_with(p))
+            || lower.contains("failed to authenticate:")
+            || lower.contains("invalid model selection")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_error_status(status: &str) -> bool {
+    let lower = status.trim().to_ascii_lowercase();
+    lower.starts_with("error:")
+        || lower.starts_with("chat ai error")
+        || lower.starts_with("db error")
+        || lower.starts_with("file not found")
+        || lower.starts_with("cannot ")
+        || lower.starts_with("failed ")
+        || lower.starts_with("invalid ")
+        || lower.contains("error:")
+        || lower.contains("failed:")
+        || lower.contains("failed (")
+        || lower.contains("timed_out")
+        || lower.contains("timed out")
+        || lower.contains("not found:")
+        || lower.contains("failed to ")
+}
+
+fn render_error_block(content: &str) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let mut first_non_empty = true;
+    for raw in content.lines() {
+        let style = if first_non_empty && !raw.trim().is_empty() {
+            first_non_empty = false;
+            Style::default().fg(ACCENT_RED).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(ACCENT_RED)
+        };
+        out.push(Line::from(vec![
+            Span::styled(
+                "┃ ",
+                Style::default().fg(ACCENT_RED).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(raw.to_string(), style),
+        ]));
+    }
+    if out.is_empty() {
+        out.push(Line::from(Span::styled(
+            "┃ (empty error output)",
+            Style::default().fg(ACCENT_RED),
+        )));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1865,5 +1995,38 @@ mod tests {
         assert!(confirm_view.contains("Confirm Delete Task"));
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         assert!(app.tasks.is_empty());
+    }
+
+    #[test]
+    fn errors_render_prominently_in_chat_footer_and_output_preview() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+
+        // 1. Chat error (even saved under Assistant role from earlier versions) renders red ✖ ERROR badge + ┃ bar
+        app.active_tab = ActiveTab::Chat;
+        app.db
+            .insert_chat_message(
+                &app.active_project_id,
+                ChatRole::Assistant,
+                "Failed to authenticate: this login reached its time limit",
+            )
+            .expect("insert chat error");
+        app.status_message =
+            "Error: Chat AI failed, exit 1 (120ms) — Failed to authenticate".into();
+        app.reload().expect("reload");
+
+        let chat_view = render_to_string(&app, 110, 24);
+        assert!(chat_view.contains("✖ ERROR"));
+        assert!(chat_view.contains("┃ Failed to authenticate"));
+        assert!(!chat_view.contains("AI CONTROL"));
+
+        // 2. Output preview highlights error output with ✖ ERROR title + ┃ bar
+        app.active_tab = ActiveTab::Board;
+        app.selected_task_output =
+            "Error: invalid model selection (--model \"helium\")".to_string();
+        let board_view = render_to_string(&app, 110, 24);
+        assert!(board_view.contains("✖ ERROR"));
+        assert!(board_view.contains("┃ Error: invalid model selection"));
     }
 }

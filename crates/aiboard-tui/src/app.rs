@@ -2074,28 +2074,55 @@ impl App {
                     if reply.is_empty() {
                         reply = format!("(Agent finished with status: {})", out.status.as_str());
                     }
-                    let _ = self
-                        .db
-                        .insert_chat_message(&project_id, ChatRole::Assistant, &reply);
-                    if out.status == RunStatus::Passed
-                        && let Some(prompt) =
+                    if out.status == RunStatus::Passed {
+                        let _ =
+                            self.db
+                                .insert_chat_message(&project_id, ChatRole::Assistant, &reply);
+                        if let Some(prompt) =
                             parse_ask_user_directive(&reply, AskUserKind::ClarifyChat)
-                    {
-                        self.open_ask_user(prompt);
+                        {
+                            self.open_ask_user(prompt);
+                        }
+                        self.status_message = format!(
+                            "Chat AI finished: {} ({}ms)",
+                            out.status.as_str(),
+                            out.duration_ms
+                        );
+                    } else if out.status == RunStatus::Cancelled {
+                        let _ = self
+                            .db
+                            .insert_chat_message(&project_id, ChatRole::System, &reply);
+                        self.status_message = format!("Chat AI cancelled ({}ms)", out.duration_ms);
+                    } else {
+                        let status_tag = match out.exit_code {
+                            Some(code) => format!("{}, exit {code}", out.status.as_str()),
+                            None => out.status.as_str().to_string(),
+                        };
+                        let first_line: String = reply
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("Agent failed")
+                            .trim()
+                            .chars()
+                            .take(120)
+                            .collect();
+                        let err_msg = format!("Error ({status_tag}):\n{reply}");
+                        let _ =
+                            self.db
+                                .insert_chat_message(&project_id, ChatRole::System, &err_msg);
+                        self.status_message = format!(
+                            "Error: Chat AI {status_tag} ({}ms) — {first_line}",
+                            out.duration_ms
+                        );
                     }
-                    self.status_message = format!(
-                        "Chat AI finished: {} ({}ms)",
-                        out.status.as_str(),
-                        out.duration_ms
-                    );
                 }
                 Err(err) => {
                     let _ = self.db.insert_chat_message(
                         &project_id,
                         ChatRole::System,
-                        &format!("Agent error: {err}"),
+                        &format!("Error: {err}"),
                     );
-                    self.status_message = format!("Chat AI error: {err}");
+                    self.status_message = format!("Error: Chat AI — {err}");
                 }
             }
             self.reload_or_report();
