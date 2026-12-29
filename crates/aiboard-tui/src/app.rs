@@ -1408,10 +1408,21 @@ impl App {
     }
 
     pub fn refresh_goal_worktree_diff(&mut self) {
-        let Some(wt) = self
-            .inspector_goal()
-            .or_else(|| self.active_goal())
-            .and_then(|g| g.worktree_path.as_deref())
+        let Some(goal) = self.inspector_goal().or_else(|| self.active_goal()) else {
+            self.goal_worktree_diff.clear();
+            self.goal_worktree_patch.clear();
+            return;
+        };
+        if goal.pre_run_base_sha.as_deref() == Some("non-git") {
+            self.goal_worktree_diff =
+                "Non-git project folder (changes are saved directly in the project directory)."
+                    .to_string();
+            self.goal_worktree_patch.clear();
+            return;
+        }
+        let Some(wt) = goal
+            .worktree_path
+            .as_deref()
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
         else {
@@ -3497,9 +3508,10 @@ impl App {
                     if let Some(goal) = self.goals.iter().find(|g| g.id == goal_id).cloned()
                         && let Some(wt) = goal.worktree_path.as_deref()
                     {
+                        let proj_root = self.project_root_for(&goal.project_id);
                         let wt_path = PathBuf::from(wt);
-                        if wt_path.exists() {
-                            let proj_root = self.project_root_for(&goal.project_id);
+                        let managed_worktree_root = proj_root.join(".aiboard/worktrees");
+                        if wt_path.exists() && wt_path.starts_with(&managed_worktree_root) {
                             let _ = std::process::Command::new("git")
                                 .args(["worktree", "remove", "--force", wt])
                                 .current_dir(&proj_root)

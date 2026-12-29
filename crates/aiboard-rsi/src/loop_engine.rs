@@ -131,6 +131,10 @@ pub fn parse_standalone_ask_user(output: &str) -> Option<(String, Vec<String>)> 
 }
 
 fn ensure_goal_worktree(project_root: &Path, goal_id: &str) -> Result<(PathBuf, String), RsiError> {
+    // Non-git (or empty/uncommitted) folders run directly in `project_root` without worktrees
+    if run_git(project_root, &["rev-parse", "HEAD"]).is_err() {
+        return Ok((project_root.to_path_buf(), "non-git".to_string()));
+    }
     let wt_dir = project_root.join(".aiboard/worktrees").join(goal_id);
     if !wt_dir.exists() {
         if let Some(parent) = wt_dir.parent() {
@@ -147,6 +151,9 @@ fn ensure_goal_worktree(project_root: &Path, goal_id: &str) -> Result<(PathBuf, 
 }
 
 fn revert_worktree_to_base(worktree: &Path, base_sha: &str) {
+    if base_sha.is_empty() || base_sha == "non-git" {
+        return;
+    }
     let _ = run_git(worktree, &["reset", "--hard", base_sha]);
     let _ = run_git(worktree, &["clean", "-fd"]);
 }
@@ -809,6 +816,12 @@ pub fn approve_and_merge_goal(
         });
     };
     let wt_path = PathBuf::from(wt_str);
+    if updated.pre_run_base_sha.as_deref() == Some("non-git") || wt_path == project_root {
+        return Ok(GoalApproveOutcome {
+            goal: updated,
+            merge_summary: "Approved (changes already saved in non-git project folder)".to_string(),
+        });
+    }
     if !wt_path.is_dir() {
         return Ok(GoalApproveOutcome {
             goal: updated,
@@ -1202,5 +1215,61 @@ mod tests {
                 ..
             } if options == &vec!["Gemini Neon (High)".to_string(), "Gemini Helium (High)".to_string()]
         )));
+    }
+
+    #[test]
+    fn goal_loop_runs_and_approves_cleanly_in_non_git_folder() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let goal = Goal::new(
+            "proj-1",
+            "Write research report",
+            "Create report.md with findings",
+            "test -f report.md",
+            "agy",
+            "",
+        );
+        db.insert_goal(&goal).expect("insert goal");
+
+        let runner = ScriptedRunner {
+            action: Box::new(|req| {
+                fs::write(req.cwd.join("report.md"), "# Research Report\nDone.\n")
+                    .expect("write report");
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 10,
+                    output: "Created report.md".to_string(),
+                })
+            }),
+        };
+
+        let after = GoalLoopEngine::run_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            &runner,
+            GoalControlFlags::default(),
+            |_| {},
+        )
+        .expect("run non-git goal");
+        assert_eq!(after.status, GoalStatus::AwaitingFinalSignOff);
+        assert_eq!(after.pre_run_base_sha.as_deref(), Some("non-git"));
+        assert!(dir.path().join("report.md").is_file());
+
+        let tree_hash = after.verified_tree_hash.as_deref().expect("tree hash");
+        let outcome = approve_and_merge_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            after.state_version,
+            tree_hash,
+            "human",
+            "Looks great",
+        )
+        .expect("approve non-git goal");
+        assert_eq!(outcome.goal.status, GoalStatus::VerifiedComplete);
+        assert!(outcome.merge_summary.contains("non-git"));
+        assert!(dir.path().join("report.md").is_file());
     }
 }

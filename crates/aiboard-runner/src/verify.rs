@@ -142,9 +142,59 @@ fn run_git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, RunnerError> {
     Ok(out.stdout)
 }
 
+/// Returns `true` when `dir` is inside a Git repository with at least one commit (`HEAD`).
+pub fn is_git_repo_with_head(dir: &Path) -> bool {
+    run_git_bytes(dir, &["rev-parse", "HEAD"]).is_ok()
+}
+
+fn dir_workspace_fingerprint(root: &Path) -> Result<String, RunnerError> {
+    let mut files = BTreeMap::new();
+    collect_non_git_files(root, root, &mut files)?;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"NON_GIT_DIR:\n");
+    for (rel, hash) in files {
+        payload.extend_from_slice(rel.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(hash.as_bytes());
+        payload.push(b'\n');
+    }
+    Ok(sha256_hex(&payload))
+}
+
+fn collect_non_git_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), RunnerError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return Ok(()),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if matches!(name, ".git" | ".aiboard" | "target" | "node_modules") {
+            continue;
+        }
+        if path.is_dir() {
+            collect_non_git_files(root, &path, out)?;
+        } else if path.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+            && let Ok(bytes) = fs::read(&path)
+        {
+            out.insert(rel.to_string_lossy().replace('\\', "/"), sha256_hex(&bytes));
+        }
+    }
+    Ok(())
+}
+
 /// Content-accurate workspace fingerprint combining `HEAD`, working-tree diff vs `HEAD`
 /// (ignoring index-only `git add` staging), and NUL-delimited untracked files + their contents.
+/// Falls back to a deterministic directory SHA-256 hash for non-git workspaces.
 pub fn git_workspace_fingerprint(worktree: &Path) -> Result<String, RunnerError> {
+    if !is_git_repo_with_head(worktree) {
+        return dir_workspace_fingerprint(worktree);
+    }
     let mut payload = Vec::new();
     let head = run_git_bytes(worktree, &["rev-parse", "HEAD"])?;
     payload.extend_from_slice(b"HEAD:");
@@ -244,27 +294,32 @@ pub fn check_post_run_integrity(
 ) -> Result<IntegrityReport, RunnerError> {
     let mut violations = Vec::new();
 
-    // 1. Check tracked files changed since pre_run_base_sha (includes commits + unstaged + staged)
-    let changed_bytes = run_git_bytes(worktree, &["diff", "--name-only", pre_run_base_sha])?;
-    for line in String::from_utf8_lossy(&changed_bytes).lines() {
-        let norm = line.trim().replace('\\', "/");
-        if is_protected_path(&norm) {
-            violations.push(format!("protected file modified vs base SHA: {norm}"));
+    if !pre_run_base_sha.is_empty()
+        && pre_run_base_sha != "non-git"
+        && is_git_repo_with_head(worktree)
+    {
+        // 1. Check tracked files changed since pre_run_base_sha (includes commits + unstaged + staged)
+        let changed_bytes = run_git_bytes(worktree, &["diff", "--name-only", pre_run_base_sha])?;
+        for line in String::from_utf8_lossy(&changed_bytes).lines() {
+            let norm = line.trim().replace('\\', "/");
+            if is_protected_path(&norm) {
+                violations.push(format!("protected file modified vs base SHA: {norm}"));
+            }
         }
-    }
 
-    // 2. Check NUL-delimited untracked files
-    let untracked_bytes = run_git_bytes(
-        worktree,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )?;
-    for chunk in untracked_bytes.split(|b| *b == 0) {
-        if chunk.is_empty() {
-            continue;
-        }
-        let norm = String::from_utf8_lossy(chunk).replace('\\', "/");
-        if !norm.starts_with(".aiboard/worktrees/") && is_protected_path(&norm) {
-            violations.push(format!("protected untracked file created: {norm}"));
+        // 2. Check NUL-delimited untracked files
+        let untracked_bytes = run_git_bytes(
+            worktree,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )?;
+        for chunk in untracked_bytes.split(|b| *b == 0) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let norm = String::from_utf8_lossy(chunk).replace('\\', "/");
+            if !norm.starts_with(".aiboard/worktrees/") && is_protected_path(&norm) {
+                violations.push(format!("protected untracked file created: {norm}"));
+            }
         }
     }
 
