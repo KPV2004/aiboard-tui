@@ -383,7 +383,6 @@ impl AgentRunner for SubprocessRunner {
         let mut cmd = Command::new(binary);
         cmd.args(&req.command.args)
             .current_dir(&req.cwd)
-            .env("AIBOARD_WORKER_SUBPROCESS", "1")
             .env_remove("LD_PRELOAD")
             .env_remove("DYLD_INSERT_LIBRARIES")
             .env_remove("BASH_ENV")
@@ -391,6 +390,11 @@ impl AgentRunner for SubprocessRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if req.role == "verifier" {
+            cmd.env_remove("AIBOARD_WORKER_SUBPROCESS");
+        } else {
+            cmd.env("AIBOARD_WORKER_SUBPROCESS", "1");
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

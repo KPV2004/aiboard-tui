@@ -320,9 +320,21 @@ impl VerificationRunner {
             agent: "verify".to_string(),
             model: String::new(),
             role: "verifier".to_string(),
-            command: AgentCommandSpec {
-                program: "sh".to_string(),
-                args: vec!["-c".to_string(), cmd.to_string()],
+            command: {
+                #[cfg(windows)]
+                {
+                    AgentCommandSpec {
+                        program: "cmd".to_string(),
+                        args: vec!["/C".to_string(), cmd.to_string()],
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    AgentCommandSpec {
+                        program: "sh".to_string(),
+                        args: vec!["-c".to_string(), cmd.to_string()],
+                    }
+                }
             },
             cwd: worktree.to_path_buf(),
             timeout,

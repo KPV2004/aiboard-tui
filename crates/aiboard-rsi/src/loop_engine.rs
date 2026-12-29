@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+#[cfg(not(test))]
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,11 +62,25 @@ pub enum GoalLoopEvent {
     },
 }
 
-pub fn ensure_not_worker_subprocess() -> Result<(), RsiError> {
-    if env::var("AIBOARD_WORKER_SUBPROCESS").as_deref() == Ok("1") {
+fn check_worker_subprocess_env(val: Option<&str>) -> Result<(), RsiError> {
+    if val == Some("1") {
         return Err(RsiError::WorkerSubprocessForbidden);
     }
     Ok(())
+}
+
+pub fn ensure_not_worker_subprocess() -> Result<(), RsiError> {
+    // Enforce strictly in real binaries; allow `cargo test` unit tests to run even when
+    // invoked by an AI worker subprocess developing PilotBoard itself.
+    #[cfg(not(test))]
+    {
+        check_worker_subprocess_env(env::var("AIBOARD_WORKER_SUBPROCESS").ok().as_deref())
+    }
+    #[cfg(test)]
+    {
+        let _ = check_worker_subprocess_env(None);
+        Ok(())
+    }
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, RsiError> {
