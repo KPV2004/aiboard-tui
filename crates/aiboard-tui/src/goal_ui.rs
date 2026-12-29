@@ -156,6 +156,41 @@ fn simplify_file_links(raw: &str) -> String {
     out
 }
 
+fn display_width(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+fn truncate_to_width(s: &str, max_cols: usize) -> String {
+    if display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    if max_cols <= 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut cols = 0;
+    let mut buf = [0_u8; 4];
+    for ch in s.chars() {
+        let ch_str: &str = ch.encode_utf8(&mut buf);
+        let w = Span::raw(ch_str).width();
+        if cols + w + 1 > max_cols {
+            break;
+        }
+        out.push(ch);
+        cols += w;
+    }
+    out.push('…');
+    out
+}
+
+fn wrapped_row_count(text: &str, width: usize) -> usize {
+    let w = width.max(1);
+    text.lines()
+        .map(|l| display_width(l).max(1).div_ceil(w))
+        .sum::<usize>()
+        .max(1)
+}
+
 pub fn draw_goal_banner(
     frame: &mut Frame<'_>,
     goal: &Goal,
@@ -201,6 +236,24 @@ pub fn draw_goal_banner(
     };
 
     let bar = progress_bar(goal.current_iteration, goal.budget.max_iterations, 8);
+    let progress_part = format!(
+        "  {bar} {}/{} ",
+        goal.current_iteration, goal.budget.max_iterations
+    );
+    let live_part = if goal.status == GoalStatus::Active {
+        let phase = live_phase.unwrap_or("working");
+        format!("{pulse} {elapsed} · {phase} · ")
+    } else {
+        "· ".to_string()
+    };
+    let reserved = display_width(&badge_text)
+        + 1
+        + display_width(&progress_part)
+        + display_width(&live_part)
+        + display_width(hint);
+    let title_budget = usize::from(area.width).saturating_sub(reserved).max(12);
+    let shown_title = truncate_to_width(&goal.title, title_budget);
+
     let mut spans = vec![
         Span::styled(
             badge_text,
@@ -211,27 +264,17 @@ pub fn draw_goal_banner(
         ),
         Span::raw(" "),
         Span::styled(
-            goal.title.as_str(),
+            shown_title,
             Style::default()
                 .fg(TEXT_PRIMARY)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!(
-                "  {bar} {}/{} ",
-                goal.current_iteration, goal.budget.max_iterations
-            ),
-            Style::default().fg(ACCENT_CYAN),
-        ),
+        Span::styled(progress_part, Style::default().fg(ACCENT_CYAN)),
     ];
     if goal.status == GoalStatus::Active {
-        let phase = live_phase.unwrap_or("working");
-        spans.push(Span::styled(
-            format!("{pulse} {elapsed} · {phase} · "),
-            Style::default().fg(BORDER_LIVE),
-        ));
+        spans.push(Span::styled(live_part, Style::default().fg(BORDER_LIVE)));
     } else {
-        spans.push(Span::styled("· ", Style::default().fg(TEXT_MUTED)));
+        spans.push(Span::styled(live_part, Style::default().fg(TEXT_MUTED)));
     }
     spans.push(Span::styled(
         hint,
@@ -247,20 +290,41 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
 
     let (status_pill, plain_msg, accent) = plain_status_summary(view);
 
-    let outer = theme::modal_block(format!(" Goal Inspector — {} ", view.goal.title), accent);
+    let title_budget = usize::from(area.width).saturating_sub(24).max(20);
+    let modal_title = format!(
+        " Goal Inspector — {} ",
+        truncate_to_width(&view.goal.title, title_budget)
+    );
+    let outer = theme::modal_block(modal_title, accent);
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
+
+    let header_inner_width = usize::from(inner.width.saturating_sub(4)).max(24);
+    let goal_detail_text = if view.goal.objective.trim().is_empty() {
+        view.goal.title.clone()
+    } else {
+        view.goal.objective.clone()
+    };
+    let goal_line_text = format!("Goal: {goal_detail_text}");
+    let verify_line_text = format!("Verify: {}", view.goal.verify_cmd);
+    let needed_header_rows = 1
+        + wrapped_row_count(&goal_line_text, header_inner_width)
+        + wrapped_row_count(&plain_msg, header_inner_width)
+        + wrapped_row_count(&verify_line_text, header_inner_width);
+    let header_height = u16::try_from(needed_header_rows + 2)
+        .unwrap_or(8)
+        .clamp(5, 10);
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
+            Constraint::Length(header_height),
             Constraint::Min(8),
             Constraint::Length(2),
         ])
         .split(inner);
 
-    // 1. Clean Top Status Banner (plain-English guidance first, minimal jargon)
+    // 1. Clean Top Status Banner (status + full wrapped Goal detail + guidance + verify cmd)
     let bar = progress_bar(
         view.goal.current_iteration,
         view.goal.budget.max_iterations,
@@ -299,19 +363,26 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
             ),
         ]),
         Line::from(Span::styled(
-            plain_msg,
+            goal_line_text,
             Style::default()
                 .fg(TEXT_PRIMARY)
                 .add_modifier(Modifier::BOLD),
         )),
+        Line::from(Span::styled(plain_msg, Style::default().fg(TEXT_SECONDARY))),
+        Line::from(Span::styled(
+            verify_line_text,
+            Style::default().fg(TEXT_MUTED),
+        )),
     ];
-    let header_box = Paragraph::new(header_lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(accent))
-            .padding(Padding::horizontal(1)),
-    );
+    let header_box = Paragraph::new(header_lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(accent))
+                .padding(Padding::horizontal(1)),
+        );
     frame.render_widget(header_box, rows[0]);
 
     // 2. Middle Split: Left = Steps History + Files, Right = Readable Agent Report / Live Output
