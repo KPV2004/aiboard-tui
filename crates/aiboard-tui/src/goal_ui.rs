@@ -523,6 +523,22 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
                 .bg(ACCENT_RED)
                 .add_modifier(Modifier::BOLD),
         ));
+    } else if view.goal.status == GoalStatus::AwaitingClarification {
+        actions.push(Span::styled(
+            " [Enter] Answer Question ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_AMBER)
+                .add_modifier(Modifier::BOLD),
+        ));
+        actions.push(Span::raw("  "));
+        actions.push(Span::styled(
+            " [x] Cancel ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_RED)
+                .add_modifier(Modifier::BOLD),
+        ));
     } else if view.goal.status == GoalStatus::VerifiedComplete {
         actions.push(Span::styled(
             " [Esc] Done — Close ",

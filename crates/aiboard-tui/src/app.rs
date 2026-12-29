@@ -3353,6 +3353,38 @@ impl App {
                     self.status_message = "Pause requested for active Goal RSI loop...".to_string();
                 }
             }
+            KeyCode::Enter if pinned.status == GoalStatus::AwaitingClarification => {
+                self.pinned_goal_decision = None;
+                if let Some(idx) = self.pending_questions.iter().position(|q| {
+                    matches!(
+                        &q.prompt.kind,
+                        AskUserKind::SelectModelForGoal { goal_id, .. }
+                            | AskUserKind::ClarifyGoal { goal_id }
+                            | AskUserKind::RecoverGoal { goal_id, .. }
+                            if goal_id == &pinned.goal_id
+                    )
+                }) && let Some(queued) = self.pending_questions.remove(idx)
+                {
+                    self.present_question(queued, idx);
+                    return;
+                }
+                let goal = self.goals.iter().find(|g| g.id == pinned.goal_id).cloned();
+                let question = goal
+                    .as_ref()
+                    .and_then(|g| g.stop_reason.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Provide guidance or answer to resume this Goal:".into());
+                let prompt = AskUserPrompt {
+                    title: " Answer Goal Question ".to_string(),
+                    question,
+                    options: Vec::new(),
+                    kind: AskUserKind::ClarifyGoal {
+                        goal_id: pinned.goal_id,
+                    },
+                };
+                let queued = self.pin_question(prompt);
+                self.present_question(queued, 0);
+            }
             KeyCode::Char('a') => {
                 if !pinned.status.can_approve() {
                     self.status_message = format!(
