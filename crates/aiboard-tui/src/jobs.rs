@@ -173,9 +173,21 @@ impl ChatJobManager {
                 agent: "terminal".to_string(),
                 model: String::new(),
                 role: "terminal".to_string(),
-                command: AgentCommandSpec {
-                    program: "sh".to_string(),
-                    args: vec!["-c".to_string(), command],
+                command: {
+                    #[cfg(windows)]
+                    {
+                        AgentCommandSpec {
+                            program: "cmd".to_string(),
+                            args: vec!["/C".to_string(), command],
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        AgentCommandSpec {
+                            program: "sh".to_string(),
+                            args: vec!["-c".to_string(), command],
+                        }
+                    }
                 },
                 cwd,
                 timeout: Duration::ZERO,

@@ -1,4 +1,6 @@
+mod chat_threads;
 pub mod goals;
+pub use chat_threads::ChatThread;
 pub use goals::{GoalAuditInput, GoalTransitionRequest};
 
 use std::fs;
@@ -185,6 +187,13 @@ pub enum DbError {
     ParseEnum(#[from] ParseEnumError),
     #[error("invalid timestamp in database: {0}")]
     ParseTimestamp(#[from] chrono::ParseError),
+    #[error("chat thread title cannot be empty")]
+    EmptyChatThreadTitle,
+    #[error("chat thread {thread_id} is unavailable in project {project_id}")]
+    UnknownChatThread {
+        project_id: String,
+        thread_id: String,
+    },
 }
 
 pub struct Database {
@@ -254,6 +263,7 @@ impl Database {
             "ALTER TABLE runs ADD COLUMN model TEXT NOT NULL DEFAULT ''",
         )?;
         self.init_goal_migrations()?;
+        self.init_chat_thread_migrations()?;
         Ok(())
     }
 
@@ -394,6 +404,20 @@ impl Database {
         Ok(changed == 1)
     }
 
+    pub fn approve_review_run(&self, task_id: &str, run_id: &str) -> Result<bool, DbError> {
+        let changed = self.conn.execute(
+            "UPDATE tasks SET status = 'done', updated_at = ?1
+             WHERE id = ?2 AND kind = 'task' AND status = 'review'
+               AND EXISTS (
+                   SELECT 1 FROM runs WHERE id = ?3 AND status = 'passed'
+                     AND id = (SELECT id FROM runs WHERE task_id = ?2
+                               ORDER BY attempt DESC, rowid DESC LIMIT 1)
+               )",
+            params![Utc::now().to_rfc3339(), task_id, run_id],
+        )?;
+        Ok(changed == 1)
+    }
+
     pub fn update_task_text(
         &self,
         id: &str,
@@ -496,7 +520,7 @@ impl Database {
             "SELECT id, task_id, agent, model, role, attempt, status, first_pass, exit_code,
                     duration_ms, tokens_in, tokens_out, cost_usd, harness_version,
                     log_excerpt, started_at, finished_at
-             FROM runs WHERE task_id = ?1 ORDER BY attempt ASC",
+             FROM runs WHERE task_id = ?1 ORDER BY attempt ASC, rowid ASC",
         )?;
         let rows = stmt.query_map(params![task_id], row_to_run)?;
         let mut out = Vec::new();
@@ -1017,20 +1041,7 @@ impl Database {
         role: ChatRole,
         content: &str,
     ) -> Result<ChatMessage, DbError> {
-        let now = Utc::now();
-        self.conn.execute(
-            "INSERT INTO chat_messages (project_id, role, content, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![project_id, role.as_str(), content, now.to_rfc3339()],
-        )?;
-        let id = self.conn.last_insert_rowid();
-        Ok(ChatMessage {
-            id,
-            project_id: project_id.to_string(),
-            role,
-            content: content.to_string(),
-            created_at: now,
-        })
+        self.insert_chat_message_for_thread(project_id, None, role, content)
     }
 
     pub fn list_chat_messages_for_project(
@@ -1038,24 +1049,7 @@ impl Database {
         project_id: &str,
         limit: usize,
     ) -> Result<Vec<ChatMessage>, DbError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, role, content, created_at
-             FROM (
-                SELECT id, project_id, role, content, created_at
-                FROM chat_messages
-                WHERE project_id = ?1
-                ORDER BY id DESC
-                LIMIT ?2
-             )
-             ORDER BY id ASC",
-        )?;
-        let limit_i64 = i64::try_from(limit).unwrap_or(100);
-        let rows = stmt.query_map(params![project_id, limit_i64], row_to_chat_message)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row??);
-        }
-        Ok(out)
+        self.list_chat_messages_for_thread(project_id, None, limit)
     }
 
     pub fn metrics_summary(&self) -> Result<RsiMetricsSummary, DbError> {

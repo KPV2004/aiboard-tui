@@ -11,23 +11,27 @@ pub enum ClipboardPayload {
     Empty,
 }
 
-/// Inspects the OS clipboard (macOS: Finder file URL -> PNG/TIFF image -> plain text path/text).
+/// Inspects the OS clipboard (macOS: Finder file URL -> PNG/TIFF image -> plain text;
+/// Linux/Windows: plain text / file path fallback).
 /// Saved clipboard images are written under `<project_root>/.aiboard/attachments/`.
 pub fn read_clipboard(project_root: &Path) -> Result<ClipboardPayload, String> {
-    // 1. Check if clipboard holds a copied Finder file (`«class furl»`)
-    if let Some(file_path) = try_read_macos_finder_file()
-        && resolve_attachment_path(project_root, &file_path).is_some()
+    #[cfg(target_os = "macos")]
     {
-        return Ok(ClipboardPayload::Files(vec![file_path]));
+        // 1. Check if clipboard holds a copied Finder file (`«class furl»`)
+        if let Some(file_path) = try_read_macos_finder_file()
+            && resolve_attachment_path(project_root, &file_path).is_some()
+        {
+            return Ok(ClipboardPayload::Files(vec![file_path]));
+        }
+
+        // 2. Check if clipboard holds an image (PNG or TIFF) and save it as a `.png` attachment
+        if let Some(saved_rel) = try_save_macos_clipboard_image(project_root)? {
+            return Ok(ClipboardPayload::Files(vec![saved_rel]));
+        }
     }
 
-    // 2. Check if clipboard holds an image (PNG or TIFF) and save it as a `.png` attachment
-    if let Some(saved_rel) = try_save_macos_clipboard_image(project_root)? {
-        return Ok(ClipboardPayload::Files(vec![saved_rel]));
-    }
-
-    // 3. Fall back to plain text (`pbpaste`), detecting if the pasted text is a file path
-    if let Some(text) = try_read_macos_text() {
+    // 3. Fall back to plain text clipboard, detecting if the pasted text is a file path
+    if let Some(text) = try_read_os_text() {
         let paths = extract_existing_paths(project_root, &text);
         if !paths.is_empty() {
             return Ok(ClipboardPayload::Files(paths));
@@ -79,6 +83,7 @@ fn unescape_shell_path(raw: &str) -> String {
     s.replace("\\ ", " ")
 }
 
+#[cfg(target_os = "macos")]
 fn try_read_macos_finder_file() -> Option<String> {
     let out = Command::new("osascript")
         .args(["-e", "POSIX path of (the clipboard as «class furl»)"])
@@ -92,6 +97,7 @@ fn try_read_macos_finder_file() -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
+#[cfg(target_os = "macos")]
 fn try_save_macos_clipboard_image(project_root: &Path) -> Result<Option<String>, String> {
     let info_out = Command::new("osascript")
         .args(["-e", "clipboard info"])
@@ -168,13 +174,49 @@ fn try_save_macos_clipboard_image(project_root: &Path) -> Result<Option<String>,
     Ok(Some(format!(".aiboard/attachments/{base_name}.png")))
 }
 
-fn try_read_macos_text() -> Option<String> {
-    let out = Command::new("pbpaste").stdin(Stdio::null()).output().ok()?;
-    if !out.status.success() {
-        return None;
+fn try_read_os_text() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("pbpaste").stdin(Stdio::null()).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        (!text.is_empty()).then_some(text)
     }
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    (!text.is_empty()).then_some(text)
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Clipboard"])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(&['\r', '\n'][..])
+            .to_string();
+        (!text.is_empty()).then_some(text)
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        for (prog, args) in [
+            ("wl-paste", &["--no-newline"][..]),
+            ("xclip", &["-selection", "clipboard", "-o"][..]),
+            ("xsel", &["--clipboard", "--output"][..]),
+        ] {
+            if let Ok(out) = Command::new(prog).args(args).stdin(Stdio::null()).output()
+                && out.status.success()
+            {
+                let text = String::from_utf8_lossy(&out.stdout).to_string();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]

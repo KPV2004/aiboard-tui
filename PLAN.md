@@ -13,3 +13,10 @@ Spec: `SPEC.md` (status: proposed)
 | S7 | Short-term context | Persist task briefs, read bounded run tails, and route clarification to its source project | `aiboard-tui` | low | `cargo test --offline -p aiboard-tui` | [x] |
 | S8 | Chat composer | Multiline editing, cursor-following viewport, and focus hints | `aiboard-tui` | low | `cargo test --offline -p aiboard-tui` | [x] |
 | S9 | Context visibility | Hide internal context by default and expose raw output with a shortcut | `aiboard-tui` | low | `cargo test --offline -p aiboard-tui` | [x] |
+| S10 | Live run status | Show measured activity in Chat and Task Output | `aiboard-tui` | low | `cargo test --offline -p aiboard-tui` | [x] |
+| S11 | Inline output and Goal approval | Show task transcript in Board and open sign-off as a compact panel | `aiboard-tui` | low | `cargo test --offline -p aiboard-tui` | [x] |
+| S12 | AC13 / R1 | Task transcript attempt picker and approval scoped to latest eligible attempt | `aiboard-tui`, `aiboard-db` | medium | `cargo test --offline --workspace run_history` | [x] |
+| S13 | AC14 / R2 | Attention queue with source IDs, draft retention, and pinned approvals | `aiboard-tui` | medium | `cargo test --offline -p aiboard-tui attention_queue` | [x] |
+| S14 | AC15 / R3 | Additive Chat thread migration, picker, and asynchronous routing | `aiboard-db`, `aiboard-tui` | high | `cargo test --offline --workspace chat_threads` | [x] |
+| S15 | Chat Threads sidebar | Move the thread picker into Chat and preserve keyboard focus and drafts | `aiboard-tui` | low | `cargo test --offline -p aiboard-tui chat_threads_sidebar` | [x] |
+| S16 | Shared sidebar shortcuts | Align focus, list actions, and tab navigation in Board and Chat | `aiboard-tui` | low | `cargo test --offline -p aiboard-tui sidebar` | [x] |

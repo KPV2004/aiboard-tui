@@ -56,13 +56,36 @@ Add a safe, bounded **Goal-Driven RSI Mode** (inner-loop autonomous goal executi
 ### Context visibility
 
 - Chat and Task Output hide prompt context sections and protocol directives by default. Keep the assistant's answer, action summaries, and errors visible.
-- Press `v` while browsing Chat or viewing task output to see the raw content. Running Chat and tasks show progress. Open the raw view for incremental CLI output.
+- Press `v` while browsing Chat or viewing task output to see the raw content. Running Chat shows progress. Task Output streams readable lines with a live status and offers raw output on demand.
+
+### Live run status
+
+- Show elapsed time, waiting for first output, recent or quiet output, and pending cancellation for Task and Chat. Measure quiet time from the most recent received output, or from launch before the first output. Mark 30 seconds without output as quiet without inferring a stall.
+- Show a stopped status if a runner disconnects without sending its result. Keep raw output and cancellation controls accessible from the live viewer.
+
+### Inline task output and Goal approval
+
+- Stream readable task output inside Board. Enter focuses the transcript for scrolling and Esc returns to the cards. Keep injected context in the optional raw view.
+- Open Goal sign-off in a compact panel with the verification command and merge action. Use `v` for the full report and files. Keep the existing pinned approval checks.
 
 ### Chat composer
 
 - Preserve newline keys and multiline clipboard text while composing. Enter sends.
 - Up, Down, Home, and End navigate the draft. Keep the caret visible when the draft grows beyond the composer viewport.
 - Tab or Esc returns focus to the transcript and keeps the draft. Show composer shortcuts while typing.
+
+### Run History, Attention, and Chat Threads
+
+- [x] AC13 — Run History. Open a compact attempt picker from the Board transcript. Show attempt number, status, agent/model, and duration. Opening an older attempt changes the displayed log for the pinned task only. A missing log uses its own stored excerpt. Approval from the transcript requires the latest successful attempt and a regular task still in Review. Recheck the attempt and task state at approval time.
+- [x] AC14 — Attention queue. Queue outstanding Task, Chat, and Goal questions and existing confirmation requests in arrival order. Show their project and source. Open actionable Review cards and Goal sign-offs from the same view using their existing approval paths. Preserve the active draft and keep queued items dismissible. Route an answer by the item's original IDs, and recheck current state for confirmations and approvals before acting. Keep pending prompts in memory for the first slice.
+- [x] AC15 — Chat Threads. Create and switch named threads within each project. Preserve all existing messages in that project's Main thread through an additive SQLite migration. Keep named thread history after restart and scope transcript, context, attachments, drafts, clarification, and asynchronous completion to the originating project and thread. The Task Brief remains the handoff to a card, with no implicit context from another thread.
+
+R1 uses the existing completed run records rather than starting a second run ledger. R2 uses a queue because the current UI has a single pending prompt slot. R3 uses an additive thread table and a nullable thread reference so existing messages stay in Main and existing project-only callers can retain their Main behavior. See `RESEARCH.tsv` for the hypotheses and checks.
+
+### Chat Threads sidebar
+
+- Show the current project's Threads alongside the Chat transcript. Keep each thread's draft and distinguish the open thread from the keyboard selection.
+- In Board and Chat, use `s` to toggle sidebar focus and reopen a hidden sidebar, and `b` to collapse or restore it. From a focused sidebar, use arrows or `j`/`k` to select, Enter to open, `n` to create an item, and Esc or Right to return to the main pane. Tab switching works from either sidebar. Keep `P` for projects and `T` for Threads as shortcuts.
 
 ## Non-Goals
 

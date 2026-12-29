@@ -39,6 +39,15 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
     draw_footer(frame, app, chunks[2]);
 
     match app.input_mode {
+        InputMode::RunHistory => draw_run_history(frame, app),
+        InputMode::Attention => draw_attention(frame, app),
+        InputMode::NewChatThread => draw_text_input_modal(
+            frame,
+            app,
+            " New Chat Thread ",
+            "Enter create · Esc back",
+            ACCENT_CYAN,
+        ),
         InputMode::NewTaskTitle => draw_text_input_modal(
             frame,
             app,
@@ -71,7 +80,6 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             "Confirm or edit directory path · Enter to create · Esc to cancel",
             ACCENT_GREEN,
         ),
-        InputMode::ViewOutput | InputMode::ViewLiveOutput => draw_output_viewer_modal(frame, app),
         InputMode::Help => draw_help_modal(frame),
         InputMode::AskUserChoice => draw_ask_user_modal(frame, app),
         InputMode::AskUserOtherInput => draw_text_input_modal(
@@ -137,7 +145,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             ACCENT_MAGENTA,
         ),
         InputMode::GoalDecision => {
-            if let (Some(pinned), Some(goal)) = (&app.pinned_goal_decision, app.active_goal()) {
+            if let (Some(pinned), Some(goal)) = (&app.pinned_goal_decision, app.inspector_goal()) {
+                if pinned.status.can_approve()
+                    && (!app.show_goal_details || !goal_approval_is_current(goal, pinned))
+                {
+                    draw_compact_goal_approval(frame, goal, pinned);
+                    return;
+                }
                 let area = centered_rect(90, 86, frame.area());
                 let elapsed = app.goal_elapsed_label();
                 let view = crate::goal_ui::GoalInspectorView {
@@ -156,7 +170,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
                 crate::goal_ui::draw_goal_inspector_modal(frame, &view, area);
             }
         }
-        InputMode::Normal | InputMode::ChatInput => {}
+        InputMode::Normal
+        | InputMode::ChatInput
+        | InputMode::ChatThreads
+        | InputMode::ViewOutput
+        | InputMode::ViewLiveOutput => {}
     }
 }
 
@@ -166,11 +184,6 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .active_project()
         .map(|p| p.name.as_str())
         .unwrap_or("default");
-    let harness_tag = app
-        .active_harness
-        .as_ref()
-        .map(|h| h.version_tag.as_str())
-        .unwrap_or("none");
 
     let border_color = if quarantined {
         BORDER_DANGER
@@ -180,7 +193,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     let mut spans = vec![
         Span::styled(
-            " ◆ AI BOARD ",
+            " ◆ PILOTBOARD ",
             Style::default()
                 .fg(SURFACE_MODAL)
                 .bg(ACCENT_PRIMARY)
@@ -193,11 +206,6 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Style::default()
                 .fg(TEXT_PRIMARY)
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            format!("harness {harness_tag}"),
-            Style::default().fg(ACCENT_CYAN),
         ),
     ];
 
@@ -254,16 +262,21 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(header, area);
 }
 
+fn split_workspace_sidebar(area: Rect) -> [Rect; 2] {
+    Layout::horizontal([
+        Constraint::Length(24.min(area.width / 3)),
+        Constraint::Min(0),
+    ])
+    .areas(area)
+}
+
 fn draw_board_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let board_area = if app.sidebar_collapsed {
         area
     } else {
-        let main_split = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(24), Constraint::Min(48)])
-            .split(area);
-        draw_projects_sidebar(frame, app, main_split[0]);
-        main_split[1]
+        let [sidebar, board] = split_workspace_sidebar(area);
+        draw_projects_sidebar(frame, app, sidebar);
+        board
     };
 
     let board_area = if let Some(goal) = app.active_goal() {
@@ -285,6 +298,14 @@ fn draw_board_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     } else {
         board_area
     };
+
+    if matches!(
+        app.input_mode,
+        InputMode::ViewOutput | InputMode::RunHistory | InputMode::ViewLiveOutput
+    ) {
+        draw_task_transcript(frame, app, board_area);
+        return;
+    }
 
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -417,12 +438,7 @@ fn draw_board_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         frame.render_widget(list, cols[idx]);
     }
 
-    if !matches!(
-        app.input_mode,
-        InputMode::ViewOutput | InputMode::ViewLiveOutput
-    ) {
-        draw_output_preview(frame, app, vertical[1]);
-    }
+    draw_output_preview(frame, app, vertical[1]);
 }
 
 /// Estimates total visual rows after wrapping `lines` into `width` terminal columns.
@@ -439,19 +455,12 @@ fn visual_line_count(lines: &[Line<'_>], width: usize) -> usize {
 
 fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let show_live = app.is_selected_task_running();
-    let raw_output = if show_live {
-        ""
-    } else {
-        app.active_output_text()
-    };
+    let raw_output = app.active_output_text();
     let detail_text = if !raw_output.is_empty() {
         Cow::Borrowed(raw_output)
     } else if show_live {
         Cow::Owned(format!(
-            "{} {}  {}\n{}  (press `x` to cancel)",
-            app.spinner_frame(),
-            app.pulse_bar(),
-            app.elapsed_label(),
+            "{}\nEnter view live log · x stop",
             app.task_activity_label()
         ))
     } else if let Some(task) = app.selected_task() {
@@ -486,31 +495,30 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
         )
     };
 
-    let inner_width = usize::from(area.width.saturating_sub(4)).max(1);
+    let output_is_error = !show_live && !raw_output.is_empty() && is_error_text(raw_output);
+    let gutter = if output_is_error { 6 } else { 4 };
+    let inner_width = usize::from(area.width.saturating_sub(gutter)).max(1);
     let mut layout = app.output_layout.borrow_mut();
-    let rendered_lines = layout.rows(&detail_text, inner_width, !raw_output.is_empty());
+    let empty_context = crate::markdown::OutputContext::default();
+    let prefix = app.active_output_context().unwrap_or(&empty_context);
+    let rendered_lines = layout.rows(&detail_text, inner_width, !raw_output.is_empty(), prefix);
     let line_count = rendered_lines.len();
     let inner_height = usize::from(area.height.saturating_sub(2)).max(1);
     let auto_scroll = line_count.saturating_sub(inner_height);
 
-    let output_is_error = !show_live && !raw_output.is_empty() && is_error_text(raw_output);
     let (title_line, border_color) = if show_live {
         (
             Line::from(vec![
                 Span::styled(
-                    format!(" {} LIVE ", app.spinner_frame()),
+                    " TASK RUNNING ",
                     Style::default()
                         .fg(SURFACE_MODAL)
                         .bg(BORDER_LIVE)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!(" {} · {} lines ", app.elapsed_label(), line_count),
+                    format!(" · {} elapsed ", app.elapsed_label()),
                     Style::default().fg(BORDER_LIVE),
-                ),
-                Span::styled(
-                    " (Enter/o expand · x cancel) ",
-                    Style::default().fg(TEXT_MUTED),
                 ),
             ]),
             BORDER_LIVE,
@@ -526,7 +534,7 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!(" · {line_count} lines · Enter/o Full View "),
+                    format!(" · {line_count} lines · Enter/o read log "),
                     Style::default().fg(ACCENT_RED),
                 ),
             ]),
@@ -542,7 +550,7 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("· {line_count} lines · Enter/o Full View "),
+                    format!("· {line_count} lines · Enter/o read log "),
                     Style::default().fg(TEXT_MUTED),
                 ),
             ]),
@@ -550,22 +558,25 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
         )
     };
 
-    let preview_lines = if output_is_error {
-        render_error_block(&detail_text)
-    } else {
-        rendered_lines[auto_scroll..].to_vec()
-    };
-    let output = Paragraph::new(preview_lines)
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(border_color))
-                .style(Style::default().fg(TEXT_PRIMARY))
-                .padding(Padding::horizontal(1))
-                .title(title_line),
-        );
+    let mut preview_lines = rendered_lines[auto_scroll..].to_vec();
+    if output_is_error {
+        let error_style = Style::default().fg(ACCENT_RED);
+        for line in &mut preview_lines {
+            line.style = error_style;
+            line.spans.insert(0, Span::styled("┃ ", error_style));
+        }
+    }
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().fg(TEXT_PRIMARY))
+        .padding(Padding::horizontal(1))
+        .title(title_line);
+    if show_live {
+        block = block.title_bottom(format!(" {} · Enter read log ", app.task_activity_label()));
+    }
+    let output = Paragraph::new(preview_lines).block(block);
     frame.render_widget(output, area);
 }
 
@@ -1270,6 +1281,13 @@ fn draw_memory_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let area = if app.chat_sidebar_collapsed {
+        area
+    } else {
+        let [sidebar, chat] = split_workspace_sidebar(area);
+        draw_chat_threads(frame, app, sidebar);
+        chat
+    };
     let typing = app.input_mode == InputMode::ChatInput;
     let (input_text, input_style) = if typing {
         if app.input_select_all {
@@ -1373,48 +1391,46 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
 
     if app.is_active_project_chat_running() {
-        let elapsed = app.chat_elapsed_label();
-        let activity = app.chat_activity_label();
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!(
-                    " {} AI CONTROL ({}) · {elapsed} ",
-                    app.spinner_frame(),
-                    app.chat_agent
-                ),
-                Style::default()
-                    .fg(SURFACE_MODAL)
-                    .bg(BORDER_LIVE)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(app.pulse_bar(), Style::default().fg(ACCENT_CYAN)),
-            Span::raw(" "),
-            Span::styled(activity.clone(), Style::default().fg(ACCENT_CYAN)),
-        ]));
-        if !app.show_raw_chat || app.chat_streaming.is_empty() {
-            lines.push(Line::from(vec![
-                Span::styled("┃ ", Style::default().fg(BORDER_LIVE)),
-                Span::styled(
-                    format!("{} {activity}", app.spinner_frame()),
-                    Style::default().fg(TEXT_PRIMARY),
-                ),
-            ]));
-            lines.push(Line::from(vec![
-                Span::styled("┃ ", Style::default().fg(TEXT_MUTED)),
-                Span::styled(
-                    "x cancel · Esc leaves typing · v raw output",
-                    Style::default().fg(TEXT_MUTED),
-                ),
-            ]));
-        } else {
-            lines.extend(render_markdown(&app.chat_streaming, inner_width));
+        lines.push(Line::from(Span::styled(
+            format!(" CHAT RUNNING · {} elapsed ", app.chat_elapsed_label()),
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(BORDER_LIVE)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            app.chat_activity_label(),
+            Style::default().fg(TEXT_PRIMARY),
+        )));
+        if !app.chat_streaming.is_empty() {
+            if app.show_raw_chat {
+                lines.extend(render_markdown(&app.chat_streaming, inner_width));
+            } else {
+                let visible = visible_agent_output(&app.chat_streaming);
+                if !visible.trim().is_empty() {
+                    lines.extend(render_markdown(&visible, inner_width));
+                }
+            }
         }
+        let hint = if typing {
+            "Esc for live controls"
+        } else if app.jobs_monitor_focused {
+            "h for Chat controls"
+        } else if app.show_raw_chat {
+            "v clean view · x stop"
+        } else {
+            "v raw log · x stop"
+        };
+        lines.push(Line::from(Span::styled(
+            hint,
+            Style::default().fg(TEXT_MUTED),
+        )));
     }
 
     let total_visual = visual_line_count(&lines, inner_width);
     let inner_height = usize::from(transcript_area.height.saturating_sub(2)).max(1);
     let max_scroll = u16::try_from(total_visual.saturating_sub(inner_height)).unwrap_or(u16::MAX);
+    app.chat_max_scroll.set(max_scroll);
     let scroll_y = match app.chat_scroll {
         Some(offset) => offset.min(max_scroll),
         None => max_scroll,
@@ -1439,15 +1455,24 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     } else {
         "j/k scroll"
     };
+    let mut transcript_block = theme::panel_block(
+        format!(
+            " Project Control Chat · {} · {chat_agent_label}{jobs_badge} · {scroll_hint} ",
+            app.chat_thread_title()
+        ),
+        !matches!(
+            app.input_mode,
+            InputMode::ChatInput | InputMode::ChatThreads | InputMode::NewChatThread
+        ) && !app.jobs_monitor_focused,
+    );
+    if app.show_raw_chat && app.is_active_project_chat_running() {
+        transcript_block =
+            transcript_block.title_bottom(format!(" {} ", app.chat_activity_label()));
+    }
     let transcript = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .scroll((scroll_y, 0))
-        .block(theme::panel_block(
-            format!(
-                " Project Control Chat · Agent: {chat_agent_label}{jobs_badge} · {scroll_hint} "
-            ),
-            app.input_mode != InputMode::ChatInput && !app.jobs_monitor_focused,
-        ));
+        .block(transcript_block);
     frame.render_widget(transcript, transcript_area);
 
     if let Some(m_area) = monitor_area {
@@ -1653,24 +1678,17 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Span::raw(" "),
             Span::styled(app.status_message.as_str(), Style::default().fg(ACCENT_RED)),
         ])
-    } else if app.is_running() || app.is_chat_running() {
-        let (elapsed, activity) = if app.is_chat_running() {
-            (app.chat_elapsed_label(), app.chat_activity_label())
-        } else {
-            (app.elapsed_label(), app.task_activity_label())
-        };
+    } else if (app.is_running() || app.is_chat_running()) && !is_error_status(&app.status_message) {
+        let (label, elapsed, activity) =
+            if app.is_running() && app.active_tab != ActiveTab::Chat || !app.is_chat_running() {
+                ("Task", app.elapsed_label(), app.task_activity_label())
+            } else {
+                ("Chat", app.chat_elapsed_label(), app.chat_activity_label())
+            };
         Line::from(vec![
             Span::styled(
-                format!(" {} {} ", app.spinner_frame(), app.pulse_bar()),
-                Style::default()
-                    .fg(BORDER_LIVE)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{elapsed} · "),
-                Style::default()
-                    .fg(ACCENT_CYAN)
-                    .add_modifier(Modifier::BOLD),
+                format!(" {label} · {elapsed} elapsed · "),
+                Style::default().fg(ACCENT_CYAN),
             ),
             Span::styled(activity, Style::default().fg(TEXT_PRIMARY)),
         ])
@@ -1701,12 +1719,12 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     let hints: &[(&str, &str)] = match app.active_tab {
         ActiveTab::Board if app.board_focus == BoardFocus::Sidebar => &[
-            ("j/k", "Select Project"),
-            ("Enter", "Switch"),
-            ("P", "New Project"),
-            ("s", "Back to Board"),
-            ("?", "Help"),
-            ("q", "Quit"),
+            ("↑↓/jk", "Select"),
+            ("Enter", "Open"),
+            ("n", "New project"),
+            ("s/Esc/→", "Board"),
+            ("b", "Hide sidebar"),
+            ("Tab", "Tabs"),
         ],
         ActiveTab::Board if app.can_approve_task() => &[
             ("a", "Approve → Done"),
@@ -1725,7 +1743,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ("G", "Goal"),
             ("c", "Chat"),
             ("A/m/S/f", "Agent/Model/Skill/File"),
-            ("b", "Sidebar"),
+            ("s/b", "Sidebar"),
             ("?", "Help"),
         ],
         ActiveTab::Proposals => &[
@@ -1744,8 +1762,17 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ("Shift+Enter/Ctrl+J", "New line"),
             ("Tab/Esc", "Keep draft"),
         ],
+        ActiveTab::Chat if app.input_mode == InputMode::ChatThreads => &[
+            ("↑↓/jk", "Select"),
+            ("Enter", "Open"),
+            ("n", "New thread"),
+            ("s/Esc/→", "Transcript"),
+            ("b", "Hide sidebar"),
+            ("Tab", "Tabs"),
+        ],
         ActiveTab::Chat => &[
             ("i/Enter", "Type"),
+            ("s/b", "Sidebar"),
             (
                 "v",
                 if app.show_raw_chat {
@@ -1782,6 +1809,20 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     };
 
     let mut hint_spans = vec![Span::raw(" ")];
+    let count = app.attention_question_count();
+    if count > 0 {
+        hint_spans.push(Span::styled(
+            format!("[Ctrl+G] Attention {count} · "),
+            Style::default().fg(ACCENT_AMBER),
+        ));
+    } else if matches!(app.active_tab, ActiveTab::Board | ActiveTab::Chat)
+        && app.input_mode == InputMode::Normal
+    {
+        hint_spans.push(Span::styled(
+            "[!] Attention · ",
+            Style::default().fg(TEXT_MUTED),
+        ));
+    }
     for (idx, (key, desc)) in hints.iter().enumerate() {
         if idx > 0 {
             hint_spans.push(Span::styled(" · ", Style::default().fg(TEXT_MUTED)));
@@ -2016,7 +2057,10 @@ fn draw_ask_user_modal(frame: &mut Frame<'_>, app: &App) {
     let area = centered_rect(68, 62, frame.area());
     frame.render_widget(Clear, area);
 
-    let outer = theme::modal_block(prompt.title.clone(), ACCENT_AMBER);
+    let mut outer = theme::modal_block(prompt.title.clone(), ACCENT_AMBER);
+    if let Some(source) = app.active_question_source() {
+        outer = outer.title_bottom(format!(" {source} "));
+    }
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
@@ -2098,69 +2142,262 @@ fn draw_memory_detail_modal(frame: &mut Frame<'_>, app: &App) {
     frame.render_widget(viewer, area);
 }
 
-fn draw_output_viewer_modal(frame: &mut Frame<'_>, app: &App) {
-    let area = centered_rect(92, 88, frame.area());
-    frame.render_widget(Clear, area);
+fn draw_chat_threads(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let focused = matches!(
+        app.input_mode,
+        InputMode::ChatThreads | InputMode::NewChatThread
+    );
+    let active = app
+        .chat_threads
+        .iter()
+        .position(|thread| app.active_chat_thread.as_deref() == Some(thread.id.as_str()))
+        .map_or(0, |index| index + 1);
+    let cursor = if focused {
+        app.chat_thread_index
+    } else {
+        active
+    };
+    let block = theme::panel_block(" Threads (s/T) ", focused).padding(Padding::horizontal(1));
+    let rows = usize::from(block.inner(area).height);
+    let start = (cursor + 1).saturating_sub(rows);
+    let end = (start + rows).min(app.chat_threads.len() + 1);
+    let lines: Vec<Line<'_>> = (start..end)
+        .map(|index| {
+            let title = if index == 0 {
+                "Main"
+            } else {
+                app.chat_threads[index - 1].title.as_str()
+            };
+            let marker = if focused && index == cursor {
+                "›"
+            } else if index == active {
+                "●"
+            } else {
+                " "
+            };
+            let style = if focused && index == cursor {
+                Style::default().fg(ACCENT_CYAN).bg(SURFACE_CARD_ACTIVE)
+            } else if index == active {
+                Style::default()
+                    .fg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT_PRIMARY)
+            };
+            Line::styled(format!("{marker} {title}"), style)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
 
+fn draw_attention(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(80, 52, frame.area());
+    frame.render_widget(Clear, area);
+    let block = theme::modal_block(" Needs Attention ", ACCENT_AMBER)
+        .title_bottom(" ↑↓ select · Enter open · d dismiss question · Esc back ");
+    let rows = usize::from(block.inner(area).height).max(1);
+    let start = (app.attention_index + 1).saturating_sub(rows);
+    let end = (start + rows).min(app.attention_entries.len());
+    let mut lines: Vec<Line<'_>> = (start..end)
+        .map(|i| {
+            let entry = &app.attention_entries[i];
+            Line::styled(
+                format!(
+                    "{} {}",
+                    if i == app.attention_index { "›" } else { " " },
+                    entry.label
+                ),
+                Style::default().fg(if i == app.attention_index {
+                    ACCENT_AMBER
+                } else {
+                    TEXT_PRIMARY
+                }),
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(Line::from("No pending questions or approvals"));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_run_history(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(75, 50, frame.area());
+    frame.render_widget(Clear, area);
+    let block = theme::modal_block(" Run History ", ACCENT_CYAN)
+        .title_bottom(" ↑↓ select · Enter view · Esc back ");
+    let window = usize::from(block.inner(area).height).max(1);
+    let start = (app.run_history_index + 1).saturating_sub(window);
+    let end = (start + window).min(app.run_history.len());
+    let mut lines: Vec<Line<'_>> = (start..end)
+        .map(|index| {
+            let run = &app.run_history[index];
+            let line = format!(
+                "{} #{} · {} · {}{} · {:.1}s",
+                if index == app.run_history_index {
+                    "›"
+                } else {
+                    " "
+                },
+                run.attempt,
+                run.status.as_str(),
+                run.agent,
+                if run.model.is_empty() {
+                    String::new()
+                } else {
+                    format!("/{}", run.model)
+                },
+                run.duration_ms as f64 / 1000.0
+            );
+            Line::styled(
+                line,
+                Style::default().fg(if index == app.run_history_index {
+                    ACCENT_CYAN
+                } else {
+                    TEXT_PRIMARY
+                }),
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(Line::from("No completed attempts"));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_task_transcript(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let [heading, body, controls] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
     let show_live = app.input_mode == InputMode::ViewLiveOutput && app.is_running();
     let log = app.active_output_text();
-    let text = if show_live && (!app.show_raw_output || log.is_empty()) {
-        Cow::Owned(format!(
-            "{} · {}\nPress v to switch output view.",
-            app.elapsed_label(),
-            app.task_activity_label()
-        ))
-    } else if log.is_empty() {
-        Cow::Borrowed(
-            "(No output recorded for this task yet. Press `r` on the Board to run the agent.)",
-        )
+    let text = if log.is_empty() {
+        if show_live {
+            "Waiting for task output"
+        } else {
+            "No output recorded for this task"
+        }
     } else {
-        Cow::Borrowed(log)
+        log
     };
-    let is_err = !show_live && !log.is_empty() && is_error_text(log);
-    let accent = if show_live {
-        BORDER_LIVE
-    } else if is_err {
-        BORDER_DANGER
-    } else {
-        ACCENT_CYAN
-    };
-    let block = theme::modal_block("", accent);
-    let inner = block.inner(area);
-    let inner_width = usize::from(inner.width).max(1);
-    let inner_height = usize::from(inner.height);
+    let heading_line = Line::from(vec![
+        Span::styled(
+            " Task Output ",
+            Style::default()
+                .fg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(app.output_view_task_title.as_str()),
+        Span::raw(
+            app.output_view_run
+                .as_ref()
+                .map_or_else(String::new, |run| {
+                    format!(" · #{} {}", run.attempt, run.status.as_str())
+                }),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(heading_line), heading);
+
     let mut layout = app.output_layout.borrow_mut();
-    let rows = layout.rows(&text, inner_width, !app.show_raw_output);
-    let total_lines = rows.len().max(1);
-    let last_scroll = rows.len().saturating_sub(inner_height.max(1));
+    let empty_context = crate::markdown::OutputContext::default();
+    let prefix = app.active_output_context().unwrap_or(&empty_context);
+    let rows = layout.rows(
+        text,
+        usize::from(body.width).max(1),
+        !app.show_raw_output,
+        prefix,
+    );
+    let visible_rows = usize::from(body.height);
+    let last_scroll = rows.len().saturating_sub(visible_rows.max(1));
     app.output_last_scroll.set(last_scroll);
     let scroll = if app.output_follow_tail {
         last_scroll
     } else {
         app.output_scroll.min(last_scroll)
     };
-    let current_line = scroll + 1;
+    let end = scroll.saturating_add(visible_rows).min(rows.len());
+    frame.render_widget(
+        Paragraph::new(rows[scroll..end].to_vec()).style(Style::default().fg(TEXT_PRIMARY)),
+        body,
+    );
 
     let view = if app.show_raw_output {
         "v clean"
     } else {
         "v raw"
     };
-    let title = if show_live {
+    let hints = if show_live {
         format!(
-            " {} Full Output Viewer · {view} · {current_line}/{total_lines} · Esc ",
-            app.spinner_frame()
+            " Esc back · {view} · x stop · {}",
+            app.task_activity_label()
         )
     } else if app.can_approve_task() {
-        format!(" Full Output Viewer · {view} · a Approve · {current_line}/{total_lines} ")
-    } else if is_err {
-        format!(" ✖ ERROR · Full Output Viewer · {view} · {current_line}/{total_lines} ")
+        format!(" Esc back · H History · a Approve · {view} ")
     } else {
-        format!(" Full Output Viewer · {view} · {current_line}/{total_lines} · Esc ")
+        format!(" Esc back · H History · {view} · ↑↓ scroll ")
     };
-    let end = scroll.saturating_add(inner_height).min(rows.len());
-    let viewer = Paragraph::new(rows[scroll..end].to_vec()).block(block.title(title));
-    frame.render_widget(viewer, area);
+    frame.render_widget(
+        Paragraph::new(hints).style(Style::default().fg(TEXT_MUTED)),
+        controls,
+    );
+}
+
+fn goal_approval_is_current(
+    goal: &aiboard_core::Goal,
+    pinned: &crate::goal_ui::PinnedGoalDecision,
+) -> bool {
+    goal.id == pinned.goal_id
+        && goal.state_version == pinned.state_version
+        && pinned.verified_tree_hash.is_some()
+        && goal.verified_tree_hash == pinned.verified_tree_hash
+        && goal.status.can_approve()
+}
+
+fn draw_compact_goal_approval(
+    frame: &mut Frame<'_>,
+    goal: &aiboard_core::Goal,
+    pinned: &crate::goal_ui::PinnedGoalDecision,
+) {
+    let screen = frame.area();
+    let width = screen.width.min(68);
+    let height = screen.height.min(9);
+    let area = Rect::new(
+        screen.x + screen.width.saturating_sub(width) / 2,
+        screen.y + screen.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+    let current = goal_approval_is_current(goal, pinned);
+    let (message, actions) = if current {
+        (
+            "Approve to merge the verified changes.",
+            " a Approve & merge · v Details · Esc close ",
+        )
+    } else {
+        (
+            "Goal changed. Close and reopen to review it.",
+            " Esc close ",
+        )
+    };
+    let lines = vec![
+        Line::styled(
+            pinned.title.as_str(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Line::from(format!("Check: {}", goal.verify_cmd)),
+        Line::from(message),
+    ];
+    let panel = theme::modal_block(" Approve Goal ", ACCENT_GREEN).title_bottom(actions);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(panel),
+        area,
+    );
 }
 
 fn draw_help_modal(frame: &mut Frame<'_>) {
@@ -2185,17 +2422,23 @@ fn draw_help_modal(frame: &mut Frame<'_>) {
             "Agent / Model / Skill / Attach File / Paste Image or File",
         ),
         ("r / x / Ctrl+C", "Run Agent CLI / Cancel active run"),
-        ("Enter / o", "Open Full-Screen Markdown Output Viewer"),
+        ("Enter / o", "Read task output in Board"),
         (
-            "b / s / P",
-            "Collapse Sidebar / Focus Sidebar / New Project",
+            "Tab / Shift+Tab",
+            "Next / Previous tab (also works from sidebars)",
         ),
+        (
+            "s / b",
+            "Focus Sidebar (Board & Chat) / Collapse or restore Sidebar",
+        ),
+        ("P / T", "New Project / Focus Chat Threads shortcut"),
         ("R", "Run RSI Retrospective Engine (detect >= 2 failures)"),
         (
             "e / a / d",
             "Proposals: Run Shadow A/B Eval / Approve / Reject",
         ),
         ("u", "One-key Harness Rollback to previous git version"),
+        ("! / Ctrl+G", "Open questions and pending approvals"),
         ("? / q", "Toggle Help / Quit"),
     ];
 
@@ -2388,6 +2631,135 @@ mod tests {
     }
 
     #[test]
+    fn chat_threads_sidebar_shows_transcript_and_preserves_thread_drafts() {
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let project_id = app.active_project_id.clone();
+        let thread = app
+            .db
+            .create_chat_thread(&project_id, "Research")
+            .expect("thread");
+        app.db
+            .insert_chat_message_for_thread(
+                &project_id,
+                Some(&thread.id),
+                ChatRole::Assistant,
+                "THREAD_REPLY",
+            )
+            .expect("thread reply");
+        app.db
+            .insert_chat_message(&project_id, ChatRole::Assistant, "MAIN_REPLY")
+            .expect("main reply");
+        app.reload().expect("reload");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_paste("Main draft");
+        app.handle_key(key(KeyCode::Esc));
+        let screen = render_to_string(&app, 80, 24);
+        assert!(
+            screen.contains("Threads")
+                && screen.contains("Research")
+                && screen.contains("MAIN_REPLY")
+        );
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(app.input_mode, InputMode::ChatThreads);
+        app.handle_key(key(KeyCode::Down));
+        assert!(render_to_string(&app, 80, 24).contains("MAIN_REPLY"));
+        app.handle_key(key(KeyCode::Enter));
+        let screen = render_to_string(&app, 80, 24);
+        assert!(screen.contains("THREAD_REPLY") && !screen.contains("MAIN_REPLY"));
+        app.handle_key(key(KeyCode::Char('b')));
+        assert!(!render_to_string(&app, 80, 24).contains("Threads (s/T)"));
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(app.input_mode, InputMode::ChatThreads);
+        app.handle_key(key(KeyCode::Up));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_buffer, "Main draft");
+    }
+
+    #[test]
+    fn sidebar_shortcuts_support_focus_creation_and_tab_switching() {
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let focus = key(KeyCode::Char('s'));
+        let hide = key(KeyCode::Char('b'));
+        let new_item = key(KeyCode::Char('n'));
+        let back = key(KeyCode::Right);
+
+        app.handle_key(hide);
+        app.handle_key(focus);
+        assert!(!app.sidebar_collapsed);
+        assert_eq!(app.board_focus, BoardFocus::Sidebar);
+        app.handle_key(new_item);
+        assert_eq!(app.input_mode, InputMode::NewProjectName);
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(back);
+        assert_eq!(app.board_focus, BoardFocus::Board);
+        app.handle_key(focus);
+        app.handle_key(key(KeyCode::Char('5')));
+        assert_eq!(app.active_tab, ActiveTab::Chat);
+
+        app.handle_key(focus);
+        app.handle_key(new_item);
+        assert_eq!(app.input_mode, InputMode::NewChatThread);
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(back);
+        assert_eq!(app.input_mode, InputMode::Normal);
+        app.handle_key(focus);
+        app.handle_key(hide);
+        assert!(app.chat_sidebar_collapsed);
+        app.handle_key(focus);
+        assert!(!app.chat_sidebar_collapsed);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.active_tab, ActiveTab::Board);
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.board_focus, BoardFocus::Board);
+    }
+
+    #[test]
+    fn goal_signoff_opens_compact_and_details_are_optional() {
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let mut goal = aiboard_core::Goal::new(
+            app.active_project_id.clone(),
+            "Ship improvements",
+            "Ship tested improvements",
+            "cargo test",
+            "codex",
+            "",
+        );
+        goal.status = aiboard_core::GoalStatus::AwaitingFinalSignOff;
+        goal.verified_tree_hash = Some("tree".into());
+        app.db.insert_goal(&goal).expect("goal");
+        app.reload().expect("reload");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('V')));
+        let compact = render_to_string(&app, 80, 24);
+        assert!(compact.contains("Approve Goal"));
+        assert!(compact.contains("cargo test"));
+        assert!(compact.contains("v Details"));
+        assert!(!compact.contains("Check History"));
+        app.handle_key(key(KeyCode::Char('v')));
+        assert!(render_to_string(&app, 120, 40).contains("Check History"));
+        app.handle_key(key(KeyCode::Char('v')));
+        assert!(render_to_string(&app, 120, 40).contains("Approve Goal"));
+        assert_eq!(
+            app.pinned_goal_decision.as_ref().expect("pinned").goal_id,
+            goal.id
+        );
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.input_mode, InputMode::Normal);
+    }
+
+    #[test]
     fn chat_and_task_output_hide_context_until_requested() {
         let tmp = TempDir::new().expect("tempdir");
         std::fs::write(tmp.path().join(".aiboard"), "").expect("marker");
@@ -2480,6 +2852,79 @@ mod tests {
         assert!(app.output_last_scroll.get() < narrow_end);
     }
 
+    fn fixture_run(task: &Task, attempt: u32, status: RunStatus, output: &str) -> RunRecord {
+        RunRecord {
+            id: new_id("run"),
+            task_id: task.id.clone(),
+            agent: "codex".into(),
+            model: "test-model".into(),
+            role: "implementer".into(),
+            attempt,
+            status,
+            first_pass: false,
+            exit_code: Some(if status == RunStatus::Passed { 0 } else { 1 }),
+            duration_ms: 1_500,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
+            harness_version: None,
+            log_excerpt: output.into(),
+            started_at: Utc::now(),
+            finished_at: Some(Utc::now()),
+        }
+    }
+
+    #[test]
+    fn run_history_selects_old_output_and_cannot_approve_it_or_a_stale_latest() {
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db = Database::open_in_memory().expect("db");
+        let mut task = Task::new("History", "", "codex", "implementer");
+        task.status = TaskStatus::Review;
+        db.insert_task(&task).expect("task");
+        db.insert_run(&fixture_run(&task, 1, RunStatus::Failed, "OLDER FAILURE"))
+            .expect("old run");
+        db.insert_run(&fixture_run(&task, 2, RunStatus::Passed, "LATEST PASS"))
+            .expect("new run");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        app.selected_col = 2;
+        app.refresh_selected_task_output();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.active_output_text(), "LATEST PASS");
+        app.handle_key(key(KeyCode::Char('H')));
+        let picker = render_to_string(&app, 80, 24);
+        assert!(picker.contains("test-model") && picker.contains("1.5s"));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.active_output_text(), "OLDER FAILURE");
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(
+            app.db
+                .get_task(&task.id)
+                .expect("read")
+                .expect("task")
+                .status,
+            TaskStatus::Review
+        );
+        app.handle_key(key(KeyCode::Char('H')));
+        app.handle_key(key(KeyCode::Up));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.active_output_text(), "LATEST PASS");
+        app.db
+            .insert_run(&fixture_run(&task, 3, RunStatus::Failed, "CONCURRENT RUN"))
+            .expect("newer run");
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(
+            app.db
+                .get_task(&task.id)
+                .expect("read")
+                .expect("task")
+                .status,
+            TaskStatus::Review
+        );
+    }
+
     #[test]
     fn review_approval_from_board_and_saved_output() {
         let tmp = TempDir::new().expect("tempdir");
@@ -2500,6 +2945,9 @@ mod tests {
         task = Task::new("Second", "", "codex", "implementer");
         task.status = TaskStatus::Review;
         app.db.insert_task(&task).expect("second");
+        app.db
+            .insert_run(&fixture_run(&task, 1, RunStatus::Passed, "passed"))
+            .expect("run");
         app.reload().expect("reload");
         app.selected_col = 2;
         assert!(render_to_string(&app, 80, 24).contains("Approve"));
@@ -2599,7 +3047,7 @@ mod tests {
 
         // Tab 1: Board at 100x28
         let board_view = render_to_string(&app, 100, 28);
-        assert!(board_view.contains("AI BOARD"));
+        assert!(board_view.contains("PILOTBOARD"));
         assert!(board_view.contains("Backlog"));
         assert!(board_view.contains("Build auth"));
 
@@ -2703,11 +3151,11 @@ mod tests {
         );
         assert!(app.tasks.is_empty());
 
-        // Open Full-Screen Output Viewer (`o`) and verify modal renders & closes cleanly
-        app.live_output = "line 1\nline 2\nline 3\n".to_string();
+        // Focus the inline task transcript and return to the Board.
+        app.selected_task_output = "line 1\nline 2\nline 3\n".to_string();
         app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
         let viewer_screen = render_to_string(&app, 100, 30);
-        assert!(viewer_screen.contains("Full Output Viewer"));
+        assert!(viewer_screen.contains("Task Output"));
         assert!(viewer_screen.contains("line 3"));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.input_mode, InputMode::Normal);
@@ -2872,7 +3320,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_pulse_and_activity_stage_animate_across_ticks() {
+    fn goal_pulse_animates_and_new_runs_wait_for_output() {
         let tmp = TempDir::new().expect("tempdir");
         let db = Database::open_in_memory().expect("db");
         let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
@@ -2885,10 +3333,12 @@ mod tests {
         app.chat_started = Some(std::time::Instant::now());
         assert!(
             app.chat_activity_label()
-                .contains("Loading project context")
+                .contains("Waiting for first output")
         );
-        app.chat_streaming = "Line 1\nLine 2\n".to_string();
-        assert!(app.chat_activity_label().contains("Streaming response"));
+        assert!(
+            app.task_activity_label()
+                .contains("Waiting for first output")
+        );
     }
 
     #[test]
@@ -2927,5 +3377,61 @@ mod tests {
         assert!(multiline_view.contains("First line"));
         assert!(multiline_view.contains("Second line"));
         assert!(multiline_view.contains("Third line"));
+    }
+
+    #[test]
+    fn chat_streams_live_text_and_scrolls_smoothly_with_keys_and_mouse() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        for i in 0..30 {
+            db.insert_chat_message(
+                aiboard_core::DEFAULT_PROJECT_ID,
+                ChatRole::Assistant,
+                &format!("Reply line {i}"),
+            )
+            .expect("msg");
+        }
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('5')));
+
+        // Streaming text appears live even in clean view (without needing `v`)
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.chat_rx = Some(rx);
+        app.chat_started = Some(std::time::Instant::now());
+        app.chat_run_project = Some(app.active_project_id.clone());
+        app.chat_streaming = "[ACTION:ADD_MEMORY] hidden\nLIVE_DELTA_TOKEN".to_string();
+        let screen = render_to_string(&app, 100, 24);
+        assert!(screen.contains("LIVE_DELTA_TOKEN"));
+        assert!(!screen.contains("[ACTION:ADD_MEMORY]"));
+
+        let max_scroll = app.chat_max_scroll.get();
+        assert!(max_scroll > 5, "expected scrollable transcript");
+        assert_eq!(app.chat_scroll, None);
+
+        // Pressing `k` from bottom steps up by 1 from actual max_scroll (not u16::MAX/2)
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.chat_scroll, Some(max_scroll - 1));
+        // Pressing `j` snaps cleanly back to auto-follow bottom (`None`)
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.chat_scroll, None);
+
+        // Mouse wheel scrolls smoothly even while composing in ChatInput
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(app.input_mode, InputMode::ChatInput);
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollUp,
+            column: 20,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.chat_scroll, Some(max_scroll.saturating_sub(3)));
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: 20,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.chat_scroll, None);
     }
 }

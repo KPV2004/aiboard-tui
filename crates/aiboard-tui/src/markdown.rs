@@ -117,42 +117,63 @@ pub fn render_markdown(input: &str, max_width: usize) -> Vec<Line<'static>> {
     out
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct OutputContext {
+    closing_tags: Vec<&'static str>,
+}
+
+impl OutputContext {
+    pub fn advance(&mut self, removed_lines: &str) {
+        for line in removed_lines.lines() {
+            self.hide_line(line.trim().trim_start_matches("- ").trim());
+        }
+    }
+
+    fn hide_line(&mut self, line: &str) -> bool {
+        const BLOCKS: [(&str, &str); 5] = [
+            ("<recent_chat_history>", "</recent_chat_history>"),
+            ("<previous_run_context", "</previous_run_context>"),
+            ("[RSI Graph Memory Context", "[End Memory Context]"),
+            ("[ACTIVE SKILL:", "[END ACTIVE SKILL]"),
+            ("[ATTACHED FILES]", "[END ATTACHED FILES]"),
+        ];
+        if let Some((_, end)) = BLOCKS.iter().find(|(start, _)| line.starts_with(start)) {
+            if !line.contains(end) {
+                self.closing_tags.push(*end);
+            }
+            return true;
+        }
+        if let Some(end) = self.closing_tags.last() {
+            if line.starts_with(end) {
+                self.closing_tags.pop();
+            }
+            return true;
+        }
+        line.starts_with("[ACTION:") || line.starts_with("[ASK_USER]")
+    }
+}
+
 /// Hide protocol records and prompt context from the presentation without changing the transcript.
 pub fn visible_agent_output(source: &str) -> Cow<'_, str> {
-    const BLOCKS: [(&str, &str); 5] = [
-        ("<recent_chat_history>", "</recent_chat_history>"),
-        ("<previous_run_context", "</previous_run_context>"),
-        ("[RSI Graph Memory Context", "[End Memory Context]"),
-        ("[ACTIVE SKILL:", "[END ACTIVE SKILL]"),
-        ("[ATTACHED FILES]", "[END ATTACHED FILES]"),
-    ];
+    visible_output_from(source, OutputContext::default())
+}
+
+fn visible_output_from(source: &str, mut context: OutputContext) -> Cow<'_, str> {
     let mut visible = None;
-    let mut hidden_blocks = Vec::new();
     let mut offset = 0;
     for line in source.split_inclusive('\n') {
         let trimmed = line.trim().trim_start_matches("- ").trim();
         if trimmed == "**Executed Project Actions:**"
-            && hidden_blocks
+            && context
+                .closing_tags
                 .last()
                 .is_some_and(|end| !source[offset..].contains(end))
         {
-            hidden_blocks.clear();
+            context.closing_tags.clear();
         }
-        let mut hidden = !hidden_blocks.is_empty();
-        if let Some((_, end)) = BLOCKS.iter().find(|(start, _)| trimmed.starts_with(start)) {
-            hidden = true;
-            if !trimmed.contains(end) {
-                hidden_blocks.push(*end);
-            }
-        } else if hidden_blocks
-            .last()
-            .is_some_and(|end| trimmed.starts_with(end))
+        if !(offset == 0 && trimmed == "Error: Task runner stopped without a result")
+            && context.hide_line(trimmed)
         {
-            hidden_blocks.pop();
-        } else if trimmed.starts_with("[ACTION:") || trimmed.starts_with("[ASK_USER]") {
-            hidden = true;
-        }
-        if hidden {
             visible.get_or_insert_with(|| source[..offset].to_owned());
         } else if let Some(visible) = visible.as_mut() {
             visible.push_str(line);
@@ -167,19 +188,31 @@ pub struct OutputLayout {
     source: String,
     width: usize,
     hide_context: bool,
+    prefix: OutputContext,
     lines: Vec<Line<'static>>,
 }
 
 impl OutputLayout {
-    pub fn rows(&mut self, source: &str, width: usize, hide_context: bool) -> &[Line<'static>] {
-        if self.width != width || self.source != source || self.hide_context != hide_context {
+    pub fn rows(
+        &mut self,
+        source: &str,
+        width: usize,
+        hide_context: bool,
+        prefix: &OutputContext,
+    ) -> &[Line<'static>] {
+        if self.width != width
+            || self.source != source
+            || self.hide_context != hide_context
+            || self.prefix != *prefix
+        {
             self.source.clear();
             self.source.push_str(source);
             self.width = width;
             self.hide_context = hide_context;
+            self.prefix = prefix.clone();
             self.lines.clear();
             let text = if hide_context {
-                visible_agent_output(source)
+                visible_output_from(source, prefix.clone())
             } else {
                 Cow::Borrowed(source)
             };

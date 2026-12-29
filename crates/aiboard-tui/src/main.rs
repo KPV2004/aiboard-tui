@@ -602,7 +602,12 @@ fn run_tui(project_root: PathBuf, db: Database) -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        crossterm::event::EnableMouseCapture
+    )?;
     // Enable Kitty keyboard protocol disambiguation so Shift+Enter / Cmd+A work on modern macOS terminals.
     let enhanced_keys = execute!(
         stdout,
@@ -620,12 +625,57 @@ fn run_tui(project_root: PathBuf, db: Database) -> Result<()> {
     }
     execute!(
         terminal.backend_mut(),
+        crossterm::event::DisableMouseCapture,
         DisableBracketedPaste,
         LeaveAlternateScreen
     )?;
     terminal.show_cursor()?;
 
     run_result
+}
+
+fn is_repeatable_key(app: &App, code: KeyCode) -> bool {
+    if app.input_mode == InputMode::ChatInput {
+        return matches!(
+            code,
+            KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Backspace
+                | KeyCode::Delete
+        );
+    }
+    matches!(
+        code,
+        KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Char('j' | 'k' | 'J' | 'K')
+            | KeyCode::Backspace
+            | KeyCode::Delete
+    )
+}
+
+fn dispatch_terminal_event(app: &mut App, ev: Event) {
+    match ev {
+        Event::Key(key)
+            if key.kind == KeyEventKind::Press
+                || (key.kind == KeyEventKind::Repeat && is_repeatable_key(app, key.code)) =>
+        {
+            app.handle_key(key);
+        }
+        Event::Mouse(mouse) => {
+            app.handle_mouse(mouse);
+        }
+        Event::Paste(text) => {
+            app.handle_paste(&text);
+        }
+        _ => {}
+    }
 }
 
 fn run_event_loop(
@@ -637,41 +687,16 @@ fn run_event_loop(
         app.poll_runner();
         terminal.draw(|frame| ui::draw(frame, app))?;
 
-        if event::poll(Duration::from_millis(50))? {
-            match event::read()? {
-                Event::Key(key)
-                    if key.kind == KeyEventKind::Press
-                        || (key.kind == KeyEventKind::Repeat
-                            && matches!(
-                                app.input_mode,
-                                InputMode::ViewOutput | InputMode::ViewLiveOutput
-                            )
-                            && matches!(
-                                key.code,
-                                KeyCode::Up
-                                    | KeyCode::Down
-                                    | KeyCode::PageUp
-                                    | KeyCode::PageDown
-                                    | KeyCode::Char('k' | 'j')
-                            ))
-                        || (key.kind == KeyEventKind::Repeat
-                            && app.input_mode == InputMode::ChatInput
-                            && matches!(
-                                key.code,
-                                KeyCode::Left
-                                    | KeyCode::Right
-                                    | KeyCode::Up
-                                    | KeyCode::Down
-                                    | KeyCode::Backspace
-                                    | KeyCode::Delete
-                            )) =>
-                {
-                    app.handle_key(key);
+        if event::poll(Duration::from_millis(16))? {
+            let first = event::read()?;
+            dispatch_terminal_event(app, first);
+            // Drain queued scroll/key events before redrawing so trackpad & key-repeat scrolling stays 60fps smooth.
+            for _ in 0..32 {
+                if app.should_quit || !event::poll(Duration::ZERO)? {
+                    break;
                 }
-                Event::Paste(text) => {
-                    app.handle_paste(&text);
-                }
-                _ => {}
+                let next = event::read()?;
+                dispatch_terminal_event(app, next);
             }
         }
     }

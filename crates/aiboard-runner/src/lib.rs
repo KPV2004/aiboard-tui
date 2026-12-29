@@ -54,7 +54,12 @@ impl AgentCommandSpec {
         let model = model.trim();
         match agent {
             "claude" => {
-                let mut args = Vec::new();
+                let mut args = vec![
+                    "--output-format".to_string(),
+                    "stream-json".to_string(),
+                    "--verbose".to_string(),
+                    "--include-partial-messages".to_string(),
+                ];
                 if !model.is_empty() {
                     args.push("--model".to_string());
                     args.push(model.to_string());
@@ -79,7 +84,7 @@ impl AgentCommandSpec {
                 }
             }
             "agy" => {
-                let mut args = Vec::new();
+                let mut args = vec!["--output-format".to_string(), "stream-json".to_string()];
                 if !model.is_empty() {
                     args.push("--model".to_string());
                     args.push(model.to_string());
@@ -264,6 +269,7 @@ impl AgentRunner for PtyAgentRunner {
         });
 
         const MAX_SUBPROCESS_TAIL_BYTES: usize = 256 * 1024;
+        let mut decoder = StreamJsonDecoder::new(uses_stream_json(&req.command.args));
         let mut output = String::new();
         let mut exit_code = None;
         let mut last_activity = started;
@@ -271,15 +277,10 @@ impl AgentRunner for PtyAgentRunner {
         let status = loop {
             while let Ok(chunk) = rx.try_recv() {
                 last_activity = Instant::now();
-                on_chunk(&chunk);
-                output.push_str(&chunk);
-                if output.len() > MAX_SUBPROCESS_TAIL_BYTES {
-                    let mut start = output.len() - MAX_SUBPROCESS_TAIL_BYTES;
-                    while start < output.len() && !output.is_char_boundary(start) {
-                        start += 1;
-                    }
-                    output = output[start..].to_string();
-                }
+                decoder.push(&chunk, &mut |text| {
+                    on_chunk(text);
+                    append_capped_tail(&mut output, text, MAX_SUBPROCESS_TAIL_BYTES);
+                });
             }
 
             if req.cancel_flag.load(Ordering::Relaxed) {
@@ -318,9 +319,15 @@ impl AgentRunner for PtyAgentRunner {
         drop(pair.master);
         let _ = reader_handle.join();
         while let Ok(chunk) = rx.try_recv() {
-            on_chunk(&chunk);
-            output.push_str(&chunk);
+            decoder.push(&chunk, &mut |text| {
+                on_chunk(text);
+                append_capped_tail(&mut output, text, MAX_SUBPROCESS_TAIL_BYTES);
+            });
         }
+        decoder.finish(&mut |text| {
+            on_chunk(text);
+            append_capped_tail(&mut output, text, MAX_SUBPROCESS_TAIL_BYTES);
+        });
 
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(RunOutcome {
@@ -415,6 +422,7 @@ impl AgentRunner for SubprocessRunner {
         drop(tx);
 
         const MAX_SUBPROCESS_TAIL_BYTES: usize = 256 * 1024;
+        let mut decoder = StreamJsonDecoder::new(uses_stream_json(&req.command.args));
         let mut output = String::new();
         let mut exit_code = None;
         let mut last_activity = started;
@@ -422,15 +430,10 @@ impl AgentRunner for SubprocessRunner {
         let status = loop {
             while let Ok(chunk) = rx.try_recv() {
                 last_activity = Instant::now();
-                on_chunk(&chunk);
-                output.push_str(&chunk);
-                if output.len() > MAX_SUBPROCESS_TAIL_BYTES {
-                    let mut start = output.len() - MAX_SUBPROCESS_TAIL_BYTES;
-                    while start < output.len() && !output.is_char_boundary(start) {
-                        start += 1;
-                    }
-                    output = output[start..].to_string();
-                }
+                decoder.push(&chunk, &mut |text| {
+                    on_chunk(text);
+                    append_capped_tail(&mut output, text, MAX_SUBPROCESS_TAIL_BYTES);
+                });
             }
 
             if req.cancel_flag.load(Ordering::Relaxed) {
@@ -464,9 +467,15 @@ impl AgentRunner for SubprocessRunner {
             let _ = handle.join();
         }
         while let Ok(chunk) = rx.try_recv() {
-            on_chunk(&chunk);
-            output.push_str(&chunk);
+            decoder.push(&chunk, &mut |text| {
+                on_chunk(text);
+                append_capped_tail(&mut output, text, MAX_SUBPROCESS_TAIL_BYTES);
+            });
         }
+        decoder.finish(&mut |text| {
+            on_chunk(text);
+            append_capped_tail(&mut output, text, MAX_SUBPROCESS_TAIL_BYTES);
+        });
 
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(RunOutcome {
@@ -475,6 +484,141 @@ impl AgentRunner for SubprocessRunner {
             duration_ms,
             output,
         })
+    }
+}
+
+fn uses_stream_json(args: &[String]) -> bool {
+    args.windows(2)
+        .any(|w| w[0] == "--output-format" && w[1] == "stream-json")
+}
+
+fn append_capped_tail(output: &mut String, text: &str, max_bytes: usize) {
+    output.push_str(text);
+    if output.len() > max_bytes {
+        let mut start = output.len() - max_bytes;
+        while start < output.len() && !output.is_char_boundary(start) {
+            start += 1;
+        }
+        *output = output[start..].to_string();
+    }
+}
+
+/// Decodes NDJSON `--output-format stream-json` events from `agy` and `claude`
+/// into incremental plain-text deltas while passing non-JSON error lines through verbatim.
+pub struct StreamJsonDecoder {
+    enabled: bool,
+    line_buf: String,
+    emitted_delta: bool,
+}
+
+impl StreamJsonDecoder {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            line_buf: String::new(),
+            emitted_delta: false,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &str, emit: &mut dyn FnMut(&str)) {
+        if !self.enabled {
+            emit(chunk);
+            return;
+        }
+        self.line_buf.push_str(chunk);
+        while let Some(pos) = self.line_buf.find('\n') {
+            let raw_line: String = self.line_buf.drain(..=pos).collect();
+            self.process_line(&raw_line, emit);
+        }
+    }
+
+    pub fn finish(&mut self, emit: &mut dyn FnMut(&str)) {
+        if !self.enabled || self.line_buf.is_empty() {
+            return;
+        }
+        let leftover = std::mem::take(&mut self.line_buf);
+        self.process_line(&leftover, emit);
+    }
+
+    fn process_line(&mut self, raw_line: &str, emit: &mut dyn FnMut(&str)) {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            // Preserve plain-text CLI errors (e.g. invalid model, AGY_ERROR, stderr) verbatim.
+            emit(raw_line);
+            return;
+        };
+
+        // 1. Antigravity CLI (`agy --output-format stream-json`)
+        if let Some(event_name) = val.get("event").and_then(|v| v.as_str()) {
+            match event_name {
+                "step_update" => {
+                    if let Some(delta) = val
+                        .get("step_update")
+                        .and_then(|s| s.get("text_delta"))
+                        .and_then(|d| d.as_str())
+                        && !delta.is_empty()
+                    {
+                        self.emitted_delta = true;
+                        emit(delta);
+                    }
+                }
+                "result" => {
+                    if let Some(res) = val.get("result") {
+                        if let Some(err) = res.get("error").and_then(|e| e.as_str())
+                            && !err.is_empty()
+                        {
+                            emit(err);
+                            if !err.ends_with('\n') {
+                                emit("\n");
+                            }
+                        } else if !self.emitted_delta
+                            && let Some(resp) = res.get("response").and_then(|r| r.as_str())
+                            && !resp.is_empty()
+                        {
+                            self.emitted_delta = true;
+                            emit(resp);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 2. Claude Code CLI (`claude -p --output-format stream-json --verbose --include-partial-messages`)
+        if let Some(kind) = val.get("type").and_then(|v| v.as_str()) {
+            match kind {
+                "stream_event" => {
+                    if let Some(delta) = val
+                        .get("event")
+                        .and_then(|e| e.get("delta"))
+                        .and_then(|d| d.get("text"))
+                        .and_then(|t| t.as_str())
+                        && !delta.is_empty()
+                    {
+                        self.emitted_delta = true;
+                        emit(delta);
+                    }
+                }
+                "result" => {
+                    let is_err = val
+                        .get("is_error")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if (is_err || !self.emitted_delta)
+                        && let Some(res) = val.get("result").and_then(|r| r.as_str())
+                        && !res.is_empty()
+                    {
+                        self.emitted_delta = true;
+                        emit(res);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -733,21 +877,53 @@ mod tests {
     #[test]
     fn command_spec_injects_model_flag_for_supported_agents() {
         let claude_default = AgentCommandSpec::for_agent_with_model("claude", "", "hi");
-        assert_eq!(claude_default.args, vec!["-p", "hi"]);
+        assert_eq!(
+            claude_default.args,
+            vec![
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "-p",
+                "hi"
+            ]
+        );
 
         let claude_model = AgentCommandSpec::for_agent_with_model("claude", "opus", "hi");
-        assert_eq!(claude_model.args, vec!["--model", "opus", "-p", "hi"]);
+        assert_eq!(
+            claude_model.args,
+            vec![
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--model",
+                "opus",
+                "-p",
+                "hi"
+            ]
+        );
 
         let codex_model = AgentCommandSpec::for_agent_with_model("codex", "o3", "hi");
         assert_eq!(codex_model.args, vec!["exec", "--model", "o3", "hi"]);
 
         let agy_default = AgentCommandSpec::for_agent_with_model("agy", "", "hi");
-        assert_eq!(agy_default.args, vec!["-p", "hi"]);
+        assert_eq!(
+            agy_default.args,
+            vec!["--output-format", "stream-json", "-p", "hi"]
+        );
 
         let agy_model = AgentCommandSpec::for_agent_with_model("agy", "gemini-2.5-pro", "hi");
         assert_eq!(
             agy_model.args,
-            vec!["--model", "gemini-2.5-pro", "-p", "hi"]
+            vec![
+                "--output-format",
+                "stream-json",
+                "--model",
+                "gemini-2.5-pro",
+                "-p",
+                "hi"
+            ]
         );
     }
 
@@ -798,5 +974,30 @@ mod tests {
             .expect("zero timeout run");
         assert_eq!(out_zero.status, RunStatus::Passed);
         assert!(out_zero.output.contains("ok"));
+    }
+
+    #[test]
+    fn stream_json_decoder_extracts_agy_claude_deltas_and_preserves_errors() {
+        let mut agy = StreamJsonDecoder::new(true);
+        let mut chunks = Vec::new();
+        agy.push(
+            "{\"event\":\"init\"}\n{\"event\":\"step_update\",\"step_update\":{\"text_delta\":\"Hello \"}}\n",
+            &mut |s| chunks.push(s.to_string()),
+        );
+        agy.push(
+            "{\"event\":\"step_update\",\"step_update\":{\"text_delta\":\"world\"}}\n{\"event\":\"result\",\"result\":{\"response\":\"Hello world\"}}\n",
+            &mut |s| chunks.push(s.to_string()),
+        );
+        agy.finish(&mut |s| chunks.push(s.to_string()));
+        assert_eq!(chunks, vec!["Hello ", "world"]);
+
+        let mut claude = StreamJsonDecoder::new(true);
+        let mut claude_chunks = Vec::new();
+        claude.push(
+            "{\"type\":\"stream_event\",\"event\":{\"delta\":{\"text\":\"Hi\"}}}\nerror: invalid model\n",
+            &mut |s| claude_chunks.push(s.to_string()),
+        );
+        claude.finish(&mut |s| claude_chunks.push(s.to_string()));
+        assert_eq!(claude_chunks, vec!["Hi", "error: invalid model\n"]);
     }
 }

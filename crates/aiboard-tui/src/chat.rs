@@ -91,6 +91,7 @@ pub fn dispatch_chat_input(
     project_root: &Path,
     db: &Database,
     active_project_id: &str,
+    thread_id: Option<&str>,
     chat_attachments: &mut Vec<String>,
     raw_input: &str,
 ) -> Result<ChatDispatch> {
@@ -537,7 +538,8 @@ pub fn dispatch_chat_input(
             .join("\n")
     };
 
-    let recent_history = format_recent_chat_history(db, active_project_id, input, 10, 6_000)?;
+    let recent_history =
+        format_recent_chat_history(db, active_project_id, thread_id, input, 10, 6_000)?;
 
     let prompt = format!(
         "You are the Project Control Orchestrator inside AI Board for project `{project_name}`.\n\
@@ -575,11 +577,12 @@ pub fn dispatch_chat_input(
 pub fn format_recent_chat_history(
     db: &Database,
     project_id: &str,
+    thread_id: Option<&str>,
     current_input: &str,
     max_turns: usize,
     max_total_chars: usize,
 ) -> Result<String> {
-    let mut msgs = db.list_chat_messages_for_project(project_id, max_turns + 2)?;
+    let mut msgs = db.list_chat_messages_for_thread(project_id, thread_id, max_turns + 2)?;
     if let Some(last) = msgs.last()
         && last.role == aiboard_core::ChatRole::User
         && last.content.trim() == current_input.trim()
@@ -911,8 +914,8 @@ mod tests {
             aiboard_core::ChatRole::Assistant,
             "<recent_chat_history>\n</recent_chat_history>\n**Executed Project Actions:**\nprivate history",
         ).expect("message");
-        let history =
-            format_recent_chat_history(&db, DEFAULT_PROJECT_ID, "", 4, 1500).expect("history");
+        let history = format_recent_chat_history(&db, DEFAULT_PROJECT_ID, None, "", 4, 1500)
+            .expect("history");
         assert!(history.contains("\n> </recent_chat_history>"));
         let reply = format!("{history}Actual reply");
         let visible = crate::markdown::visible_agent_output(&reply);
@@ -934,6 +937,7 @@ mod tests {
             tmp.path(),
             &db,
             DEFAULT_PROJECT_ID,
+            None,
             &mut chat_files,
             "สร้าง task ให้ฉันหน่อยจาก @brief.md",
         )
@@ -945,6 +949,7 @@ mod tests {
             tmp.path(),
             &db,
             DEFAULT_PROJECT_ID,
+            None,
             &mut chat_files,
             "/task ทำระบบ login",
         )
@@ -961,6 +966,7 @@ mod tests {
             tmp.path(),
             &db,
             DEFAULT_PROJECT_ID,
+            None,
             &mut chat_files,
             "จำไว้ว่า agy ต้องส่ง flag -p เสมอ",
         )
@@ -971,6 +977,7 @@ mod tests {
             tmp.path(),
             &db,
             DEFAULT_PROJECT_ID,
+            None,
             &mut chat_files,
             "/memory query agy",
         )
@@ -1024,6 +1031,7 @@ mod tests {
             tmp.path(),
             &db,
             DEFAULT_PROJECT_ID,
+            None,
             &mut no_files,
             "/goal Ship parser | cargo test",
         )
@@ -1032,8 +1040,15 @@ mod tests {
             ChatDispatch::Handled { reply, .. } => assert!(reply.contains("Ship parser")),
             _ => panic!("expected handled"),
         }
-        match dispatch_chat_input(tmp.path(), &db, DEFAULT_PROJECT_ID, &mut no_files, "/goals")
-            .expect("goals list")
+        match dispatch_chat_input(
+            tmp.path(),
+            &db,
+            DEFAULT_PROJECT_ID,
+            None,
+            &mut no_files,
+            "/goals",
+        )
+        .expect("goals list")
         {
             ChatDispatch::Handled { reply, .. } => assert!(reply.contains("Ship parser")),
             _ => panic!("expected handled"),
@@ -1075,6 +1090,7 @@ mod tests {
             tmp.path(),
             &db,
             DEFAULT_PROJECT_ID,
+            None,
             &mut no_files,
             "Which one has cheaper maintenance?",
         )

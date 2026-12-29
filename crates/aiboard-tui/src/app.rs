@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -37,7 +37,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::chat::{
     ChatDispatch, attachment_batch, dispatch_chat_input, execute_agent_actions, extend_attachments,
-    format_recent_chat_history, parse_chat_job_actions,
+    parse_chat_job_actions,
 };
 use crate::clipboard::{ClipboardPayload, extract_existing_paths, read_clipboard};
 use crate::goal_ui::PinnedGoalDecision;
@@ -62,6 +62,16 @@ impl ActiveTab {
             Self::Chat => Self::Board,
         }
     }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Board => Self::Chat,
+            Self::RsiMetrics => Self::Board,
+            Self::Proposals => Self::RsiMetrics,
+            Self::Memory => Self::Proposals,
+            Self::Chat => Self::Memory,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,10 +87,14 @@ pub enum InputMode {
     NewProjectName,
     NewProjectPath,
     ViewOutput,
+    RunHistory,
     ViewLiveOutput,
     Help,
     ChatInput,
+    ChatThreads,
+    NewChatThread,
     AskUserChoice,
+    Attention,
     AskUserOtherInput,
     ViewMemoryDetail,
     AttachFileInput,
@@ -161,6 +175,7 @@ pub enum AskUserKind {
     },
     ClarifyChat {
         project_id: String,
+        thread_id: Option<String>,
         attachments: Vec<String>,
     },
     SelectModelForGoal {
@@ -180,6 +195,7 @@ pub enum AskUserKind {
     },
     ConfirmTerminalCmd {
         project_id: String,
+        thread_id: Option<String>,
         command: String,
     },
 }
@@ -190,6 +206,28 @@ pub struct AskUserPrompt {
     pub question: String,
     pub options: Vec<String>,
     pub kind: AskUserKind,
+}
+
+#[derive(Clone)]
+struct QueuedPrompt {
+    prompt: AskUserPrompt,
+    project_id: String,
+    source: String,
+    task_version: Option<DateTime<Utc>>,
+    goal_version: Option<i64>,
+}
+
+#[derive(Clone)]
+enum AttentionTarget {
+    Prompt(usize),
+    Task(String),
+    Goal(PinnedGoalDecision),
+}
+
+#[derive(Clone)]
+pub struct AttentionEntry {
+    pub label: String,
+    target: AttentionTarget,
 }
 
 /// Parses `error: invalid model selection ... Available models:\n  Model A\n  Model B`
@@ -287,6 +325,7 @@ pub enum ChatRunnerMessage {
     Chunk(String),
     Finished {
         project_id: String,
+        thread_id: Option<String>,
         attachments: Vec<String>,
         outcome: Result<aiboard_runner::RunOutcome, String>,
     },
@@ -356,6 +395,14 @@ pub enum RunnerMessage {
     },
 }
 
+#[derive(Default)]
+struct ChatDraft {
+    text: String,
+    cursor: usize,
+    attachments: Vec<String>,
+    scroll: Option<u16>,
+}
+
 pub struct App {
     pub project_root: PathBuf,
     pub db: Database,
@@ -377,6 +424,12 @@ pub struct App {
     pub skill_options: Vec<SkillEntry>,
     pub selected_skill_idx: usize,
     pub active_ask: Option<AskUserPrompt>,
+    active_ask_pin: Option<QueuedPrompt>,
+    active_ask_position: usize,
+    pending_questions: VecDeque<QueuedPrompt>,
+    pub attention_entries: Vec<AttentionEntry>,
+    pub attention_index: usize,
+    attention_return: InputMode,
     pub selected_ask_idx: usize,
     pub tasks: Vec<Task>,
     pub selected_col: usize,
@@ -394,6 +447,7 @@ pub struct App {
     pub goal_worktree_diff: String,
     pub goal_started: Option<Instant>,
     pub goal_modal_scroll: u16,
+    pub show_goal_details: bool,
     pub pinned_goal_decision: Option<PinnedGoalDecision>,
     pub pending_goal_title: String,
     pub selected_proposal_category_idx: usize,
@@ -412,12 +466,19 @@ pub struct App {
     pub chat_messages: Vec<ChatMessage>,
     pub chat_streaming: String,
     pub show_raw_chat: bool,
-    chat_run_project: Option<String>,
+    pub(crate) chat_run_project: Option<String>,
+    chat_run_thread: Option<String>,
+    pub active_chat_thread: Option<String>,
+    pub chat_threads: Vec<aiboard_db::ChatThread>,
+    pub chat_thread_index: usize,
+    pub chat_sidebar_collapsed: bool,
+    chat_drafts: HashMap<(String, Option<String>), ChatDraft>,
+    chat_job_threads: HashMap<String, String>,
     pub chat_scroll: Option<u16>,
+    pub chat_max_scroll: std::cell::Cell<u16>,
     pub chat_draft: String,
     pub chat_draft_cursor: usize,
     pub chat_attachments: Vec<String>,
-    project_chat_attachments: HashMap<String, Vec<String>>,
     pub attach_for_chat: bool,
     pub chat_agent: String,
     pub chat_model: String,
@@ -429,22 +490,33 @@ pub struct App {
     pub selected_task_output: String,
     pub output_scroll: usize,
     pub show_raw_output: bool,
+    pub output_view_task_title: String,
+    output_view_task_id: Option<String>,
+    pub output_view_run: Option<RunRecord>,
+    pub run_history: Vec<RunRecord>,
+    pub run_history_index: usize,
+    output_view_is_latest: bool,
+    pub live_output_context: crate::markdown::OutputContext,
     pub output_layout: RefCell<crate::markdown::OutputLayout>,
     pub output_last_scroll: Cell<usize>,
     pub output_follow_tail: bool,
     pub tick_count: u64,
     pub running_task_id: Option<String>,
     pub running_started: Option<Instant>,
+    task_last_output: Option<Instant>,
+    interrupted_task_output: Option<(String, String)>,
     pub chat_started: Option<Instant>,
+    chat_last_output: Option<Instant>,
     pub status_message: String,
     pub should_quit: bool,
     running_rx: Option<Receiver<RunnerMessage>>,
     cancel_flag: Option<Arc<AtomicBool>>,
-    chat_rx: Option<Receiver<ChatRunnerMessage>>,
+    pub(crate) chat_rx: Option<Receiver<ChatRunnerMessage>>,
     chat_cancel_flag: Option<Arc<AtomicBool>>,
     eval_rx: Option<Receiver<EvalRunnerMessage>>,
     goal_rx: Option<Receiver<GoalLoopEvent>>,
     goal_flags: Option<GoalControlFlags>,
+    running_goal_id: Option<String>,
 }
 
 impl App {
@@ -482,6 +554,12 @@ impl App {
             skill_options: Vec::new(),
             selected_skill_idx: 0,
             active_ask: None,
+            active_ask_pin: None,
+            active_ask_position: 0,
+            pending_questions: VecDeque::new(),
+            attention_entries: Vec::new(),
+            attention_index: 0,
+            attention_return: InputMode::Normal,
             selected_ask_idx: 0,
             tasks: Vec::new(),
             selected_col: 0,
@@ -499,6 +577,7 @@ impl App {
             goal_worktree_diff: String::new(),
             goal_started: None,
             goal_modal_scroll: 0,
+            show_goal_details: false,
             pinned_goal_decision: None,
             pending_goal_title: String::new(),
             selected_proposal_category_idx: 0,
@@ -518,11 +597,18 @@ impl App {
             chat_streaming: String::new(),
             show_raw_chat: false,
             chat_run_project: None,
+            chat_run_thread: None,
+            active_chat_thread: None,
+            chat_threads: Vec::new(),
+            chat_thread_index: 0,
+            chat_sidebar_collapsed: false,
+            chat_drafts: HashMap::new(),
+            chat_job_threads: HashMap::new(),
             chat_scroll: None,
+            chat_max_scroll: std::cell::Cell::new(0),
             chat_draft: String::new(),
             chat_draft_cursor: 0,
             chat_attachments: Vec::new(),
-            project_chat_attachments: HashMap::new(),
             attach_for_chat: false,
             chat_agent: "claude".to_string(),
             chat_model: String::new(),
@@ -534,13 +620,23 @@ impl App {
             selected_task_output: String::new(),
             output_scroll: 0,
             show_raw_output: false,
+            output_view_task_title: String::new(),
+            output_view_task_id: None,
+            output_view_run: None,
+            run_history: Vec::new(),
+            run_history_index: 0,
+            output_view_is_latest: true,
+            live_output_context: crate::markdown::OutputContext::default(),
             output_layout: RefCell::default(),
             output_last_scroll: Cell::default(),
             output_follow_tail: false,
             tick_count: 0,
             running_task_id: None,
             running_started: None,
+            task_last_output: None,
+            interrupted_task_output: None,
             chat_started: None,
+            chat_last_output: None,
             status_message: init_status,
             should_quit: false,
             running_rx: None,
@@ -550,6 +646,7 @@ impl App {
             eval_rx: None,
             goal_rx: None,
             goal_flags: None,
+            running_goal_id: None,
         };
         app.reload()?;
         Ok(app)
@@ -604,35 +701,19 @@ impl App {
     }
 
     pub fn chat_activity_label(&self) -> String {
-        if !self.chat_streaming.is_empty() {
-            let line_count = self.chat_streaming.lines().count().max(1);
-            return format!("Streaming response · {line_count} line(s)");
-        }
-        let secs = self.chat_elapsed_secs();
-        match secs {
-            0..=2 => "Loading project context & Graph Memory...".to_string(),
-            3..=7 => "Analyzing request & available skills...".to_string(),
-            8..=15 => "Thinking & planning project actions...".to_string(),
-            16..=29 => "Reasoning deeply / executing agent tools...".to_string(),
-            _ => "Still working — waiting for agent response (press x to cancel)...".to_string(),
-        }
+        run_activity_label(
+            self.chat_started,
+            self.chat_last_output,
+            self.chat_cancel_flag.as_deref(),
+        )
     }
 
     pub fn task_activity_label(&self) -> String {
-        if !self.live_output.is_empty() {
-            let line_count = self.live_output.lines().count().max(1);
-            return format!("Streaming output · {line_count} line(s)");
-        }
-        let secs = self
-            .running_started
-            .map(|t| t.elapsed().as_secs())
-            .unwrap_or(0);
-        match secs {
-            0..=2 => "Loading task prompt, skill & Graph Memory...".to_string(),
-            3..=7 => "Inspecting workspace & planning steps...".to_string(),
-            8..=18 => "Thinking & executing agent tools...".to_string(),
-            _ => "Still working — waiting for task output (press x to cancel)...".to_string(),
-        }
+        run_activity_label(
+            self.running_started,
+            self.task_last_output,
+            self.cancel_flag.as_deref(),
+        )
     }
 
     pub fn is_selected_task_running(&self) -> bool {
@@ -644,15 +725,59 @@ impl App {
             }
     }
 
+    fn output_task_id(&self) -> Option<&str> {
+        if matches!(
+            self.input_mode,
+            InputMode::ViewOutput | InputMode::RunHistory | InputMode::ViewLiveOutput
+        ) {
+            self.output_view_task_id.as_deref()
+        } else {
+            self.selected_task().map(|task| task.id.as_str())
+        }
+    }
+
+    fn interrupted_output_for_view(&self) -> Option<&str> {
+        if matches!(
+            self.input_mode,
+            InputMode::ViewOutput | InputMode::RunHistory
+        ) && !self.output_view_is_latest
+        {
+            return None;
+        }
+        self.interrupted_task_output
+            .as_ref()
+            .and_then(|(task_id, output)| {
+                (self.output_task_id() == Some(task_id)
+                    || self.input_mode == InputMode::ViewLiveOutput)
+                    .then_some(output.as_str())
+            })
+    }
+
     pub fn active_output_text(&self) -> &str {
+        if let Some(output) = self.interrupted_output_for_view() {
+            return output;
+        }
         if self.input_mode == InputMode::ViewLiveOutput
-            || self.is_selected_task_running()
-            || (!self.is_running() && !self.live_output.is_empty() && !self.can_approve_task())
+            || !matches!(
+                self.input_mode,
+                InputMode::ViewOutput | InputMode::RunHistory
+            ) && self.is_selected_task_running()
         {
             &self.live_output
         } else {
             &self.selected_task_output
         }
+    }
+
+    pub fn active_output_context(&self) -> Option<&crate::markdown::OutputContext> {
+        (self.interrupted_output_for_view().is_some()
+            || self.is_running()
+                && (self.input_mode == InputMode::ViewLiveOutput
+                    || !matches!(
+                        self.input_mode,
+                        InputMode::ViewOutput | InputMode::RunHistory
+                    ) && self.is_selected_task_running()))
+        .then_some(&self.live_output_context)
     }
 
     pub fn tick(&mut self) {
@@ -829,6 +954,7 @@ impl App {
             self.input_mode,
             InputMode::ChatInput
                 | InputMode::NewTaskTitle
+                | InputMode::NewChatThread
                 | InputMode::CustomModelInput
                 | InputMode::NewProjectName
                 | InputMode::NewProjectPath
@@ -861,6 +987,7 @@ impl App {
                     self.input_mode,
                     InputMode::ChatInput
                         | InputMode::NewTaskTitle
+                        | InputMode::NewChatThread
                         | InputMode::EditTaskTitle
                         | InputMode::EditTaskDescription
                         | InputMode::CustomModelInput
@@ -943,13 +1070,25 @@ impl App {
     fn append_live_output(&mut self, chunk: &str) {
         const MAX_OUTPUT_BYTES: usize = 65_536;
         let cleaned = strip_ansi(chunk);
+        if !cleaned.trim().is_empty() {
+            self.task_last_output = Some(Instant::now());
+        }
         self.live_output.push_str(&cleaned);
         if self.live_output.len() > MAX_OUTPUT_BYTES {
             let mut start = self.live_output.len() - MAX_OUTPUT_BYTES;
             while start < self.live_output.len() && !self.live_output.is_char_boundary(start) {
                 start += 1;
             }
-            self.live_output = self.live_output[start..].to_string();
+            // Consume through a whole line when possible, retaining the context of any
+            // block whose opening delimiter rolled out of the live buffer.
+            if self.live_output.as_bytes().get(start - 1) != Some(&b'\n')
+                && let Some(end_of_line) = self.live_output[start..].find('\n')
+                && end_of_line < 1_024
+            {
+                start += end_of_line + 1;
+            }
+            self.live_output_context.advance(&self.live_output[..start]);
+            self.live_output.drain(..start);
         }
     }
 
@@ -967,23 +1106,73 @@ impl App {
         let _ = fs::write(path, strip_ansi(content));
     }
 
+    fn load_run_output(&self, run: &RunRecord) -> String {
+        fs::read_to_string(self.log_file_path(&run.id))
+            .unwrap_or_else(|_| strip_ansi(&run.log_excerpt))
+    }
+
     pub fn refresh_selected_task_output(&mut self) {
-        let Some(task_id) = self.selected_task().map(|t| t.id.clone()) else {
+        let Some(task_id) = self.output_task_id().map(str::to_owned) else {
             self.selected_task_output.clear();
             return;
         };
-        match self.db.latest_run_for_task(&task_id) {
-            Ok(Some(run)) => {
-                let path = self.log_file_path(&run.id);
-                if let Ok(full) = fs::read_to_string(&path) {
-                    self.selected_task_output = full;
-                } else {
-                    self.selected_task_output = strip_ansi(&run.log_excerpt);
+        let latest = self.db.latest_run_for_task(&task_id).ok().flatten();
+        if matches!(
+            self.input_mode,
+            InputMode::ViewOutput | InputMode::RunHistory
+        ) && let Some(run) = &self.output_view_run
+        {
+            self.output_view_is_latest = latest.as_ref().is_some_and(|latest| latest.id == run.id);
+            self.selected_task_output = self.load_run_output(run);
+            return;
+        }
+        self.selected_task_output = latest
+            .as_ref()
+            .map(|run| self.load_run_output(run))
+            .unwrap_or_default();
+    }
+
+    fn open_run_history(&mut self) {
+        let Some(task_id) = self.output_view_task_id.as_deref() else {
+            return;
+        };
+        match self.db.list_runs_for_task(task_id) {
+            Ok(mut runs) => {
+                runs.reverse();
+                self.run_history_index = runs
+                    .iter()
+                    .position(|run| {
+                        self.output_view_run
+                            .as_ref()
+                            .is_some_and(|selected| selected.id == run.id)
+                    })
+                    .unwrap_or(0);
+                self.run_history = runs;
+                self.input_mode = InputMode::RunHistory;
+            }
+            Err(err) => self.status_message = format!("Error loading run history: {err}"),
+        }
+    }
+
+    fn handle_run_history_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.input_mode = InputMode::ViewOutput,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.run_history_index =
+                    (self.run_history_index + 1).min(self.run_history.len().saturating_sub(1));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.run_history_index = self.run_history_index.saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                if let Some(run) = self.run_history.get(self.run_history_index).cloned() {
+                    self.output_view_run = Some(run);
+                    self.input_mode = InputMode::ViewOutput;
+                    self.output_follow_tail = true;
+                    self.refresh_selected_task_output();
                 }
             }
-            _ => {
-                self.selected_task_output.clear();
-            }
+            _ => {}
         }
     }
 
@@ -1038,9 +1227,12 @@ impl App {
             })
             .take(20)
             .collect();
-        self.chat_messages = self
-            .db
-            .list_chat_messages_for_project(&self.active_project_id, 60)?;
+        self.chat_threads = self.db.list_chat_threads(&self.active_project_id)?;
+        self.chat_messages = self.db.list_chat_messages_for_thread(
+            &self.active_project_id,
+            self.active_chat_thread.as_deref(),
+            60,
+        )?;
         self.active_harness = self.db.active_harness_version()?;
         self.harness_versions = self.db.list_harness_versions()?;
         self.golden_tasks = self.db.list_golden_tasks()?;
@@ -1051,7 +1243,11 @@ impl App {
             self.chat_agent = saved_agent;
             self.chat_model = saved_model;
         }
-        if let Some(g) = self.active_goal().cloned() {
+        if let Some(g) = self
+            .inspector_goal()
+            .or_else(|| self.active_goal())
+            .cloned()
+        {
             self.goal_verifications = self.db.list_goal_verifications(&g.id, g.resume_epoch)?;
         } else {
             self.goal_verifications.clear();
@@ -1168,6 +1364,7 @@ impl App {
 
     pub fn is_active_project_chat_running(&self) -> bool {
         self.is_chat_running()
+            && self.chat_run_thread == self.active_chat_thread
             && self
                 .chat_run_project
                 .as_ref()
@@ -1196,7 +1393,8 @@ impl App {
 
     pub fn refresh_goal_worktree_diff(&mut self) {
         let Some(wt) = self
-            .active_goal()
+            .inspector_goal()
+            .or_else(|| self.active_goal())
             .and_then(|g| g.worktree_path.as_deref())
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
@@ -1263,16 +1461,31 @@ impl App {
         };
 
         let mut finished_msg = None;
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
-                RunnerMessage::Chunk(chunk) => {
+        let disconnected = loop {
+            match rx.try_recv() {
+                Ok(RunnerMessage::Chunk(chunk)) => {
                     self.append_live_output(&chunk);
                 }
-                RunnerMessage::Finished { .. } => {
+                Ok(msg @ RunnerMessage::Finished { .. }) => {
                     finished_msg = Some(msg);
-                    break;
+                    break false;
                 }
+                Err(err) => break err == mpsc::TryRecvError::Disconnected,
             }
+        };
+
+        if disconnected {
+            self.cancel_flag = None;
+            self.running_started = None;
+            self.task_last_output = None;
+            let message = "Error: Task runner stopped without a result";
+            self.interrupted_task_output = self
+                .running_task_id
+                .take()
+                .map(|task_id| (task_id, format!("{message}\n{}", self.live_output)));
+            self.live_output.clear();
+            self.status_message = message.into();
+            return;
         }
 
         if let Some(RunnerMessage::Finished {
@@ -1288,6 +1501,7 @@ impl App {
             self.cancel_flag = None;
             self.running_task_id = None;
             self.running_started = None;
+            self.task_last_output = None;
             match outcome {
                 Ok(out) => {
                     let finished_at = Utc::now();
@@ -1321,6 +1535,7 @@ impl App {
                     };
                     self.save_run_log(&run.id, &cleaned_out);
                     self.live_output = cleaned_out;
+                    self.live_output_context = crate::markdown::OutputContext::default();
                     if let Err(err) = self.db.insert_run(&run) {
                         self.status_message = format!("DB error saving run: {err}");
                         self.reload_or_report();
@@ -1358,6 +1573,13 @@ impl App {
                             recorded_tag,
                             &recorded_sig,
                         );
+                    }
+                    if self.input_mode == InputMode::ViewLiveOutput
+                        && self.output_view_task_id.as_deref() == Some(task_id.as_str())
+                    {
+                        self.input_mode = InputMode::ViewOutput;
+                        self.output_view_run = Some(run.clone());
+                        self.output_view_is_latest = true;
                     }
                     let next_status = if out.status == RunStatus::Passed {
                         TaskStatus::Review
@@ -1429,12 +1651,162 @@ impl App {
                     }
                 }
                 Err(err) => {
-                    self.status_message = format!("Runner error: {err}");
+                    let partial = std::mem::take(&mut self.live_output);
+                    self.interrupted_task_output = Some((
+                        task_id,
+                        format!("Error: Task runner stopped without a result\n{partial}"),
+                    ));
+                    self.status_message = format!("Error: Task runner failed — {err}");
                 }
             }
             self.reload_or_report();
         } else {
             self.running_rx = Some(rx);
+        }
+    }
+
+    fn switch_tab(&mut self, tab: ActiveTab) {
+        self.active_tab = tab;
+        self.board_focus = BoardFocus::Board;
+        self.jobs_monitor_focused = false;
+        if self.input_mode == InputMode::ChatThreads {
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
+    fn focus_chat_threads_sidebar(&mut self) {
+        self.chat_sidebar_collapsed = false;
+        self.jobs_monitor_focused = false;
+        self.chat_thread_index = self
+            .chat_threads
+            .iter()
+            .position(|thread| self.active_chat_thread.as_deref() == Some(thread.id.as_str()))
+            .map_or(0, |index| index + 1);
+        self.input_mode = InputMode::ChatThreads;
+        self.status_message =
+            "Threads sidebar focused — ↑↓/jk select, Enter open, n new thread, b hide, s/Esc/→ Chat"
+                .to_string();
+    }
+
+    fn scroll_chat_up(&mut self, lines: u16) {
+        let max = self.chat_max_scroll.get();
+        let cur = self.chat_scroll.unwrap_or(max).min(max);
+        self.chat_scroll = Some(cur.saturating_sub(lines));
+    }
+
+    fn scroll_chat_down(&mut self, lines: u16) {
+        let max = self.chat_max_scroll.get();
+        if let Some(cur) = self.chat_scroll {
+            let next = cur.saturating_add(lines);
+            if next >= max {
+                self.chat_scroll = None;
+            } else {
+                self.chat_scroll = Some(next);
+            }
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
+        use crossterm::event::MouseEventKind;
+        let step: u16 = 3;
+        let is_up = match mouse.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            _ => return,
+        };
+
+        match self.input_mode {
+            InputMode::ViewOutput | InputMode::ViewLiveOutput => {
+                let last_scroll = self.output_last_scroll.get();
+                if is_up {
+                    self.output_follow_tail = false;
+                    self.output_scroll = self.output_scroll.saturating_sub(usize::from(step));
+                } else {
+                    self.output_scroll = self
+                        .output_scroll
+                        .saturating_add(usize::from(step))
+                        .min(last_scroll);
+                    if self.output_scroll >= last_scroll {
+                        self.output_follow_tail = true;
+                    }
+                }
+                return;
+            }
+            InputMode::GoalDecision => {
+                if is_up {
+                    self.goal_modal_scroll = self.goal_modal_scroll.saturating_sub(step);
+                } else {
+                    self.goal_modal_scroll = self.goal_modal_scroll.saturating_add(step);
+                }
+                return;
+            }
+            InputMode::ViewMemoryDetail => {
+                if is_up {
+                    self.memory_detail_scroll = self.memory_detail_scroll.saturating_sub(step);
+                } else {
+                    self.memory_detail_scroll = self.memory_detail_scroll.saturating_add(step);
+                }
+                return;
+            }
+            InputMode::ChatInput | InputMode::Normal | InputMode::ChatThreads => {}
+            _ => return,
+        }
+
+        match self.active_tab {
+            ActiveTab::Chat => {
+                if self.show_jobs_monitor && self.jobs_monitor_focused {
+                    if is_up {
+                        self.job_manager.output_scroll =
+                            self.job_manager.output_scroll.saturating_sub(step);
+                    } else {
+                        self.job_manager.output_scroll =
+                            self.job_manager.output_scroll.saturating_add(step);
+                    }
+                } else if is_up {
+                    self.scroll_chat_up(step);
+                } else {
+                    self.scroll_chat_down(step);
+                }
+            }
+            ActiveTab::Proposals => {
+                if is_up {
+                    self.proposal_diff_scroll = self.proposal_diff_scroll.saturating_sub(step);
+                } else {
+                    self.proposal_diff_scroll = self.proposal_diff_scroll.saturating_add(step);
+                }
+            }
+            ActiveTab::Board => {
+                if self.board_focus == BoardFocus::Sidebar {
+                    if is_up {
+                        self.selected_project_idx = self.selected_project_idx.saturating_sub(1);
+                    } else if self.selected_project_idx + 1 < self.projects.len() {
+                        self.selected_project_idx += 1;
+                    }
+                } else if is_up {
+                    self.selected_row = self.selected_row.saturating_sub(1);
+                    if !self.is_running() {
+                        self.live_output.clear();
+                    }
+                    self.refresh_selected_task_output();
+                } else {
+                    let len = self.tasks_in_col(self.selected_col).len();
+                    if self.selected_row + 1 < len {
+                        self.selected_row += 1;
+                        if !self.is_running() {
+                            self.live_output.clear();
+                        }
+                        self.refresh_selected_task_output();
+                    }
+                }
+            }
+            ActiveTab::Memory => {
+                if is_up {
+                    self.selected_memory_idx = self.selected_memory_idx.saturating_sub(1);
+                } else if self.selected_memory_idx + 1 < self.memory_hubs.len() {
+                    self.selected_memory_idx += 1;
+                }
+            }
+            ActiveTab::RsiMetrics => {}
         }
     }
 
@@ -1451,6 +1823,14 @@ impl App {
         // Ctrl+V pastes clipboard image (PNG/TIFF), copied Finder file, or plain text
         if key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.paste_from_os_clipboard();
+            return;
+        }
+
+        if key.code == KeyCode::Char('g')
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(self.input_mode, InputMode::Normal | InputMode::ChatInput)
+        {
+            self.open_attention();
             return;
         }
 
@@ -1487,6 +1867,10 @@ impl App {
                 self.handle_new_project_path_key(key);
                 return;
             }
+            InputMode::RunHistory => {
+                self.handle_run_history_key(key);
+                return;
+            }
             InputMode::ViewOutput | InputMode::ViewLiveOutput => {
                 self.handle_view_output_key(key);
                 return;
@@ -1500,8 +1884,16 @@ impl App {
                 }
                 return;
             }
+            InputMode::ChatThreads | InputMode::NewChatThread => {
+                self.handle_chat_threads_key(key);
+                return;
+            }
             InputMode::ChatInput => {
                 self.handle_chat_input_key(key);
+                return;
+            }
+            InputMode::Attention => {
+                self.handle_attention_key(key);
                 return;
             }
             InputMode::AskUserChoice => {
@@ -1556,21 +1948,31 @@ impl App {
         }
 
         match key.code {
+            KeyCode::Char('!') => self.open_attention(),
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.input_mode = InputMode::Help,
-            KeyCode::Char('1') => self.active_tab = ActiveTab::Board,
-            KeyCode::Char('2') => self.active_tab = ActiveTab::RsiMetrics,
-            KeyCode::Char('3') => self.active_tab = ActiveTab::Proposals,
-            KeyCode::Char('4') => self.active_tab = ActiveTab::Memory,
-            KeyCode::Char('5') => self.active_tab = ActiveTab::Chat,
+            KeyCode::Char('1') => self.switch_tab(ActiveTab::Board),
+            KeyCode::Char('2') => self.switch_tab(ActiveTab::RsiMetrics),
+            KeyCode::Char('3') => self.switch_tab(ActiveTab::Proposals),
+            KeyCode::Char('4') => self.switch_tab(ActiveTab::Memory),
+            KeyCode::Char('5') => self.switch_tab(ActiveTab::Chat),
             KeyCode::Char('c') => {
-                self.active_tab = ActiveTab::Chat;
+                self.switch_tab(ActiveTab::Chat);
                 self.enter_chat_input();
             }
-            KeyCode::Tab => self.active_tab = self.active_tab.next(),
+            KeyCode::Tab => self.switch_tab(self.active_tab.next()),
+            KeyCode::BackTab => self.switch_tab(self.active_tab.prev()),
             KeyCode::Char('P') => self.open_new_project_modal(),
             KeyCode::Char('R') => self.trigger_retro(),
             KeyCode::Char('u') => self.trigger_rollback(),
+            KeyCode::Char('x') if self.active_tab == ActiveTab::Board => self.cancel_task_run(),
+            KeyCode::Char('x') if self.active_tab == ActiveTab::Chat => {
+                if self.show_jobs_monitor && self.jobs_monitor_focused {
+                    self.handle_chat_tab_key(key);
+                } else if self.is_active_project_chat_running() {
+                    self.cancel_chat_run();
+                }
+            }
             KeyCode::Char('x') => self.cancel_active_run(),
             _ => match self.active_tab {
                 ActiveTab::Board => self.handle_board_key(key),
@@ -1697,11 +2099,27 @@ impl App {
         }
     }
 
+    fn approval_task(&self) -> Option<&Task> {
+        if self.input_mode == InputMode::ViewOutput {
+            let id = self.output_view_task_id.as_deref()?;
+            self.tasks.iter().find(|task| task.id == id)
+        } else {
+            self.selected_task()
+        }
+    }
+
     pub fn can_approve_task(&self) -> bool {
-        self.selected_task()
+        self.approval_task()
             .is_some_and(|task| task.kind == TaskKind::Task && task.status == TaskStatus::Review)
             && !self.is_running()
             && self.input_mode != InputMode::ViewLiveOutput
+            && (self.input_mode != InputMode::ViewOutput
+                || (self.output_view_is_latest
+                    && self
+                        .output_view_run
+                        .as_ref()
+                        .is_some_and(|run| run.status == RunStatus::Passed)
+                    && self.interrupted_output_for_view().is_none()))
     }
 
     fn approve_selected_task(&mut self) {
@@ -1709,10 +2127,18 @@ impl App {
             self.status_message = "Select a regular Review task after the run finishes".into();
             return;
         }
-        let Some(task) = self.selected_task() else {
+        let Some(task) = self.approval_task() else {
             return;
         };
-        match self.db.approve_review_task(&task.id) {
+        let result = if self.input_mode == InputMode::ViewOutput {
+            let Some(run) = &self.output_view_run else {
+                return;
+            };
+            self.db.approve_review_run(&task.id, &run.id)
+        } else {
+            self.db.approve_review_task(&task.id)
+        };
+        match result {
             Ok(true) => {
                 self.status_message = format!("Approved `{}` → Done", task.title);
                 self.live_output.clear();
@@ -1720,7 +2146,7 @@ impl App {
                 self.reload_or_report();
             }
             Ok(false) => {
-                self.status_message = "Task is no longer in Review".into();
+                self.status_message = "Approval unavailable: task or latest run changed".into();
                 self.input_mode = InputMode::Normal;
                 self.reload_or_report();
             }
@@ -1793,12 +2219,21 @@ impl App {
         }
         self.output_scroll = self.output_scroll.min(last_scroll);
         match key.code {
+            KeyCode::Char('H') if self.input_mode == InputMode::ViewOutput => {
+                self.open_run_history()
+            }
             KeyCode::Char('v') if key.modifiers.is_empty() => {
                 self.show_raw_output = !self.show_raw_output;
+            }
+            KeyCode::Char('x')
+                if key.modifiers.is_empty() && self.input_mode == InputMode::ViewLiveOutput =>
+            {
+                self.cancel_task_run();
             }
             KeyCode::Char('a') if key.modifiers.is_empty() => self.approve_selected_task(),
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') => {
                 self.input_mode = InputMode::Normal;
+                self.refresh_selected_task_output();
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 self.output_scroll = self.output_scroll.saturating_add(1).min(last_scroll);
@@ -1873,7 +2308,7 @@ impl App {
             }
             self.status_message = match self.board_focus {
                 BoardFocus::Sidebar => {
-                    "Sidebar focused — j/k select project, Enter switch, P new project, b collapse, s back to Board".to_string()
+                    "Sidebar focused — ↑↓/jk select, Enter open, n new project, b hide, s/Esc/→ Board".to_string()
                 }
                 BoardFocus::Board => "Board focused".to_string(),
             };
@@ -1889,6 +2324,9 @@ impl App {
                 }
                 KeyCode::Char('k') | KeyCode::Up => {
                     self.selected_project_idx = self.selected_project_idx.saturating_sub(1);
+                }
+                KeyCode::Char('n') | KeyCode::Char('P') => {
+                    self.open_new_project_modal();
                 }
                 KeyCode::Enter => {
                     if let Some(proj) = self.projects.get(self.selected_project_idx).cloned() {
@@ -1980,6 +2418,16 @@ impl App {
                 self.output_scroll = 0;
                 self.output_follow_tail = true;
                 self.show_raw_output = false;
+                self.output_view_task_id = self.selected_task().map(|task| task.id.clone());
+                self.output_view_run = self
+                    .output_view_task_id
+                    .as_deref()
+                    .and_then(|id| self.db.latest_run_for_task(id).ok().flatten());
+                self.output_view_is_latest = true;
+                self.output_view_task_title = self
+                    .selected_task()
+                    .map(|task| task.title.clone())
+                    .unwrap_or_default();
                 self.input_mode = if self.is_selected_task_running() {
                     InputMode::ViewLiveOutput
                 } else {
@@ -2007,15 +2455,9 @@ impl App {
                 }
             }
             KeyCode::Char('V') => {
+                self.reload_or_report();
                 if let Some(goal) = self.active_goal().cloned() {
-                    self.pinned_goal_decision = Some(PinnedGoalDecision::from_goal(&goal));
-                    self.goal_modal_scroll = 0;
-                    self.refresh_goal_worktree_diff();
-                    self.input_mode = InputMode::GoalDecision;
-                    self.status_message = format!(
-                        "Opened Goal Inspector for `{}` (v{})",
-                        goal.title, goal.state_version
-                    );
+                    self.open_goal_panel(PinnedGoalDecision::from_goal(&goal));
                 } else {
                     self.status_message = "No Goal registered (press G to create one)".to_string();
                 }
@@ -2705,6 +3147,7 @@ impl App {
                     stopped = true;
                     self.goal_live_phase = None;
                     self.goal_flags = None;
+                    self.running_goal_id = None;
                     self.goal_started = None;
                     self.append_goal_live_output(&format!(
                         "\n=== Stopped: {} ({}) — {detail} ===\n",
@@ -2725,6 +3168,7 @@ impl App {
                     stopped = true;
                     self.goal_live_phase = None;
                     self.goal_flags = None;
+                    self.running_goal_id = None;
                     self.goal_started = None;
                     self.status_message =
                         "Error: Goal RSI background thread disconnected".to_string();
@@ -2743,13 +3187,18 @@ impl App {
             self.status_message = "A Goal RSI loop is already running (press p to pause)".into();
             return;
         }
-        let project_root = self.project_root_for(&self.active_project_id);
+        let Ok(Some(goal)) = self.db.get_goal(&goal_id) else {
+            self.status_message = "Goal no longer available".into();
+            return;
+        };
+        let project_root = self.project_root_for(&goal.project_id);
         let db_path = self.project_root.join(".aiboard/aiboard.db");
         let flags = GoalControlFlags::default();
         let bg_flags = flags.clone();
         let (tx, rx) = mpsc::channel();
         self.goal_rx = Some(rx);
         self.goal_flags = Some(flags);
+        self.running_goal_id = Some(goal_id.clone());
         self.goal_started = Some(Instant::now());
         self.goal_live_output.clear();
         self.goal_live_phase = Some("Phase 0: starting".to_string());
@@ -2855,6 +3304,20 @@ impl App {
         }
     }
 
+    pub fn inspector_goal(&self) -> Option<&Goal> {
+        let pinned = self.pinned_goal_decision.as_ref()?;
+        self.goals.iter().find(|goal| goal.id == pinned.goal_id)
+    }
+
+    fn open_goal_panel(&mut self, pinned: PinnedGoalDecision) {
+        self.show_goal_details = !pinned.status.can_approve();
+        self.pinned_goal_decision = Some(pinned);
+        self.goal_modal_scroll = 0;
+        self.input_mode = InputMode::GoalDecision;
+        self.refresh_goal_worktree_diff();
+        self.reload_or_report();
+    }
+
     fn handle_goal_decision_key(&mut self, key: KeyEvent) {
         let Some(pinned) = self.pinned_goal_decision.clone() else {
             self.input_mode = InputMode::Normal;
@@ -2865,6 +3328,9 @@ impl App {
                 self.pinned_goal_decision = None;
                 self.input_mode = InputMode::Normal;
                 self.status_message = "Closed Goal Inspector".to_string();
+            }
+            KeyCode::Char('v') if key.modifiers.is_empty() && pinned.status.can_approve() => {
+                self.show_goal_details = !self.show_goal_details;
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 self.goal_modal_scroll = self.goal_modal_scroll.saturating_add(1);
@@ -2878,7 +3344,10 @@ impl App {
             KeyCode::PageUp => {
                 self.goal_modal_scroll = self.goal_modal_scroll.saturating_sub(10);
             }
-            KeyCode::Char('p') => {
+            KeyCode::Char('p')
+                if !pinned.status.can_approve()
+                    && self.running_goal_id.as_deref() == Some(pinned.goal_id.as_str()) =>
+            {
                 if let Some(flags) = &self.goal_flags {
                     flags.pause.store(true, Ordering::Relaxed);
                     self.status_message = "Pause requested for active Goal RSI loop...".to_string();
@@ -2933,11 +3402,12 @@ impl App {
                         }
                     }
                     Err(err) => {
+                        self.reload_or_report();
                         self.status_message = format!("Error: Approval rejected — {err}");
                     }
                 }
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('r') if !pinned.status.can_approve() || self.show_goal_details => {
                 match transition_goal_human(
                     &self.db,
                     &GoalTransitionRequest {
@@ -2962,10 +3432,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('x') => {
-                if let Some(flags) = &self.goal_flags {
-                    flags.cancel.store(true, Ordering::Relaxed);
-                }
+            KeyCode::Char('x') if !pinned.status.can_approve() || self.show_goal_details => {
                 match transition_goal_human(
                     &self.db,
                     &GoalTransitionRequest {
@@ -2980,6 +3447,11 @@ impl App {
                     },
                 ) {
                     Ok(updated) => {
+                        if self.running_goal_id.as_deref() == Some(pinned.goal_id.as_str())
+                            && let Some(flags) = &self.goal_flags
+                        {
+                            flags.cancel.store(true, Ordering::Relaxed);
+                        }
                         self.pinned_goal_decision = None;
                         self.input_mode = InputMode::Normal;
                         self.status_message = format!(
@@ -3007,17 +3479,116 @@ impl App {
     }
 
     fn switch_project_context(&mut self, project_id: String) {
-        if self.active_project_id == project_id {
+        if self.active_project_id != project_id {
+            self.switch_chat_context(project_id, None);
+        }
+    }
+
+    fn switch_chat_context(&mut self, project_id: String, thread_id: Option<String>) {
+        if self.active_project_id == project_id && self.active_chat_thread == thread_id {
             return;
         }
-        let attachments = self
-            .project_chat_attachments
-            .remove(&project_id)
-            .unwrap_or_default();
-        let previous_attachments = std::mem::replace(&mut self.chat_attachments, attachments);
-        let previous_project = std::mem::replace(&mut self.active_project_id, project_id);
-        self.project_chat_attachments
-            .insert(previous_project, previous_attachments);
+        let previous = ChatDraft {
+            text: std::mem::take(&mut self.chat_draft),
+            cursor: self.chat_draft_cursor,
+            attachments: std::mem::take(&mut self.chat_attachments),
+            scroll: self.chat_scroll,
+        };
+        let previous_key = (
+            std::mem::replace(&mut self.active_project_id, project_id),
+            std::mem::replace(&mut self.active_chat_thread, thread_id),
+        );
+        self.chat_drafts.insert(previous_key, previous);
+        let current_key = (
+            self.active_project_id.clone(),
+            self.active_chat_thread.clone(),
+        );
+        let draft = self.chat_drafts.remove(&current_key).unwrap_or_default();
+        self.chat_draft = draft.text;
+        self.chat_draft_cursor = draft.cursor;
+        self.chat_attachments = draft.attachments;
+        self.chat_scroll = draft.scroll;
+    }
+
+    pub fn chat_thread_title(&self) -> &str {
+        self.chat_threads
+            .iter()
+            .find(|thread| self.active_chat_thread.as_deref() == Some(thread.id.as_str()))
+            .map_or("Main", |thread| thread.title.as_str())
+    }
+
+    fn handle_chat_threads_key(&mut self, key: KeyEvent) {
+        if self.input_mode == InputMode::NewChatThread {
+            match key.code {
+                KeyCode::Esc => self.input_mode = InputMode::ChatThreads,
+                KeyCode::Enter if !self.input_buffer.trim().is_empty() => {
+                    match self
+                        .db
+                        .create_chat_thread(&self.active_project_id, self.input_buffer.trim())
+                    {
+                        Ok(thread) => {
+                            self.switch_chat_context(
+                                self.active_project_id.clone(),
+                                Some(thread.id),
+                            );
+                            self.reload_or_report();
+                            self.enter_chat_input();
+                        }
+                        Err(err) => self.status_message = format!("Error creating thread: {err}"),
+                    }
+                }
+                _ => {
+                    self.edit_input_key(key);
+                }
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Char('!') => self.open_attention(),
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.input_mode = InputMode::Help,
+            KeyCode::Char('1') => self.switch_tab(ActiveTab::Board),
+            KeyCode::Char('2') => self.switch_tab(ActiveTab::RsiMetrics),
+            KeyCode::Char('3') => self.switch_tab(ActiveTab::Proposals),
+            KeyCode::Char('4') => self.switch_tab(ActiveTab::Memory),
+            KeyCode::Char('5') => self.switch_tab(ActiveTab::Chat),
+            KeyCode::Tab => self.switch_tab(self.active_tab.next()),
+            KeyCode::BackTab => self.switch_tab(self.active_tab.prev()),
+            KeyCode::Char('P') => self.open_new_project_modal(),
+            KeyCode::Char('c') => self.enter_chat_input(),
+            KeyCode::Esc
+            | KeyCode::Char('s')
+            | KeyCode::Char('T')
+            | KeyCode::Right
+            | KeyCode::Char('l') => {
+                self.input_mode = InputMode::Normal;
+            }
+            KeyCode::Char('b') => {
+                self.chat_sidebar_collapsed = true;
+                self.input_mode = InputMode::Normal;
+            }
+            KeyCode::Char('n') => {
+                self.clear_input();
+                self.input_mode = InputMode::NewChatThread;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.chat_thread_index = self.chat_thread_index.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.chat_thread_index = (self.chat_thread_index + 1).min(self.chat_threads.len())
+            }
+            KeyCode::Enter => {
+                let thread_id = self
+                    .chat_thread_index
+                    .checked_sub(1)
+                    .and_then(|index| self.chat_threads.get(index))
+                    .map(|thread| thread.id.clone());
+                self.switch_chat_context(self.active_project_id.clone(), thread_id);
+                self.input_mode = InputMode::Normal;
+                self.reload_or_report();
+            }
+            _ => {}
+        }
     }
 
     fn project_root_for(&self, project_id: &str) -> PathBuf {
@@ -3038,10 +3609,18 @@ impl App {
     }
 
     fn cancel_active_run(&mut self) {
+        self.cancel_task_run();
+        self.cancel_chat_run();
+    }
+
+    fn cancel_task_run(&mut self) {
         if let Some(flag) = &self.cancel_flag {
             flag.store(true, Ordering::Relaxed);
             self.status_message = "Cancelling active agent run...".to_string();
         }
+    }
+
+    fn cancel_chat_run(&mut self) {
         if let Some(flag) = &self.chat_cancel_flag {
             flag.store(true, Ordering::Relaxed);
             self.status_message = "Cancelling active chat response...".to_string();
@@ -3057,6 +3636,14 @@ impl App {
     }
 
     fn handle_chat_tab_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('b') {
+            self.chat_sidebar_collapsed = !self.chat_sidebar_collapsed;
+            return;
+        }
+        if matches!(key.code, KeyCode::Char('s') | KeyCode::Char('T')) {
+            self.focus_chat_threads_sidebar();
+            return;
+        }
         if key.code == KeyCode::Char('v') && key.modifiers.is_empty() {
             self.show_raw_chat = !self.show_raw_chat;
             return;
@@ -3084,6 +3671,9 @@ impl App {
 
         if self.show_jobs_monitor && self.jobs_monitor_focused {
             match key.code {
+                KeyCode::Esc => {
+                    self.jobs_monitor_focused = false;
+                }
                 KeyCode::Char('i') | KeyCode::Enter => self.enter_chat_input(),
                 KeyCode::Char('j') | KeyCode::Down => self.job_manager.select_next(),
                 KeyCode::Char('k') | KeyCode::Up => self.job_manager.select_prev(),
@@ -3124,22 +3714,10 @@ impl App {
 
         match key.code {
             KeyCode::Char('i') | KeyCode::Enter => self.enter_chat_input(),
-            KeyCode::Char('j') | KeyCode::Down => {
-                let next = self.chat_scroll.unwrap_or(0).saturating_add(2);
-                self.chat_scroll = Some(next);
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                let cur = self.chat_scroll.unwrap_or(u16::MAX / 2);
-                self.chat_scroll = Some(cur.saturating_sub(2));
-            }
-            KeyCode::PageDown => {
-                let next = self.chat_scroll.unwrap_or(0).saturating_add(12);
-                self.chat_scroll = Some(next);
-            }
-            KeyCode::PageUp => {
-                let cur = self.chat_scroll.unwrap_or(u16::MAX / 2);
-                self.chat_scroll = Some(cur.saturating_sub(12));
-            }
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_chat_down(1),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_chat_up(1),
+            KeyCode::PageDown => self.scroll_chat_down(12),
+            KeyCode::PageUp => self.scroll_chat_up(12),
             KeyCode::Char('g') => {
                 self.chat_scroll = Some(0);
             }
@@ -3282,6 +3860,10 @@ impl App {
                 if text.is_empty() {
                     return;
                 }
+                if self.is_chat_running() && !text.starts_with('/') {
+                    self.status_message = "Chat is still responding. Draft kept.".into();
+                    return;
+                }
                 self.clear_input();
                 self.chat_draft.clear();
                 self.chat_draft_cursor = 0;
@@ -3302,22 +3884,25 @@ impl App {
 
     fn submit_chat_message(&mut self, text: &str) {
         let project_id = self.active_project_id.clone();
-        self.submit_project_chat_message(project_id, text, None);
+        self.submit_project_chat_message(project_id, self.active_chat_thread.clone(), text, None);
     }
 
     fn submit_project_chat_message(
         &mut self,
         project_id: String,
+        thread_id: Option<String>,
         text: &str,
         clarification_attachments: Option<Vec<String>>,
     ) {
-        if project_id == self.active_project_id {
+        if project_id == self.active_project_id && thread_id == self.active_chat_thread {
             self.chat_scroll = None;
         }
-        if let Err(err) = self
-            .db
-            .insert_chat_message(&project_id, ChatRole::User, text)
-        {
+        if let Err(err) = self.db.insert_chat_message_for_thread(
+            &project_id,
+            thread_id.as_deref(),
+            ChatRole::User,
+            text,
+        ) {
             self.status_message = format!("DB error saving chat: {err}");
             return;
         }
@@ -3327,7 +3912,14 @@ impl App {
         let attachments = clarification_attachments
             .as_mut()
             .unwrap_or(&mut self.chat_attachments);
-        match dispatch_chat_input(&base_dir, &self.db, &project_id, attachments, text) {
+        match dispatch_chat_input(
+            &base_dir,
+            &self.db,
+            &project_id,
+            thread_id.as_deref(),
+            attachments,
+            text,
+        ) {
             Ok(ChatDispatch::Handled {
                 reply,
                 switched_project_id,
@@ -3335,9 +3927,16 @@ impl App {
                 let target_pid = switched_project_id
                     .as_deref()
                     .unwrap_or(project_id.as_str());
-                let _ = self
-                    .db
-                    .insert_chat_message(target_pid, ChatRole::Assistant, &reply);
+                let _ = self.db.insert_chat_message_for_thread(
+                    target_pid,
+                    if target_pid == project_id {
+                        thread_id.as_deref()
+                    } else {
+                        None
+                    },
+                    ChatRole::Assistant,
+                    &reply,
+                );
                 if let Some(new_pid) = switched_project_id {
                     self.switch_project_context(new_pid);
                 }
@@ -3348,9 +3947,13 @@ impl App {
                 let id =
                     self.job_manager
                         .spawn_terminal(project_id.clone(), base_dir, command.clone());
+                if let Some(thread) = &thread_id {
+                    self.chat_job_threads.insert(id.clone(), thread.clone());
+                }
                 self.show_jobs_monitor = true;
-                let _ = self.db.insert_chat_message(
+                let _ = self.db.insert_chat_message_for_thread(
                     &project_id,
+                    thread_id.as_deref(),
                     ChatRole::System,
                     &format!("Started terminal job `{id}`: `{command}` (press `M` to focus Live Monitor, `/kill {id}` to stop)"),
                 );
@@ -3371,9 +3974,13 @@ impl App {
                     model,
                     prompt,
                 );
+                if let Some(thread) = &thread_id {
+                    self.chat_job_threads.insert(id.clone(), thread.clone());
+                }
                 self.show_jobs_monitor = true;
-                let _ = self.db.insert_chat_message(
+                let _ = self.db.insert_chat_message_for_thread(
                     &project_id,
+                    thread_id.as_deref(),
                     ChatRole::System,
                     &format!("Spawned sub-agent `{id}` ({agent}): **{label}** (press `M` to watch live, `/kill {id}` to stop)"),
                 );
@@ -3381,41 +3988,65 @@ impl App {
                 self.reload_or_report();
             }
             Ok(ChatDispatch::ListJobs) => {
-                let reply = if self.job_manager.jobs.is_empty() {
-                    "No background jobs yet. Use `/term <cmd>` or `/subagent <agent> <prompt>`."
-                        .to_string()
+                let jobs: Vec<_> = self
+                    .job_manager
+                    .jobs
+                    .iter()
+                    .filter(|job| {
+                        job.project_id == project_id
+                            && self.chat_job_threads.get(&job.id).map(String::as_str)
+                                == thread_id.as_deref()
+                    })
+                    .collect();
+                let reply = if jobs.is_empty() {
+                    "No background jobs in this thread.".to_owned()
                 } else {
+                    let active = jobs
+                        .iter()
+                        .filter(|job| job.status == JobStatus::Running)
+                        .count();
                     let mut out = format!(
-                        "### Background Jobs ({} running / {} total)\n",
-                        self.job_manager.running_count(),
-                        self.job_manager.jobs.len()
+                        "### Background Jobs ({active} running / {} total)\n",
+                        jobs.len()
                     );
-                    for j in &self.job_manager.jobs {
+                    for job in jobs {
                         out.push_str(&format!(
                             "- `{}` [{} · {}] {} — `{}`\n",
-                            j.id,
-                            j.kind.badge(),
-                            j.status.label(),
-                            j.elapsed_label(),
-                            j.label
+                            job.id,
+                            job.kind.badge(),
+                            job.status.label(),
+                            job.elapsed_label(),
+                            job.label
                         ));
                     }
                     out
                 };
-                let _ = self
-                    .db
-                    .insert_chat_message(&project_id, ChatRole::Assistant, &reply);
+                let _ = self.db.insert_chat_message_for_thread(
+                    &project_id,
+                    thread_id.as_deref(),
+                    ChatRole::Assistant,
+                    &reply,
+                );
                 self.reload_or_report();
             }
             Ok(ChatDispatch::KillJob { job_id }) => {
-                let msg = if self.job_manager.kill_job(&job_id) {
+                let belongs_to_thread = self.job_manager.jobs.iter().any(|job| {
+                    job.id == job_id
+                        && job.project_id == project_id
+                        && self.chat_job_threads.get(&job.id).map(String::as_str)
+                            == thread_id.as_deref()
+                });
+                let msg = if belongs_to_thread && self.job_manager.kill_job(&job_id) {
                     format!("Sent kill signal to job `{job_id}`.")
                 } else {
                     format!("Job `{job_id}` not found or already finished.")
                 };
-                let _ = self
-                    .db
-                    .insert_chat_message(&project_id, ChatRole::System, &msg);
+                let _ = self.db.insert_chat_message_for_thread(
+                    &project_id,
+                    thread_id.as_deref(),
+                    ChatRole::System,
+                    &msg,
+                );
                 self.status_message = msg;
                 self.reload_or_report();
             }
@@ -3455,7 +4086,9 @@ impl App {
                 let (tx, rx) = mpsc::channel();
                 self.chat_streaming.clear();
                 self.chat_run_project = Some(project_id.clone());
+                self.chat_run_thread = thread_id.clone();
                 self.chat_started = Some(Instant::now());
+                self.chat_last_output = None;
                 self.chat_rx = Some(rx);
                 self.chat_cancel_flag = Some(cancel_flag);
                 self.status_message = format!("Chat AI ({}) is thinking...", agent);
@@ -3471,14 +4104,16 @@ impl App {
                         .map_err(|err| err.to_string());
                     let _ = tx.send(ChatRunnerMessage::Finished {
                         project_id,
+                        thread_id,
                         attachments,
                         outcome,
                     });
                 });
             }
             Err(err) => {
-                let _ = self.db.insert_chat_message(
+                let _ = self.db.insert_chat_message_for_thread(
                     &project_id,
+                    thread_id.as_deref(),
                     ChatRole::System,
                     &format!("Error: {err}"),
                 );
@@ -3493,27 +4128,55 @@ impl App {
             return;
         };
         let mut finished = None;
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
-                ChatRunnerMessage::Chunk(chunk) => {
-                    self.chat_streaming.push_str(&strip_ansi(&chunk));
+        let disconnected = loop {
+            match rx.try_recv() {
+                Ok(ChatRunnerMessage::Chunk(chunk)) => {
+                    let cleaned = strip_ansi(&chunk);
+                    if !cleaned.trim().is_empty() {
+                        self.chat_last_output = Some(Instant::now());
+                    }
+                    self.chat_streaming.push_str(&cleaned);
                 }
-                ChatRunnerMessage::Finished { .. } => {
+                Ok(msg @ ChatRunnerMessage::Finished { .. }) => {
                     finished = Some(msg);
-                    break;
+                    break false;
                 }
+                Err(err) => break err == mpsc::TryRecvError::Disconnected,
             }
+        };
+
+        if disconnected {
+            self.chat_cancel_flag = None;
+            self.chat_started = None;
+            self.chat_last_output = None;
+            self.chat_streaming.clear();
+            let message = "Error: Chat runner stopped without a result";
+            let thread_id = self.chat_run_thread.take();
+            if let Some(project_id) = self.chat_run_project.take() {
+                let _ = self.db.insert_chat_message_for_thread(
+                    &project_id,
+                    thread_id.as_deref(),
+                    ChatRole::System,
+                    message,
+                );
+                self.reload_or_report();
+            }
+            self.status_message = message.into();
+            return;
         }
 
         if let Some(ChatRunnerMessage::Finished {
             project_id,
+            thread_id,
             attachments,
             outcome,
         }) = finished
         {
             self.chat_cancel_flag = None;
             self.chat_run_project = None;
+            self.chat_run_thread = None;
             self.chat_started = None;
+            self.chat_last_output = None;
             self.chat_streaming.clear();
             match outcome {
                 Ok(out) => {
@@ -3540,6 +4203,9 @@ impl App {
                                 spec.model,
                                 spec.prompt,
                             );
+                            if let Some(thread) = &thread_id {
+                                self.chat_job_threads.insert(id.clone(), thread.clone());
+                            }
                             self.show_jobs_monitor = true;
                             executed.push(format!(
                                 "Spawned sub-agent `{id}` ({}): `{}`",
@@ -3558,6 +4224,7 @@ impl App {
                                 options: vec!["Run command now".to_string(), "Cancel".to_string()],
                                 kind: AskUserKind::ConfirmTerminalCmd {
                                     project_id: project_id.clone(),
+                                    thread_id: thread_id.clone(),
                                     command: cmd,
                                 },
                             });
@@ -3576,13 +4243,17 @@ impl App {
                         reply = format!("(Agent finished with status: {})", out.status.as_str());
                     }
                     if out.status == RunStatus::Passed {
-                        let _ =
-                            self.db
-                                .insert_chat_message(&project_id, ChatRole::Assistant, &reply);
+                        let _ = self.db.insert_chat_message_for_thread(
+                            &project_id,
+                            thread_id.as_deref(),
+                            ChatRole::Assistant,
+                            &reply,
+                        );
                         if let Some(mut prompt) = parse_ask_user_directive(
                             &reply,
                             AskUserKind::ClarifyChat {
                                 project_id: project_id.clone(),
+                                thread_id,
                                 attachments,
                             },
                         ) {
@@ -3598,9 +4269,12 @@ impl App {
                             out.duration_ms
                         );
                     } else if out.status == RunStatus::Cancelled {
-                        let _ = self
-                            .db
-                            .insert_chat_message(&project_id, ChatRole::System, &reply);
+                        let _ = self.db.insert_chat_message_for_thread(
+                            &project_id,
+                            thread_id.as_deref(),
+                            ChatRole::System,
+                            &reply,
+                        );
                         self.status_message = format!("Chat AI cancelled ({}ms)", out.duration_ms);
                     } else {
                         let status_tag = match out.exit_code {
@@ -3617,9 +4291,12 @@ impl App {
                             .take(120)
                             .collect();
                         let err_msg = format!("Error ({status_tag}):\n{reply}");
-                        let _ =
-                            self.db
-                                .insert_chat_message(&project_id, ChatRole::System, &err_msg);
+                        let _ = self.db.insert_chat_message_for_thread(
+                            &project_id,
+                            thread_id.as_deref(),
+                            ChatRole::System,
+                            &err_msg,
+                        );
                         self.status_message = format!(
                             "Error: Chat AI {status_tag} ({}ms) — {first_line}",
                             out.duration_ms
@@ -3627,8 +4304,9 @@ impl App {
                     }
                 }
                 Err(err) => {
-                    let _ = self.db.insert_chat_message(
+                    let _ = self.db.insert_chat_message_for_thread(
                         &project_id,
+                        thread_id.as_deref(),
                         ChatRole::System,
                         &format!("Error: {err}"),
                     );
@@ -3683,17 +4361,278 @@ impl App {
             } else {
                 ChatRole::Assistant
             };
-            let _ = self.db.insert_chat_message(&n.project_id, role, &body);
+            let _ = self.db.insert_chat_message_for_thread(
+                &n.project_id,
+                self.chat_job_threads.get(&n.id).map(String::as_str),
+                role,
+                &body,
+            );
             self.status_message = header;
         }
         self.reload_or_report();
     }
 
-    fn open_ask_user(&mut self, prompt: AskUserPrompt) {
-        self.status_message = prompt.question.clone();
-        self.active_ask = Some(prompt);
+    fn pin_question(&self, prompt: AskUserPrompt) -> QueuedPrompt {
+        let mut project_id = self.active_project_id.clone();
+        let mut source = "Agent".to_owned();
+        let mut task_version = None;
+        let mut goal_version = None;
+        match &prompt.kind {
+            AskUserKind::ClarifyTask { task_id }
+            | AskUserKind::SelectModelForRetry { task_id, .. }
+            | AskUserKind::RecoverTask { task_id, .. } => {
+                if let Ok(Some(task)) = self.db.get_task(task_id) {
+                    project_id = task.project_id;
+                    source = format!("Task {}", task.title);
+                    task_version = Some(task.updated_at);
+                }
+            }
+            AskUserKind::ClarifyGoal { goal_id }
+            | AskUserKind::SelectModelForGoal { goal_id, .. }
+            | AskUserKind::RecoverGoal { goal_id, .. } => {
+                if let Ok(Some(goal)) = self.db.get_goal(goal_id) {
+                    project_id = goal.project_id;
+                    source = format!("Goal {}", goal.title);
+                    goal_version = Some(goal.state_version);
+                }
+            }
+            AskUserKind::ClarifyChat {
+                project_id: id,
+                thread_id,
+                ..
+            }
+            | AskUserKind::ConfirmTerminalCmd {
+                project_id: id,
+                thread_id,
+                ..
+            } => {
+                project_id = id.clone();
+                let thread = thread_id
+                    .as_deref()
+                    .and_then(|thread_id| self.db.get_chat_thread(id, thread_id).ok().flatten());
+                let label = thread
+                    .as_ref()
+                    .map_or("Main", |thread| thread.title.as_str());
+                let kind = if matches!(prompt.kind, AskUserKind::ClarifyChat { .. }) {
+                    "Chat"
+                } else {
+                    "Terminal confirmation"
+                };
+                source = format!("{kind} / {label}");
+            }
+        }
+        QueuedPrompt {
+            prompt,
+            project_id,
+            source,
+            task_version,
+            goal_version,
+        }
+    }
+
+    fn question_is_current(&self, queued: &QueuedPrompt) -> bool {
+        match &queued.prompt.kind {
+            AskUserKind::ClarifyTask { task_id }
+            | AskUserKind::SelectModelForRetry { task_id, .. }
+            | AskUserKind::RecoverTask { task_id, .. } => self
+                .db
+                .get_task(task_id)
+                .ok()
+                .flatten()
+                .is_some_and(|task| {
+                    Some(task.updated_at) == queued.task_version
+                        && task.project_id == queued.project_id
+                }),
+            AskUserKind::ClarifyGoal { goal_id }
+            | AskUserKind::SelectModelForGoal { goal_id, .. }
+            | AskUserKind::RecoverGoal { goal_id, .. } => self
+                .db
+                .get_goal(goal_id)
+                .ok()
+                .flatten()
+                .is_some_and(|goal| {
+                    Some(goal.state_version) == queued.goal_version
+                        && goal.project_id == queued.project_id
+                }),
+            AskUserKind::ClarifyChat { thread_id, .. }
+            | AskUserKind::ConfirmTerminalCmd { thread_id, .. } => match thread_id {
+                Some(id) => self
+                    .db
+                    .get_chat_thread(&queued.project_id, id)
+                    .ok()
+                    .flatten()
+                    .is_some(),
+                None => self
+                    .db
+                    .get_project(&queued.project_id)
+                    .ok()
+                    .flatten()
+                    .is_some(),
+            },
+        }
+    }
+
+    pub fn attention_question_count(&self) -> usize {
+        self.pending_questions.len()
+    }
+
+    fn refresh_attention(&mut self) {
+        self.attention_entries = self
+            .pending_questions
+            .iter()
+            .enumerate()
+            .map(|(index, queued)| {
+                let project = self
+                    .projects
+                    .iter()
+                    .find(|project| project.id == queued.project_id)
+                    .map_or(queued.project_id.as_str(), |project| project.name.as_str());
+                AttentionEntry {
+                    label: format!("{project} · {} · {}", queued.source, queued.prompt.question),
+                    target: AttentionTarget::Prompt(index),
+                }
+            })
+            .collect();
+        self.attention_entries.extend(
+            self.tasks
+                .iter()
+                .filter(|task| task.kind == TaskKind::Task && task.status == TaskStatus::Review)
+                .map(|task| AttentionEntry {
+                    label: format!("Review task · {}", task.title),
+                    target: AttentionTarget::Task(task.id.clone()),
+                }),
+        );
+        self.attention_entries.extend(
+            self.goals
+                .iter()
+                .filter(|goal| goal.status.can_approve())
+                .map(|goal| AttentionEntry {
+                    label: format!("Goal sign-off · {}", goal.title),
+                    target: AttentionTarget::Goal(PinnedGoalDecision::from_goal(goal)),
+                }),
+        );
+        self.attention_index = self
+            .attention_index
+            .min(self.attention_entries.len().saturating_sub(1));
+    }
+
+    fn open_attention(&mut self) {
+        self.attention_return = self.input_mode;
+        self.attention_index = 0;
+        self.refresh_attention();
+        self.input_mode = InputMode::Attention;
+    }
+
+    fn handle_attention_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.input_mode = self.attention_return,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.attention_index =
+                    (self.attention_index + 1).min(self.attention_entries.len().saturating_sub(1))
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.attention_index = self.attention_index.saturating_sub(1)
+            }
+            KeyCode::Enter | KeyCode::Char('d') => {
+                let Some(entry) = self.attention_entries.get(self.attention_index).cloned() else {
+                    return;
+                };
+                match entry.target {
+                    AttentionTarget::Prompt(index) => {
+                        let Some(queued) = self.pending_questions.remove(index) else {
+                            return;
+                        };
+                        if key.code == KeyCode::Char('d') {
+                            self.status_message = "Dismissed question".into();
+                            self.refresh_attention();
+                        } else if self.question_is_current(&queued) {
+                            self.present_question(queued, index);
+                        } else {
+                            self.status_message =
+                                "Question expired because its source changed".into();
+                            self.refresh_attention();
+                        }
+                    }
+                    AttentionTarget::Task(id) if key.code == KeyCode::Enter => {
+                        self.reload_or_report();
+                        if let Some(row) =
+                            self.tasks_in_col(2).iter().position(|task| task.id == id)
+                        {
+                            self.active_tab = ActiveTab::Board;
+                            self.board_focus = BoardFocus::Board;
+                            self.selected_col = 2;
+                            self.selected_row = row;
+                            self.input_mode = InputMode::Normal;
+                            self.refresh_selected_task_output();
+                            self.handle_board_key(key);
+                        } else {
+                            self.refresh_attention();
+                            self.status_message = "Task is no longer in Review".into();
+                        }
+                    }
+                    AttentionTarget::Goal(pinned) if key.code == KeyCode::Enter => {
+                        self.reload_or_report();
+                        if self.goals.iter().any(|goal| {
+                            goal.id == pinned.goal_id
+                                && goal.status.can_approve()
+                                && goal.state_version == pinned.state_version
+                                && goal.verified_tree_hash == pinned.verified_tree_hash
+                        }) {
+                            self.active_tab = ActiveTab::Board;
+                            self.open_goal_panel(pinned);
+                        } else {
+                            self.refresh_attention();
+                            self.status_message = "Goal sign-off changed".into();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn active_question_source(&self) -> Option<String> {
+        let queued = self.active_ask_pin.as_ref()?;
+        let project = self
+            .projects
+            .iter()
+            .find(|project| project.id == queued.project_id)
+            .map_or(queued.project_id.as_str(), |project| project.name.as_str());
+        Some(format!("{project} · {}", queued.source))
+    }
+
+    fn present_question(&mut self, queued: QueuedPrompt, position: usize) {
+        self.active_ask_position = position;
+        self.status_message = queued.prompt.question.clone();
+        self.active_ask = Some(queued.prompt.clone());
+        self.active_ask_pin = Some(queued);
         self.selected_ask_idx = 0;
         self.input_mode = InputMode::AskUserChoice;
+    }
+
+    fn open_ask_user(&mut self, prompt: AskUserPrompt) {
+        let queued = self.pin_question(prompt);
+        let matches_thread = match &queued.prompt.kind {
+            AskUserKind::ClarifyChat { thread_id, .. }
+            | AskUserKind::ConfirmTerminalCmd { thread_id, .. } => {
+                thread_id == &self.active_chat_thread
+            }
+            _ => true,
+        };
+        if self.active_ask.is_none()
+            && self.pending_questions.is_empty()
+            && self.input_mode == InputMode::Normal
+            && queued.project_id == self.active_project_id
+            && matches_thread
+        {
+            self.present_question(queued, 0);
+        } else {
+            self.pending_questions.push_back(queued);
+            if self.input_mode == InputMode::Attention {
+                self.refresh_attention();
+            }
+        }
     }
 
     fn handle_ask_user_choice_key(&mut self, key: KeyEvent) {
@@ -3706,8 +4645,14 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.active_ask = None;
+                if let Some(queued) = self.active_ask_pin.take() {
+                    self.pending_questions.insert(
+                        self.active_ask_position.min(self.pending_questions.len()),
+                        queued,
+                    );
+                }
                 self.input_mode = InputMode::Normal;
-                self.status_message = "Dismissed question".to_string();
+                self.status_message = "Question kept in Attention".into();
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if self.selected_ask_idx + 1 < total {
@@ -3762,8 +4707,31 @@ impl App {
     }
 
     fn resolve_ask_user(&mut self, prompt: AskUserPrompt, answer: &str) {
+        let busy = match &prompt.kind {
+            AskUserKind::SelectModelForRetry { .. }
+            | AskUserKind::ClarifyTask { .. }
+            | AskUserKind::RecoverTask { .. } => self.is_running(),
+            AskUserKind::SelectModelForGoal { .. }
+            | AskUserKind::ClarifyGoal { .. }
+            | AskUserKind::RecoverGoal { .. } => self.is_goal_running(),
+            AskUserKind::ClarifyChat { .. } => self.is_chat_running(),
+            AskUserKind::ConfirmTerminalCmd { .. } => false,
+        };
+        if busy {
+            if self.input_mode == InputMode::AskUserOtherInput {
+                self.set_input(answer.to_owned());
+            }
+            self.status_message = "Runner is busy. Try again when it finishes.".into();
+            return;
+        }
         self.active_ask = None;
         self.input_mode = InputMode::Normal;
+        if let Some(queued) = self.active_ask_pin.take()
+            && !self.question_is_current(&queued)
+        {
+            self.status_message = "Question expired because its source changed".into();
+            return;
+        }
         match prompt.kind {
             AskUserKind::SelectModelForRetry { task_id, agent } => {
                 if let Err(err) = self.db.update_task_agent_model(&task_id, &agent, answer) {
@@ -3788,13 +4756,15 @@ impl App {
             }
             AskUserKind::ClarifyChat {
                 project_id,
+                thread_id,
                 attachments,
             } => {
-                if project_id == self.active_project_id {
+                if project_id == self.active_project_id && thread_id == self.active_chat_thread {
                     self.active_tab = ActiveTab::Chat;
                 }
                 self.submit_project_chat_message(
                     project_id,
+                    thread_id,
                     &format!("Answer to `{}`: {answer}", prompt.question),
                     Some(attachments),
                 );
@@ -3967,6 +4937,7 @@ impl App {
             }
             AskUserKind::ConfirmTerminalCmd {
                 project_id,
+                thread_id,
                 command,
             } => {
                 if answer.trim().eq_ignore_ascii_case("Run command now") {
@@ -3974,9 +4945,13 @@ impl App {
                     let id =
                         self.job_manager
                             .spawn_terminal(project_id.clone(), cwd, command.clone());
+                    if let Some(thread) = &thread_id {
+                        self.chat_job_threads.insert(id.clone(), thread.clone());
+                    }
                     self.show_jobs_monitor = true;
-                    let _ = self.db.insert_chat_message(
+                    let _ = self.db.insert_chat_message_for_thread(
                         &project_id,
+                        thread_id.as_deref(),
                         ChatRole::System,
                         &format!("Approved & started terminal job `{id}`: `{command}`"),
                     );
@@ -4036,12 +5011,6 @@ impl App {
                 tail.trim().replace('\0', "")
             ));
         }
-        // Short-term project chat context (bounded to 4 recent turns / 1,500 chars)
-        if let Ok(chat_ctx) = format_recent_chat_history(&self.db, &task.project_id, "", 4, 1_500)
-            && !chat_ctx.is_empty()
-        {
-            injected.push_str(&chat_ctx);
-        }
         if !injected.is_empty() {
             enriched_task.description = if enriched_task.description.trim().is_empty() {
                 injected
@@ -4074,8 +5043,11 @@ impl App {
             return;
         }
         self.live_output.clear();
+        self.live_output_context = crate::markdown::OutputContext::default();
+        self.interrupted_task_output = None;
         self.running_task_id = Some(task.id.clone());
         self.running_started = Some(Instant::now());
+        self.task_last_output = None;
         self.status_message = format!(
             "Running `{}` with agent `{}`...",
             task.title, task.assigned_agent
@@ -4266,6 +5238,27 @@ impl App {
     }
 }
 
+fn run_activity_label(
+    started: Option<Instant>,
+    last_output: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> String {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return "Cancelling · waiting for agent to stop".into();
+    }
+
+    let seconds = last_output
+        .or(started)
+        .map_or(0, |at| at.elapsed().as_secs());
+    let clock = format!("{:02}:{:02}", seconds / 60, seconds % 60);
+    match (last_output.is_some(), seconds >= 30) {
+        (false, false) => "Waiting for first output".into(),
+        (false, true) => format!("No output yet · {clock} waiting"),
+        (true, false) => format!("Last output {clock} ago"),
+        (true, true) => format!("Quiet · last output {clock} ago"),
+    }
+}
+
 fn tail_chars(text: &str, max_chars: usize) -> &str {
     let start = text
         .char_indices()
@@ -4291,6 +5284,232 @@ fn read_run_log_tail(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn attention_queue_keeps_two_questions_and_the_composer_draft() {
+        let tmp = TempDir::new().expect("tempdir");
+        fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.insert_str_at_cursor("My draft");
+        for question in ["First request", "Second request"] {
+            app.open_ask_user(AskUserPrompt {
+                title: "Test".into(),
+                question: question.into(),
+                options: vec!["Cancel".into()],
+                kind: AskUserKind::ConfirmTerminalCmd {
+                    project_id: DEFAULT_PROJECT_ID.into(),
+                    thread_id: None,
+                    command: "unused".into(),
+                },
+            });
+        }
+        assert_eq!(app.input_mode, InputMode::ChatInput);
+        assert_eq!(app.attention_question_count(), 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        app.handle_attention_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_attention_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.active_ask.as_ref().expect("second opened").question,
+            "Second request"
+        );
+        app.handle_ask_user_choice_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.open_attention();
+        app.handle_attention_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.active_ask.as_ref().expect("first").question,
+            "First request"
+        );
+        app.handle_ask_user_choice_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.open_attention();
+        app.handle_attention_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.active_ask.as_ref().expect("second").question,
+            "Second request"
+        );
+        app.handle_ask_user_choice_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.enter_chat_input();
+        assert_eq!(app.input_buffer, "My draft");
+        assert_eq!(app.attention_question_count(), 0);
+    }
+
+    #[test]
+    fn attention_queue_rejects_changed_goal_before_opening_signoff() {
+        let tmp = TempDir::new().expect("tempdir");
+        fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db = Database::open_in_memory().expect("db");
+        let mut goal = Goal::new(
+            DEFAULT_PROJECT_ID,
+            "Ready",
+            "Verified goal",
+            "cargo test",
+            "codex",
+            "",
+        );
+        goal.status = GoalStatus::AwaitingFinalSignOff;
+        goal.verified_tree_hash = Some("first".into());
+        db.insert_goal(&goal).expect("goal");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        app.open_attention();
+        assert_eq!(app.attention_entries.len(), 1);
+        app.db.acquire_goal_lease(&goal.id, "test").expect("lease");
+        goal.verified_tree_hash = Some("changed".into());
+        app.db.update_goal_fenced(&goal, "test").expect("change");
+        app.handle_attention_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.input_mode, InputMode::Attention);
+        assert!(app.pinned_goal_decision.is_none());
+        assert_eq!(app.status_message, "Goal sign-off changed");
+    }
+
+    #[test]
+    fn chat_threads_keep_drafts_and_late_replies_in_their_origin() {
+        let tmp = TempDir::new().expect("tempdir");
+        fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let thread = app
+            .db
+            .create_chat_thread(DEFAULT_PROJECT_ID, "One")
+            .expect("thread");
+        app.switch_chat_context(DEFAULT_PROJECT_ID.into(), Some(thread.id.clone()));
+        app.chat_draft = "thread draft".into();
+        app.chat_attachments = vec!["thread.md".into()];
+        app.switch_chat_context(DEFAULT_PROJECT_ID.into(), None);
+        let mut files = Vec::new();
+        app.db
+            .insert_chat_message(DEFAULT_PROJECT_ID, ChatRole::Assistant, "MAIN_ONLY")
+            .expect("main");
+        app.db
+            .insert_chat_message_for_thread(
+                DEFAULT_PROJECT_ID,
+                Some(&thread.id),
+                ChatRole::Assistant,
+                "THREAD_ONLY",
+            )
+            .expect("named");
+        let dispatch = dispatch_chat_input(
+            tmp.path(),
+            &app.db,
+            DEFAULT_PROJECT_ID,
+            Some(&thread.id),
+            &mut files,
+            "Continue the task",
+        )
+        .expect("prompt");
+        let ChatDispatch::DelegateToAgent { prompt } = dispatch else {
+            panic!("expected agent prompt");
+        };
+        assert!(prompt.contains("THREAD_ONLY"));
+        assert!(!prompt.contains("MAIN_ONLY"));
+        assert!(app.chat_draft.is_empty());
+        assert!(app.chat_attachments.is_empty());
+        let (tx, rx) = mpsc::channel();
+        app.chat_rx = Some(rx);
+        tx.send(ChatRunnerMessage::Finished {
+            project_id: DEFAULT_PROJECT_ID.into(),
+            thread_id: Some(thread.id.clone()),
+            attachments: Vec::new(),
+            outcome: Ok(aiboard_runner::RunOutcome {
+                status: RunStatus::Passed,
+                exit_code: Some(0),
+                duration_ms: 1,
+                output: "late reply".into(),
+            }),
+        })
+        .expect("reply");
+        app.poll_chat_runner();
+        assert_eq!(app.chat_messages.len(), 1);
+        assert_eq!(app.chat_messages[0].content, "MAIN_ONLY");
+        app.switch_chat_context(DEFAULT_PROJECT_ID.into(), Some(thread.id));
+        app.reload().expect("reload");
+        assert_eq!(
+            app.chat_messages.last().expect("reply").content,
+            "late reply"
+        );
+        assert_eq!(app.chat_draft, "thread draft");
+        assert_eq!(app.chat_attachments, ["thread.md"]);
+    }
+
+    #[test]
+    fn live_run_status_uses_received_output_and_reports_cancellation_and_disconnect() {
+        use std::time::Duration;
+
+        let tmp = TempDir::new().expect("tempdir");
+        fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let (task_tx, task_rx) = mpsc::channel();
+        let (chat_tx, chat_rx) = mpsc::channel();
+        app.running_rx = Some(task_rx);
+        app.running_task_id = Some("test-task".into());
+        app.chat_rx = Some(chat_rx);
+        app.chat_run_project = Some(DEFAULT_PROJECT_ID.into());
+        app.running_started = Some(Instant::now() - Duration::from_secs(45));
+        app.chat_started = Some(Instant::now());
+        app.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
+        app.chat_cancel_flag = Some(Arc::new(AtomicBool::new(false)));
+
+        assert!(app.task_activity_label().starts_with("No output yet"));
+        assert_eq!(app.chat_activity_label(), "Waiting for first output");
+        task_tx
+            .send(RunnerMessage::Chunk("task output".into()))
+            .expect("send task output");
+        chat_tx
+            .send(ChatRunnerMessage::Chunk("\x1b[0m".into()))
+            .expect("send styling");
+        app.poll_runner();
+        assert!(app.task_activity_label().starts_with("Last output"));
+        assert_eq!(app.chat_activity_label(), "Waiting for first output");
+
+        app.task_last_output = Some(Instant::now() - Duration::from_secs(42));
+        assert!(app.task_activity_label().starts_with("Quiet · last output"));
+        task_tx
+            .send(RunnerMessage::Chunk("task resumed".into()))
+            .expect("send task output");
+        chat_tx
+            .send(ChatRunnerMessage::Chunk("chat output".into()))
+            .expect("send chat output");
+        app.poll_runner();
+        assert!(app.task_activity_label().starts_with("Last output"));
+        assert!(app.chat_activity_label().starts_with("Last output"));
+
+        app.active_tab = ActiveTab::Chat;
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(app.chat_activity_label().starts_with("Cancelling"));
+        assert!(app.task_activity_label().starts_with("Last output"));
+        app.chat_cancel_flag
+            .as_ref()
+            .expect("flag")
+            .store(false, Ordering::Relaxed);
+
+        app.input_mode = InputMode::ViewLiveOutput;
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(app.task_activity_label().starts_with("Cancelling"));
+        assert!(app.chat_activity_label().starts_with("Last output"));
+
+        drop(task_tx);
+        app.poll_runner();
+        assert!(!app.is_running());
+        assert!(
+            app.active_output_text()
+                .starts_with("Error: Task runner stopped")
+        );
+        assert!(app.active_output_text().contains("task resumed"));
+        app.input_mode = InputMode::Normal;
+        assert!(!app.active_output_text().contains("task resumed"));
+        assert!(
+            app.status_message
+                .contains("Task runner stopped without a result")
+        );
+        drop(chat_tx);
+        app.poll_runner();
+        assert!(!app.is_chat_running());
+        assert!(
+            app.status_message
+                .contains("Chat runner stopped without a result")
+        );
+    }
 
     #[test]
     fn batch_attach_is_atomic_and_deduplicates_for_board_and_chat() {
@@ -4353,6 +5572,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('a')));
         assert_eq!(app.db.get_task(&task.id).expect("read"), Some(task));
         app.handle_key(key(KeyCode::Esc));
+        app.selected_task_output = "Waiting result".into();
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.active_output_text(), "Waiting result");
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
@@ -4417,6 +5637,15 @@ mod tests {
         app.handle_key(key(KeyCode::Char('h')));
         assert!(app.is_selected_task_running());
         assert_eq!(app.active_output_text(), "Live stream from running task");
+        // A reload after the other task completes must keep the focused saved log.
+        app.handle_key(key(KeyCode::Char('l')));
+        app.handle_key(key(KeyCode::Enter));
+        app.running_rx = None;
+        app.selected_col = 1;
+        app.reload().expect("reload while output is focused");
+        assert_eq!(app.output_view_task_title, "Completed task");
+        assert_eq!(app.active_output_text(), "Completed task report output");
+        assert!(app.can_approve_task());
     }
 
     #[test]
@@ -4522,6 +5751,25 @@ mod tests {
     }
 
     #[test]
+    fn live_log_tail_keeps_context_hidden_when_its_opener_scrolls_out() {
+        let tmp = TempDir::new().expect("tempdir");
+        fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        app.append_live_output("<recent_chat_history>\n");
+        app.append_live_output(&"HIDDEN_CONTEXT\n".repeat(8_000));
+        assert!(!app.live_output.contains("<recent_chat_history>"));
+        let mut view = crate::markdown::OutputLayout::default();
+        let rows = view.rows(&app.live_output, 80, true, &app.live_output_context);
+        assert_eq!(rows[0].to_string(), "Technical context hidden");
+
+        app.append_live_output("</recent_chat_history>\nCompiling project\n");
+        let rows = view.rows(&app.live_output, 80, true, &app.live_output_context);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].to_string(), "Compiling project");
+    }
+
+    #[test]
     fn live_output_truncation_handles_multibyte_utf8_without_panic() {
         let tmp = TempDir::new().expect("tempdir");
         let db = Database::open_in_memory().expect("db");
@@ -4603,6 +5851,7 @@ Available models:
             "Need clarification.\n[ASK_USER] เลือก database ตัวไหน? | SQLite | PostgreSQL",
             AskUserKind::ClarifyChat {
                 project_id: DEFAULT_PROJECT_ID.into(),
+                thread_id: None,
                 attachments: Vec::new(),
             },
         )
@@ -4751,6 +6000,7 @@ Available models:
         app.chat_rx = Some(rx);
         tx.send(ChatRunnerMessage::Finished {
             project_id: origin.id.clone(),
+            thread_id: None,
             attachments: vec!["origin-only.md".into()],
             outcome: Ok(aiboard_runner::RunOutcome {
                 status: RunStatus::Passed,
@@ -4761,12 +6011,16 @@ Available models:
         })
         .expect("completion");
         app.poll_chat_runner();
+        assert_eq!(app.attention_question_count(), 1);
+        app.open_attention();
+        app.handle_attention_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let ask = app.active_ask.clone().expect("question");
         assert!(ask.title.contains("Origin"));
         assert_eq!(
             ask.kind,
             AskUserKind::ClarifyChat {
                 project_id: origin.id.clone(),
+                thread_id: None,
                 attachments: vec!["origin-only.md".into()],
             }
         );
@@ -4813,6 +6067,7 @@ Available models:
         app.chat_rx = Some(rx);
         tx.send(ChatRunnerMessage::Finished {
             project_id: DEFAULT_PROJECT_ID.to_string(),
+            thread_id: None,
             attachments: Vec::new(),
             outcome: Ok(aiboard_runner::RunOutcome {
                 status: RunStatus::Cancelled,

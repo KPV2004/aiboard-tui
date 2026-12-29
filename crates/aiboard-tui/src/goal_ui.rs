@@ -499,6 +499,7 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
                 .add_modifier(Modifier::BOLD),
         ));
     } else if view.pinned.status.can_approve() {
+        actions.push(Span::raw(" [v] Compact "));
         actions.push(Span::styled(
             " [a] Approve & Merge ",
             Style::default()
