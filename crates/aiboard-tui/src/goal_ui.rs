@@ -46,6 +46,8 @@ pub struct GoalInspectorView<'a> {
     pub live_phase: Option<&'a str>,
     pub live_output: &'a str,
     pub worktree_diff: &'a str,
+    pub worktree_patch: &'a str,
+    pub show_code_diff: bool,
     pub spinner: &'a str,
     pub pulse: &'a str,
     pub elapsed: &'a str,
@@ -434,34 +436,72 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
         );
     frame.render_widget(files_box, left_split[1]);
 
-    // Right: Clean Markdown-rendered Agent Report / Live Output
+    // Right: Clean Markdown-rendered Agent Report / Live Output OR Syntax-Colored Code Diff
     let right_width = usize::from(mid[1].width.saturating_sub(4)).max(24);
-    let stream_lines: Vec<Line<'static>> = if view.live_output.trim().is_empty() {
-        vec![
-            Line::from(Span::styled(
-                if view.is_running {
-                    format!(
-                        "{} {} Agent is working on your Goal...",
-                        view.spinner, view.pulse
-                    )
-                } else {
-                    "Agent report and live output will appear here.".to_string()
-                },
-                Style::default().fg(if view.is_running {
-                    ACCENT_CYAN
-                } else {
-                    TEXT_MUTED
-                }),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                format!("Goal: {}", view.goal.objective),
-                Style::default().fg(TEXT_SECONDARY),
-            )),
-        ]
+    let (stream_lines, right_title): (Vec<Line<'static>>, &str) = if view.show_code_diff {
+        let diff_lines = if view.worktree_patch.trim().is_empty() {
+            vec![Line::from(Span::styled(
+                "No code changes in worktree yet.",
+                Style::default().fg(TEXT_MUTED),
+            ))]
+        } else {
+            view.worktree_patch
+                .lines()
+                .map(|line| {
+                    let style = if line.starts_with("diff --git")
+                        || line.starts_with("+++")
+                        || line.starts_with("---")
+                        || line.starts_with("new file:")
+                    {
+                        Style::default()
+                            .fg(ACCENT_CYAN)
+                            .add_modifier(Modifier::BOLD)
+                    } else if line.starts_with("@@") {
+                        Style::default().fg(ACCENT_AMBER)
+                    } else if line.starts_with('+') {
+                        Style::default().fg(ACCENT_GREEN)
+                    } else if line.starts_with('-') {
+                        Style::default().fg(ACCENT_RED)
+                    } else {
+                        Style::default().fg(TEXT_PRIMARY)
+                    };
+                    Line::from(Span::styled(line.to_string(), style))
+                })
+                .collect()
+        };
+        (diff_lines, " Code Diff (j/k scroll · d Summary) ")
+    } else if view.live_output.trim().is_empty() {
+        (
+            vec![
+                Line::from(Span::styled(
+                    if view.is_running {
+                        format!(
+                            "{} {} Agent is working on your Goal...",
+                            view.spinner, view.pulse
+                        )
+                    } else {
+                        "Agent report and live output will appear here.".to_string()
+                    },
+                    Style::default().fg(if view.is_running {
+                        ACCENT_CYAN
+                    } else {
+                        TEXT_MUTED
+                    }),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("Goal: {}", view.goal.objective),
+                    Style::default().fg(TEXT_SECONDARY),
+                )),
+            ],
+            " Agent Output & Summary (j/k scroll · d Code Diff) ",
+        )
     } else {
         let cleaned = simplify_file_links(view.live_output);
-        render_markdown(&cleaned, right_width)
+        (
+            render_markdown(&cleaned, right_width),
+            " Agent Output & Summary (j/k scroll · d Code Diff) ",
+        )
     };
     let stream_box = Paragraph::new(stream_lines)
         .wrap(Wrap { trim: false })
@@ -470,13 +510,15 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(if view.is_running {
+                .border_style(Style::default().fg(if view.show_code_diff {
+                    ACCENT_CYAN
+                } else if view.is_running {
                     BORDER_LIVE
                 } else {
                     BORDER_MUTED
                 }))
                 .padding(Padding::horizontal(1))
-                .title(" Agent Output & Summary (j/k scroll) "),
+                .title(right_title),
         );
     frame.render_widget(stream_box, mid[1]);
 
@@ -569,6 +611,17 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
                 .add_modifier(Modifier::BOLD),
         ));
     }
+    actions.push(Span::raw("  "));
+    actions.push(Span::styled(
+        if view.show_code_diff {
+            " [d] Summary "
+        } else {
+            " [d] Code Diff "
+        },
+        Style::default()
+            .fg(ACCENT_CYAN)
+            .add_modifier(Modifier::BOLD),
+    ));
     actions.push(Span::styled(
         "   [j/k] Scroll   [Esc] Close",
         Style::default().fg(TEXT_MUTED),

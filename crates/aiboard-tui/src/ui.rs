@@ -161,6 +161,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
                     live_phase: app.goal_live_phase.as_deref(),
                     live_output: &app.goal_live_output,
                     worktree_diff: &app.goal_worktree_diff,
+                    worktree_patch: &app.goal_worktree_patch,
+                    show_code_diff: app.goal_show_code_diff,
                     spinner: app.spinner_frame(),
                     pulse: app.pulse_bar(),
                     elapsed: &elapsed,
@@ -2375,7 +2377,7 @@ fn draw_compact_goal_approval(
     let (message, actions) = if current {
         (
             "Approve to merge the verified changes.",
-            " a Approve & merge · v Details · Esc close ",
+            " a Approve & merge · d Diff · v Details · Esc close ",
         )
     } else {
         (
@@ -2751,6 +2753,17 @@ mod tests {
         assert!(render_to_string(&app, 120, 40).contains("Check History"));
         app.handle_key(key(KeyCode::Char('v')));
         assert!(render_to_string(&app, 120, 40).contains("Approve Goal"));
+        // Pressing `d` from compact sign-off jumps straight into the Code Diff viewer
+        app.handle_key(key(KeyCode::Char('d')));
+        app.goal_worktree_patch =
+            "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old_line\n+new_line\n"
+                .to_string();
+        let diff_view = render_to_string(&app, 120, 40);
+        assert!(diff_view.contains("Code Diff"));
+        assert!(diff_view.contains("+new_line"));
+        assert!(diff_view.contains("-old_line"));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(render_to_string(&app, 120, 40).contains("Agent Output & Summary"));
         assert_eq!(
             app.pinned_goal_decision.as_ref().expect("pinned").goal_id,
             goal.id

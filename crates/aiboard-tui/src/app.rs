@@ -445,6 +445,8 @@ pub struct App {
     pub goal_live_phase: Option<String>,
     pub goal_live_output: String,
     pub goal_worktree_diff: String,
+    pub goal_worktree_patch: String,
+    pub goal_show_code_diff: bool,
     pub goal_started: Option<Instant>,
     pub goal_modal_scroll: u16,
     pub show_goal_details: bool,
@@ -575,6 +577,8 @@ impl App {
             goal_live_phase: None,
             goal_live_output: String::new(),
             goal_worktree_diff: String::new(),
+            goal_worktree_patch: String::new(),
+            goal_show_code_diff: false,
             goal_started: None,
             goal_modal_scroll: 0,
             show_goal_details: false,
@@ -1400,6 +1404,7 @@ impl App {
             .filter(|p| p.is_dir())
         else {
             self.goal_worktree_diff.clear();
+            self.goal_worktree_patch.clear();
             return;
         };
         let status_out = std::process::Command::new("git")
@@ -1427,6 +1432,52 @@ impl App {
             combined.push_str(stat_out.trim_end());
         }
         self.goal_worktree_diff = combined;
+
+        // Also capture the full unified code diff (plus untracked new files, bounded to 128 KB)
+        const MAX_PATCH_BYTES: usize = 128 * 1024;
+        let mut patch = std::process::Command::new("git")
+            .args(["diff", "--no-color", "HEAD"])
+            .current_dir(&wt)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+
+        if patch.len() < MAX_PATCH_BYTES {
+            let untracked = std::process::Command::new("git")
+                .args(["ls-files", "--others", "--exclude-standard"])
+                .current_dir(&wt)
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            for rel in untracked.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if rel.starts_with(".aiboard/") || patch.len() >= MAX_PATCH_BYTES {
+                    continue;
+                }
+                let full = wt.join(rel);
+                if let Ok(content) = fs::read_to_string(&full) {
+                    patch.push_str(&format!("\ndiff --git a/{rel} b/{rel}\nnew file: {rel}\n"));
+                    for line in content.lines().take(200) {
+                        patch.push('+');
+                        patch.push_str(line);
+                        patch.push('\n');
+                        if patch.len() >= MAX_PATCH_BYTES {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if patch.len() > MAX_PATCH_BYTES {
+            let mut end = MAX_PATCH_BYTES;
+            while end > 0 && !patch.is_char_boundary(end) {
+                end -= 1;
+            }
+            patch.truncate(end);
+            patch.push_str("\n... (diff truncated at 128 KB)\n");
+        }
+        self.goal_worktree_patch = patch;
     }
 
     fn append_goal_live_output(&mut self, text: &str) {
@@ -3139,10 +3190,10 @@ impl App {
                     self.refresh_goal_worktree_diff();
                 }
                 Ok(GoalLoopEvent::Stopped {
+                    goal_id,
                     status,
                     reason,
                     detail,
-                    ..
                 }) => {
                     stopped = true;
                     self.goal_live_phase = None;
@@ -3160,6 +3211,14 @@ impl App {
                         reason.as_str()
                     );
                     self.reload_or_report();
+                    // Refresh live Goal Inspector header/actions if user was watching this running Goal
+                    if let Some(pinned) = &self.pinned_goal_decision
+                        && pinned.goal_id == goal_id
+                        && !pinned.status.can_approve()
+                        && let Some(updated) = self.goals.iter().find(|g| g.id == goal_id)
+                    {
+                        self.pinned_goal_decision = Some(PinnedGoalDecision::from_goal(updated));
+                    }
                     self.refresh_goal_worktree_diff();
                     break;
                 }
@@ -3311,6 +3370,7 @@ impl App {
 
     fn open_goal_panel(&mut self, pinned: PinnedGoalDecision) {
         self.show_goal_details = !pinned.status.can_approve();
+        self.goal_show_code_diff = false;
         self.pinned_goal_decision = Some(pinned);
         self.goal_modal_scroll = 0;
         self.input_mode = InputMode::GoalDecision;
@@ -3326,11 +3386,23 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.pinned_goal_decision = None;
+                self.goal_show_code_diff = false;
                 self.input_mode = InputMode::Normal;
                 self.status_message = "Closed Goal Inspector".to_string();
             }
+            KeyCode::Char('d') if key.modifiers.is_empty() => {
+                self.goal_show_code_diff = !self.goal_show_code_diff;
+                if self.goal_show_code_diff && !self.show_goal_details {
+                    self.show_goal_details = true;
+                }
+                self.goal_modal_scroll = 0;
+                self.refresh_goal_worktree_diff();
+            }
             KeyCode::Char('v') if key.modifiers.is_empty() && pinned.status.can_approve() => {
                 self.show_goal_details = !self.show_goal_details;
+                if !self.show_goal_details {
+                    self.goal_show_code_diff = false;
+                }
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 self.goal_modal_scroll = self.goal_modal_scroll.saturating_add(1);
@@ -4652,9 +4724,19 @@ impl App {
             }
             _ => true,
         };
+        let watching_same_goal = self.input_mode == InputMode::GoalDecision
+            && self.pinned_goal_decision.as_ref().is_some_and(|pinned| {
+                matches!(
+                    &queued.prompt.kind,
+                    AskUserKind::SelectModelForGoal { goal_id, .. }
+                        | AskUserKind::ClarifyGoal { goal_id }
+                        | AskUserKind::RecoverGoal { goal_id, .. }
+                        if goal_id == &pinned.goal_id
+                )
+            });
         if self.active_ask.is_none()
             && self.pending_questions.is_empty()
-            && self.input_mode == InputMode::Normal
+            && (self.input_mode == InputMode::Normal || watching_same_goal)
             && queued.project_id == self.active_project_id
             && matches_thread
         {
