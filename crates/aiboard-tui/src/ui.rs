@@ -144,6 +144,21 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             "Deterministic verify command (e.g. cargo test --workspace) · Enter launch · Esc back",
             ACCENT_MAGENTA,
         ),
+        InputMode::EditGoalTitle => draw_text_input_modal(
+            frame,
+            app,
+            " Edit Goal — Step 1/2: Title / Objective ",
+            "Update Goal title/objective (Ctrl+A select all) · Enter next · Esc cancel",
+            ACCENT_MAGENTA,
+        ),
+        InputMode::EditGoalVerifyCmd => draw_text_input_modal(
+            frame,
+            app,
+            " Edit Goal — Step 2/2: Verify Command ",
+            "Update deterministic verify command · Enter save · Esc back",
+            ACCENT_CYAN,
+        ),
+        InputMode::ConfirmDeleteGoal => draw_confirm_delete_goal_modal(frame, app),
         InputMode::GoalDecision => {
             if let (Some(pinned), Some(goal)) = (&app.pinned_goal_decision, app.inspector_goal()) {
                 if pinned.status.can_approve()
@@ -1931,6 +1946,52 @@ fn draw_task_editor(frame: &mut Frame<'_>, app: &App) {
     );
 }
 
+fn draw_confirm_delete_goal_modal(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(56, 24, frame.area());
+    frame.render_widget(Clear, area);
+    let title = app
+        .deleting_goal_id
+        .as_deref()
+        .and_then(|id| app.goals.iter().find(|g| g.id == id))
+        .map(|g| g.title.as_str())
+        .unwrap_or("(unknown goal)");
+    let lines = vec![
+        Line::from(Span::styled(
+            format!("Delete Goal `{title}` and its worktree?"),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "This removes the Goal record, verification history, and isolated worktree.",
+            Style::default().fg(TEXT_MUTED),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                " [y / Enter] Delete ",
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_RED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("   "),
+            Span::styled(
+                " [n / Esc] Cancel ",
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(BORDER_MUTED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    let modal = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" Confirm Delete Goal ", BORDER_DANGER));
+    frame.render_widget(modal, area);
+}
+
 fn draw_confirm_delete_modal(frame: &mut Frame<'_>, app: &App) {
     let area = centered_rect(56, 22, frame.area());
     frame.render_widget(Clear, area);
@@ -3446,5 +3507,82 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(app.chat_scroll, None);
+    }
+
+    #[test]
+    fn goal_crud_edit_switch_agent_and_delete_in_inspector() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let g1 = aiboard_core::Goal::new(
+            app.active_project_id.clone(),
+            "Goal One",
+            "Goal One",
+            "cargo test",
+            "agy",
+            "",
+        );
+        let g2 = aiboard_core::Goal::new(
+            app.active_project_id.clone(),
+            "Goal Two",
+            "Goal Two",
+            "cargo check",
+            "codex",
+            "",
+        );
+        app.db.insert_goal(&g1).expect("g1");
+        app.db.insert_goal(&g2).expect("g2");
+        app.reload().expect("reload");
+
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('V')));
+        assert_eq!(app.input_mode, InputMode::GoalDecision);
+
+        // Edit current Goal title & verify_cmd
+        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(app.input_mode, InputMode::EditGoalTitle);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_paste("Updated Goal Title");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::EditGoalVerifyCmd);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_paste("cargo test -p aiboard-core");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::GoalDecision);
+        assert!(app.goals.iter().any(
+            |g| g.title == "Updated Goal Title" && g.verify_cmd == "cargo test -p aiboard-core"
+        ));
+
+        // Switch between multiple Goals with `]`
+        let before_id = app
+            .pinned_goal_decision
+            .as_ref()
+            .expect("pinned")
+            .goal_id
+            .clone();
+        app.handle_key(key(KeyCode::Char(']')));
+        let after_id = app
+            .pinned_goal_decision
+            .as_ref()
+            .expect("pinned")
+            .goal_id
+            .clone();
+        assert_ne!(before_id, after_id);
+
+        // Cycle Goal agent with `A`
+        let prev_agent = app.inspector_goal().expect("goal").agent.clone();
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        let next_agent = app.inspector_goal().expect("goal").agent.clone();
+        assert_ne!(prev_agent, next_agent);
+
+        // Delete Goal with `D` + `y`
+        let count_before = app.goals.len();
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+        assert_eq!(app.input_mode, InputMode::ConfirmDeleteGoal);
+        let confirm = render_to_string(&app, 100, 30);
+        assert!(confirm.contains("Confirm Delete Goal"));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.goals.len(), count_before - 1);
     }
 }

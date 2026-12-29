@@ -616,14 +616,14 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
         if view.show_code_diff {
             " [d] Summary "
         } else {
-            " [d] Code Diff "
+            " [d] Diff "
         },
         Style::default()
             .fg(ACCENT_CYAN)
             .add_modifier(Modifier::BOLD),
     ));
     actions.push(Span::styled(
-        "   [j/k] Scroll   [Esc] Close",
+        "  [n] New  [e] Edit  [D] Del  [A] Agent  [T] Run Task  [[]/[]] Switch  [Esc] Close",
         Style::default().fg(TEXT_MUTED),
     ));
     frame.render_widget(Paragraph::new(Line::from(actions)), rows[2]);

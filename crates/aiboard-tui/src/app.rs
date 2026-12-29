@@ -105,6 +105,9 @@ pub enum InputMode {
     NewGoldenPrompt,
     NewGoalTitle,
     NewGoalVerifyCmd,
+    EditGoalTitle,
+    EditGoalVerifyCmd,
+    ConfirmDeleteGoal,
     GoalDecision,
 }
 
@@ -452,6 +455,8 @@ pub struct App {
     pub show_goal_details: bool,
     pub pinned_goal_decision: Option<PinnedGoalDecision>,
     pub pending_goal_title: String,
+    pub editing_goal_id: Option<String>,
+    pub deleting_goal_id: Option<String>,
     pub selected_proposal_category_idx: usize,
     pub pending_proposal_category: ProposalCategory,
     pub pending_proposal_title: String,
@@ -584,6 +589,8 @@ impl App {
             show_goal_details: false,
             pinned_goal_decision: None,
             pending_goal_title: String::new(),
+            editing_goal_id: None,
+            deleting_goal_id: None,
             selected_proposal_category_idx: 0,
             pending_proposal_category: ProposalCategory::SkillUpdate,
             pending_proposal_title: String::new(),
@@ -940,7 +947,12 @@ impl App {
     pub fn handle_paste(&mut self, pasted: &str) {
         if matches!(
             self.input_mode,
-            InputMode::EditTaskTitle | InputMode::EditTaskDescription
+            InputMode::EditTaskTitle
+                | InputMode::EditTaskDescription
+                | InputMode::NewGoalTitle
+                | InputMode::NewGoalVerifyCmd
+                | InputMode::EditGoalTitle
+                | InputMode::EditGoalVerifyCmd
         ) {
             self.insert_str_at_cursor(pasted);
             return;
@@ -1989,6 +2001,18 @@ impl App {
             }
             InputMode::NewGoalVerifyCmd => {
                 self.handle_new_goal_verify_cmd_key(key);
+                return;
+            }
+            InputMode::EditGoalTitle => {
+                self.handle_edit_goal_title_key(key);
+                return;
+            }
+            InputMode::EditGoalVerifyCmd => {
+                self.handle_edit_goal_verify_cmd_key(key);
+                return;
+            }
+            InputMode::ConfirmDeleteGoal => {
+                self.handle_confirm_delete_goal_key(key);
                 return;
             }
             InputMode::GoalDecision => {
@@ -3211,6 +3235,29 @@ impl App {
                         reason.as_str()
                     );
                     self.reload_or_report();
+                    // Allow Goal worker output to create follow-up Board tasks or memory lessons
+                    if !self.goal_live_output.is_empty()
+                        && let Some(goal_proj) = self
+                            .goals
+                            .iter()
+                            .find(|g| g.id == goal_id)
+                            .map(|g| g.project_id.clone())
+                    {
+                        let base_dir = self.project_root_for(&goal_proj);
+                        if let Ok(actions) = execute_agent_actions(
+                            &base_dir,
+                            &self.db,
+                            &goal_proj,
+                            &self.goal_live_output,
+                        ) && !actions.is_empty()
+                        {
+                            self.append_goal_live_output(&format!(
+                                "\nExecuted Goal Actions:\n- {}\n",
+                                actions.join("\n- ")
+                            ));
+                            self.reload_or_report();
+                        }
+                    }
                     // Refresh live Goal Inspector header/actions if user was watching this running Goal
                     if let Some(pinned) = &self.pinned_goal_decision
                         && pinned.goal_id == goal_id
@@ -3363,6 +3410,131 @@ impl App {
         }
     }
 
+    fn handle_edit_goal_title_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.editing_goal_id = None;
+                self.pending_goal_title.clear();
+                self.input_mode = InputMode::GoalDecision;
+                self.status_message = "Cancelled editing Goal".to_string();
+            }
+            KeyCode::Enter => {
+                let title = self.input_buffer.trim().to_string();
+                if title.is_empty() {
+                    self.status_message = "Error: Goal title cannot be empty".to_string();
+                    return;
+                }
+                self.pending_goal_title = title;
+                let existing_verify = self
+                    .editing_goal_id
+                    .as_deref()
+                    .and_then(|id| self.goals.iter().find(|g| g.id == id))
+                    .map(|g| g.verify_cmd.clone())
+                    .unwrap_or_else(|| "cargo test --offline --workspace".to_string());
+                self.set_input(existing_verify);
+                self.input_mode = InputMode::EditGoalVerifyCmd;
+                self.status_message = "Edit Goal — Step 2/2: Verify command".to_string();
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_edit_goal_verify_cmd_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                let prev = self.pending_goal_title.clone();
+                self.set_input(prev);
+                self.input_mode = InputMode::EditGoalTitle;
+                self.status_message = "Back to Goal title".to_string();
+            }
+            KeyCode::Enter => {
+                let verify_cmd = self.input_buffer.trim().to_string();
+                if verify_cmd.is_empty() {
+                    self.status_message = "Error: Verify command cannot be empty".to_string();
+                    return;
+                }
+                if let Some(goal_id) = self.editing_goal_id.take() {
+                    let title = self.pending_goal_title.clone();
+                    match self
+                        .db
+                        .update_goal_details(&goal_id, &title, &title, &verify_cmd)
+                    {
+                        Ok(()) => {
+                            self.reload_or_report();
+                            if let Some(updated) = self.goals.iter().find(|g| g.id == goal_id) {
+                                self.pinned_goal_decision =
+                                    Some(PinnedGoalDecision::from_goal(updated));
+                            }
+                            self.status_message = format!("Updated Goal `{title}`");
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Error: Failed to update Goal — {err}");
+                        }
+                    }
+                }
+                self.clear_input();
+                self.pending_goal_title.clear();
+                self.input_mode = InputMode::GoalDecision;
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_confirm_delete_goal_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                if let Some(goal_id) = self.deleting_goal_id.take() {
+                    if self.running_goal_id.as_deref() == Some(goal_id.as_str())
+                        && let Some(flags) = &self.goal_flags
+                    {
+                        flags.cancel.store(true, Ordering::Relaxed);
+                    }
+                    if let Some(goal) = self.goals.iter().find(|g| g.id == goal_id).cloned()
+                        && let Some(wt) = goal.worktree_path.as_deref()
+                    {
+                        let wt_path = PathBuf::from(wt);
+                        if wt_path.exists() {
+                            let proj_root = self.project_root_for(&goal.project_id);
+                            let _ = std::process::Command::new("git")
+                                .args(["worktree", "remove", "--force", wt])
+                                .current_dir(&proj_root)
+                                .output();
+                            if wt_path.exists() {
+                                let _ = fs::remove_dir_all(&wt_path);
+                            }
+                        }
+                    }
+                    match self.db.delete_goal(&goal_id) {
+                        Ok(()) => {
+                            self.pinned_goal_decision = None;
+                            self.goal_show_code_diff = false;
+                            self.input_mode = InputMode::Normal;
+                            self.reload_or_report();
+                            self.status_message = format!("Deleted Goal `{goal_id}`");
+                        }
+                        Err(err) => {
+                            self.input_mode = InputMode::GoalDecision;
+                            self.status_message = format!("Error: Failed to delete Goal — {err}");
+                        }
+                    }
+                } else {
+                    self.input_mode = InputMode::Normal;
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.deleting_goal_id = None;
+                self.input_mode = InputMode::GoalDecision;
+                self.status_message = "Cancelled deleting Goal".to_string();
+            }
+            _ => {}
+        }
+    }
+
     pub fn inspector_goal(&self) -> Option<&Goal> {
         let pinned = self.pinned_goal_decision.as_ref()?;
         self.goals.iter().find(|goal| goal.id == pinned.goal_id)
@@ -3402,6 +3574,86 @@ impl App {
                 self.show_goal_details = !self.show_goal_details;
                 if !self.show_goal_details {
                     self.goal_show_code_diff = false;
+                }
+            }
+            KeyCode::Char('n') => {
+                self.pinned_goal_decision = None;
+                self.goal_show_code_diff = false;
+                self.clear_input();
+                self.pending_goal_title.clear();
+                self.input_mode = InputMode::NewGoalTitle;
+                self.status_message =
+                    "New Goal-Driven RSI — Step 1/2: Enter goal title".to_string();
+            }
+            KeyCode::Char('e') => {
+                if let Some(goal) = self.goals.iter().find(|g| g.id == pinned.goal_id).cloned() {
+                    self.editing_goal_id = Some(goal.id);
+                    self.pending_goal_title.clear();
+                    self.set_input(goal.title);
+                    self.input_mode = InputMode::EditGoalTitle;
+                    self.status_message = "Edit Goal — Step 1/2: Title / Objective".to_string();
+                }
+            }
+            KeyCode::Char('D') | KeyCode::Delete => {
+                self.deleting_goal_id = Some(pinned.goal_id.clone());
+                self.input_mode = InputMode::ConfirmDeleteGoal;
+                self.status_message = format!(
+                    "Delete Goal `{}`? Press y/Enter to confirm, n/Esc to cancel",
+                    pinned.title
+                );
+            }
+            KeyCode::Char('A') => {
+                if let Some(goal) = self.goals.iter().find(|g| g.id == pinned.goal_id).cloned() {
+                    let next = next_agent(&goal.agent);
+                    if self.db.update_goal_agent_model(&goal.id, next, "").is_ok() {
+                        self.reload_or_report();
+                        if let Some(updated) = self.goals.iter().find(|g| g.id == goal.id) {
+                            self.pinned_goal_decision =
+                                Some(PinnedGoalDecision::from_goal(updated));
+                        }
+                        self.status_message = format!("Goal agent switched -> {next}");
+                    }
+                }
+            }
+            KeyCode::Char('T') => {
+                if let Some(goal) = self.goals.iter().find(|g| g.id == pinned.goal_id).cloned() {
+                    let mut task = Task::new(
+                        goal.title.clone(),
+                        format!(
+                            "Objective: {}\nVerify command: {}",
+                            goal.objective, goal.verify_cmd
+                        ),
+                        goal.agent.clone(),
+                        "implementer",
+                    );
+                    task.project_id = goal.project_id.clone();
+                    task.model = goal.model.clone();
+                    if self.db.insert_task(&task).is_ok() {
+                        self.pinned_goal_decision = None;
+                        self.goal_show_code_diff = false;
+                        self.input_mode = InputMode::Normal;
+                        self.reload_or_report();
+                        self.spawn_task_direct(task, "Spawned & run from Goal Inspector");
+                    }
+                }
+            }
+            KeyCode::Char('[') | KeyCode::Char(']') if self.goals.len() > 1 => {
+                if let Some(idx) = self.goals.iter().position(|g| g.id == pinned.goal_id) {
+                    let next_idx = if key.code == KeyCode::Char(']') {
+                        (idx + 1) % self.goals.len()
+                    } else if idx == 0 {
+                        self.goals.len() - 1
+                    } else {
+                        idx - 1
+                    };
+                    let next_goal = self.goals[next_idx].clone();
+                    self.open_goal_panel(PinnedGoalDecision::from_goal(&next_goal));
+                    self.status_message = format!(
+                        "Viewing Goal {}/{}: `{}`",
+                        next_idx + 1,
+                        self.goals.len(),
+                        next_goal.title
+                    );
                 }
             }
             KeyCode::Char('j') | KeyCode::Down => {

@@ -216,6 +216,35 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_goal_details(
+        &self,
+        goal_id: &str,
+        title: &str,
+        objective: &str,
+        verify_cmd: &str,
+    ) -> Result<(), DbError> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE rsi_goals SET title = ?2, objective = ?3, verify_cmd = ?4, updated_at = ?5 WHERE id = ?1",
+            params![goal_id, title, objective, verify_cmd, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_goal(&self, goal_id: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "DELETE FROM goal_verifications WHERE goal_id = ?1",
+            params![goal_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM goal_audit_events WHERE goal_id = ?1",
+            params![goal_id],
+        )?;
+        self.conn
+            .execute("DELETE FROM rsi_goals WHERE id = ?1", params![goal_id])?;
+        Ok(())
+    }
+
     pub fn insert_goal(&self, goal: &Goal) -> Result<(), DbError> {
         let budget_json = serde_json::to_string(&goal.budget)?;
         self.conn.execute(
