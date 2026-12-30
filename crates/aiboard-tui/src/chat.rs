@@ -87,6 +87,7 @@ pub fn extend_attachments(existing: &mut Vec<String>, paths: &[String]) {
 /// `/memory`, `/attach`, `/attachments`, `/clear-files`, `/retro`, `/status`, `/help`),
 /// auto-attaches inline `@file` mentions, or builds a context-rich orchestrator prompt
 /// with attached files for the local Agent CLI.
+#[cfg(test)]
 pub fn dispatch_chat_input(
     project_root: &Path,
     db: &Database,
@@ -95,7 +96,72 @@ pub fn dispatch_chat_input(
     chat_attachments: &mut Vec<String>,
     raw_input: &str,
 ) -> Result<ChatDispatch> {
+    dispatch_chat_input_filtered(
+        project_root,
+        db,
+        active_project_id,
+        thread_id,
+        chat_attachments,
+        raw_input,
+        &[],
+    )
+}
+
+pub fn dispatch_chat_input_filtered(
+    project_root: &Path,
+    db: &Database,
+    active_project_id: &str,
+    thread_id: Option<&str>,
+    chat_attachments: &mut Vec<String>,
+    raw_input: &str,
+    excluded: &[crate::app::context_inspector::SectionKind],
+) -> Result<ChatDispatch> {
     let input = raw_input.trim();
+
+    if input == "/routing" || input.starts_with("/routing ") {
+        let mut config =
+            crate::routing::RoutingConfig::decode(&db.get_project_routing(active_project_id)?)?;
+        let mut words = input.split_whitespace();
+        let _ = words.next();
+        let action = words.next().unwrap_or("show");
+        let reply = match action {
+            "show" => routing_help(&config),
+            "on" => {
+                config.enabled = true;
+                db.set_project_routing(active_project_id, &config.encode()?)?;
+                routing_help(&config)
+            }
+            "off" => {
+                config.enabled = false;
+                db.set_project_routing(active_project_id, &config.encode()?)?;
+                routing_help(&config)
+            }
+            "clear" => {
+                config.destinations.clear();
+                db.set_project_routing(active_project_id, &config.encode()?)?;
+                routing_help(&config)
+            }
+            "add" => {
+                let provider = words.next().unwrap_or("");
+                let model = words.collect::<Vec<_>>().join(" ");
+                if !crate::routing::supported_provider(provider) || model.is_empty() {
+                    "Usage: `/routing add <agy|claude|codex> <model>`".to_string()
+                } else {
+                    config.destinations.push(crate::routing::ProviderModel {
+                        provider: provider.to_string(),
+                        model,
+                    });
+                    db.set_project_routing(active_project_id, &config.encode()?)?;
+                    routing_help(&config)
+                }
+            }
+            _ => "Use `/routing [show|on|off|add <provider> <model>|clear]`. Destinations are checked in order.".to_string(),
+        };
+        return Ok(ChatDispatch::Handled {
+            reply,
+            switched_project_id: None,
+        });
+    }
 
     if let Some(raw_paths) = input.strip_prefix("/attach ") {
         let reply = match attachment_batch(project_root, raw_paths) {
@@ -477,6 +543,34 @@ pub fn dispatch_chat_input(
         });
     }
 
+    let context = build_chat_prompt(
+        project_root,
+        db,
+        active_project_id,
+        thread_id,
+        chat_attachments,
+        input,
+        excluded,
+    )?;
+    Ok(ChatDispatch::DelegateToAgent {
+        prompt: context.prompt,
+    })
+}
+
+pub struct ChatPromptContext {
+    pub prompt: String,
+    pub sections: Vec<crate::app::context_inspector::ContextSection>,
+}
+
+pub fn build_chat_prompt(
+    project_root: &Path,
+    db: &Database,
+    active_project_id: &str,
+    thread_id: Option<&str>,
+    chat_attachments: &[String],
+    input: &str,
+    excluded: &[crate::app::context_inspector::SectionKind],
+) -> Result<ChatPromptContext> {
     // Free-form prompt -> delegate to configured local Agent CLI with project context + safe action protocol.
     let project_name = db
         .get_project(active_project_id)?
@@ -501,7 +595,11 @@ pub fn dispatch_chat_input(
             .join("\n")
     };
     let graph = GraphMemory::load(db, Some(active_project_id))?;
-    let mem_prefix = graph.retrieve_context(input, 2, 5).format_prompt_prefix();
+    let mem_prefix = if excluded.contains(&crate::app::context_inspector::SectionKind::Memory) {
+        String::new()
+    } else {
+        graph.retrieve_context(input, 2, 5).format_prompt_prefix()
+    };
     let available_skills: String = discover_skills(project_root)
         .into_iter()
         .take(30)
@@ -509,8 +607,15 @@ pub fn dispatch_chat_input(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let attachments_block = load_attachments_prompt_block(project_root, chat_attachments);
-    let attached_names = if chat_attachments.is_empty() {
+    let attachments_block = if excluded.contains(&crate::app::context_inspector::SectionKind::Files)
+    {
+        String::new()
+    } else {
+        load_attachments_prompt_block(project_root, chat_attachments)
+    };
+    let attached_names = if excluded.contains(&crate::app::context_inspector::SectionKind::Files)
+        || chat_attachments.is_empty()
+    {
         "(none)".to_string()
     } else {
         chat_attachments.join(", ")
@@ -538,11 +643,16 @@ pub fn dispatch_chat_input(
             .join("\n")
     };
 
-    let recent_history =
-        format_recent_chat_history(db, active_project_id, thread_id, input, 10, 6_000)?;
+    let recent_history = if excluded.contains(&crate::app::context_inspector::SectionKind::History)
+    {
+        String::new()
+    } else {
+        format_recent_chat_history(db, active_project_id, thread_id, input, 10, 6_000)?
+    };
 
+    let constraints = crate::app::context_inspector::project_instructions(project_root);
     let prompt = format!(
-        "You are the Project Control Orchestrator inside AI Board for project `{project_name}`.\n\
+        "Mandatory project constraints (always included):\n{constraints}\n\nYou are the Project Control Orchestrator inside AI Board for project `{project_name}`.\n\
          Current board tasks:\n{task_summary}\n\n\
          Current RSI Goals:\n{goal_summary}\n\n\
          Available agents: claude, codex, agy\n\
@@ -569,7 +679,58 @@ pub fn dispatch_chat_input(
          User request:\n{input}"
     );
 
-    Ok(ChatDispatch::DelegateToAgent { prompt })
+    let sections = vec![
+        crate::app::context_inspector::ContextSection {
+            kind: crate::app::context_inspector::SectionKind::Instructions,
+            source: "Project instructions, board and protocol".into(),
+            content: format!("{constraints}\n{task_summary}\n{goal_summary}\n{available_skills}"),
+            mandatory: true,
+        },
+        crate::app::context_inspector::ContextSection {
+            kind: crate::app::context_inspector::SectionKind::Brief,
+            source: "current Chat request".into(),
+            content: input.to_owned(),
+            mandatory: true,
+        },
+        crate::app::context_inspector::ContextSection {
+            kind: crate::app::context_inspector::SectionKind::History,
+            source: "active thread · recent messages".into(),
+            content: recent_history,
+            mandatory: false,
+        },
+        crate::app::context_inspector::ContextSection {
+            kind: crate::app::context_inspector::SectionKind::Memory,
+            source: format!("project {active_project_id} Graph Memory"),
+            content: mem_prefix,
+            mandatory: false,
+        },
+        crate::app::context_inspector::ContextSection {
+            kind: crate::app::context_inspector::SectionKind::Files,
+            source: format!("{} attached file(s)", chat_attachments.len()),
+            content: attachments_block,
+            mandatory: false,
+        },
+    ];
+    Ok(ChatPromptContext { prompt, sections })
+}
+
+fn routing_help(config: &crate::routing::RoutingConfig) -> String {
+    let destinations = if config.destinations.is_empty() {
+        "(none)".to_string()
+    } else {
+        config
+            .destinations
+            .iter()
+            .enumerate()
+            .map(|(index, item)| format!("{}. {}:{}", index + 1, item.provider, item.model))
+            .collect::<Vec<_>>()
+            .join(" → ")
+    };
+    format!(
+        "Provider routing **{}** for this project. Ordered destinations: {}. Use `/routing on|off`, `/routing add <provider> <model>`, or `/routing clear`.",
+        if config.enabled { "on" } else { "off" },
+        destinations
+    )
 }
 
 /// Formats bounded short-term conversation history for `active_project_id`,
@@ -902,6 +1063,52 @@ pub fn parse_chat_job_actions(agent_output: &str, default_agent: &str) -> ChatJo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_chat_command_persists_ordered_project_destinations() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        db.ensure_default_project("default", &tmp.path().to_string_lossy())
+            .expect("default project");
+        let mut attachments = Vec::new();
+        for command in [
+            "/routing add codex gpt-5-codex",
+            "/routing add agy Gemini Pro",
+            "/routing on",
+        ] {
+            assert!(matches!(
+                dispatch_chat_input(
+                    tmp.path(),
+                    &db,
+                    DEFAULT_PROJECT_ID,
+                    None,
+                    &mut attachments,
+                    command
+                )
+                .expect("routing command"),
+                ChatDispatch::Handled { .. }
+            ));
+        }
+        let config = crate::routing::RoutingConfig::decode(
+            &db.get_project_routing(DEFAULT_PROJECT_ID)
+                .expect("stored routing"),
+        )
+        .expect("decode routing");
+        assert!(config.enabled);
+        assert_eq!(
+            config.destinations,
+            vec![
+                crate::routing::ProviderModel {
+                    provider: "codex".into(),
+                    model: "gpt-5-codex".into()
+                },
+                crate::routing::ProviderModel {
+                    provider: "agy".into(),
+                    model: "Gemini Pro".into()
+                },
+            ]
+        );
+    }
     use aiboard_core::DEFAULT_PROJECT_ID;
     use tempfile::TempDir;
 
@@ -920,6 +1127,82 @@ mod tests {
         let reply = format!("{history}Actual reply");
         let visible = crate::markdown::visible_agent_output(&reply);
         assert_eq!(visible.trim(), "Actual reply");
+    }
+
+    #[test]
+    fn context_inspector_chat_preview_and_dispatch_share_prompt_and_isolate_threads() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        db.ensure_default_project("demo", &tmp.path().to_string_lossy())
+            .expect("project");
+        let first = db
+            .create_chat_thread(DEFAULT_PROJECT_ID, "First")
+            .expect("thread");
+        let second = db
+            .create_chat_thread(DEFAULT_PROJECT_ID, "Second")
+            .expect("thread");
+        db.insert_chat_message_for_thread(
+            DEFAULT_PROJECT_ID,
+            Some(&first.id),
+            aiboard_core::ChatRole::Assistant,
+            "FIRST THREAD CONTEXT",
+        )
+        .expect("first message");
+        db.insert_chat_message_for_thread(
+            DEFAULT_PROJECT_ID,
+            Some(&second.id),
+            aiboard_core::ChatRole::Assistant,
+            "SECOND THREAD CONTEXT",
+        )
+        .expect("second message");
+        let files = Vec::new();
+        let preview = build_chat_prompt(
+            tmp.path(),
+            &db,
+            DEFAULT_PROJECT_ID,
+            Some(&first.id),
+            &files,
+            "Current request",
+            &[],
+        )
+        .expect("preview");
+        assert!(preview.prompt.contains("FIRST THREAD CONTEXT"));
+        assert!(!preview.prompt.contains("SECOND THREAD CONTEXT"));
+        assert!(preview.sections.iter().any(|s| s.kind
+            == crate::app::context_inspector::SectionKind::Instructions
+            && s.mandatory));
+        let dispatched = dispatch_chat_input_filtered(
+            tmp.path(),
+            &db,
+            DEFAULT_PROJECT_ID,
+            Some(&first.id),
+            &mut Vec::new(),
+            "Current request",
+            &[],
+        )
+        .expect("dispatch");
+        let ChatDispatch::DelegateToAgent { prompt } = dispatched else {
+            panic!("expected delegated prompt")
+        };
+        assert_eq!(prompt, preview.prompt);
+
+        let exclusions = [crate::app::context_inspector::SectionKind::History];
+        let filtered_preview = build_chat_prompt(
+            tmp.path(),
+            &db,
+            DEFAULT_PROJECT_ID,
+            Some(&first.id),
+            &files,
+            "Current request",
+            &exclusions,
+        )
+        .expect("filtered preview");
+        assert!(!filtered_preview.prompt.contains("FIRST THREAD CONTEXT"));
+        assert!(
+            filtered_preview
+                .prompt
+                .contains("Mandatory project constraints")
+        );
     }
 
     #[test]

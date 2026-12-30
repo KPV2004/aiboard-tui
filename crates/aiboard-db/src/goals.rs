@@ -149,6 +149,11 @@ impl Database {
             "default_model",
             "ALTER TABLE projects ADD COLUMN default_model TEXT NOT NULL DEFAULT ''",
         )?;
+        self.ensure_column(
+            "projects",
+            "routing_json",
+            "ALTER TABLE projects ADD COLUMN routing_json TEXT NOT NULL DEFAULT '{}'",
+        )?;
 
         // Additive project_id columns on RSI tables (Audit fix)
         for table in [
@@ -198,6 +203,26 @@ impl Database {
         self.conn.execute(
             "UPDATE projects SET default_agent = ?2, default_model = ?3 WHERE id = ?1",
             params![project_id, default_agent, default_model],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_project_routing(&self, project_id: &str) -> Result<String, DbError> {
+        let value = self
+            .conn
+            .query_row(
+                "SELECT routing_json FROM projects WHERE id = ?1",
+                params![project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.unwrap_or_else(|| "{}".to_string()))
+    }
+
+    pub fn set_project_routing(&self, project_id: &str, routing_json: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE projects SET routing_json = ?2 WHERE id = ?1",
+            params![project_id, routing_json],
         )?;
         Ok(())
     }

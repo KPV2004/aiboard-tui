@@ -1,3 +1,5 @@
+mod task_execution;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
@@ -18,6 +20,7 @@ use aiboard_core::{
     discover_skills, load_attachments_prompt_block, load_models_for_agent, load_skill_instructions,
     new_id, next_agent,
 };
+use aiboard_db::{AgentReviewAttempt, AgentReviewSettings};
 use aiboard_db::{Database, GoalTransitionRequest};
 use aiboard_memory::{GraphMemory, record_proposal_to_memory, record_run_to_memory};
 use aiboard_rsi::eval::run_shadow_eval;
@@ -36,12 +39,69 @@ use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::chat::{
-    ChatDispatch, attachment_batch, dispatch_chat_input, execute_agent_actions, extend_attachments,
-    parse_chat_job_actions,
+    ChatDispatch, attachment_batch, dispatch_chat_input_filtered, execute_agent_actions,
+    extend_attachments, parse_chat_job_actions,
 };
 use crate::clipboard::{ClipboardPayload, extract_existing_paths, read_clipboard};
 use crate::goal_ui::PinnedGoalDecision;
 use crate::jobs::{ChatJobManager, JobStatus};
+use crate::plan_mode::dispatch_plan_command;
+
+#[path = "chat_workspace.rs"]
+mod chat_workspace;
+#[path = "command_palette.rs"]
+mod command_palette;
+#[path = "context_inspector.rs"]
+pub(crate) mod context_inspector;
+#[path = "notifications.rs"]
+mod notifications;
+#[path = "provider_limits.rs"]
+pub(crate) mod provider_limits;
+#[path = "wiki_proposal.rs"]
+mod wiki_proposal;
+
+use command_palette::CommandPalette;
+use provider_limits::ProviderLimits;
+
+/// Screen hit regions populated on each frame for mouse click-to-focus,
+/// selection, and hover-aware scrolling.
+#[derive(Debug, Default, Clone)]
+pub struct UiHitMap {
+    pub header_tabs: Vec<(ActiveTab, ratatui::layout::Rect)>,
+    pub projects_sidebar: Option<ratatui::layout::Rect>,
+    pub project_rows: Vec<(usize, ratatui::layout::Rect)>,
+    pub board_columns: [Option<ratatui::layout::Rect>; 4],
+    pub board_cards: Vec<(usize, usize, ratatui::layout::Rect)>,
+    pub board_output_preview: Option<ratatui::layout::Rect>,
+    pub chat_threads_sidebar: Option<ratatui::layout::Rect>,
+    pub chat_thread_rows: Vec<(usize, ratatui::layout::Rect)>,
+    pub chat_transcript: Option<ratatui::layout::Rect>,
+    pub chat_input: Option<ratatui::layout::Rect>,
+    pub chat_jobs_monitor: Option<ratatui::layout::Rect>,
+}
+
+impl UiHitMap {
+    pub fn clear(&mut self) {
+        self.header_tabs.clear();
+        self.projects_sidebar = None;
+        self.project_rows.clear();
+        self.board_columns = [None; 4];
+        self.board_cards.clear();
+        self.board_output_preview = None;
+        self.chat_threads_sidebar = None;
+        self.chat_thread_rows.clear();
+        self.chat_transcript = None;
+        self.chat_input = None;
+        self.chat_jobs_monitor = None;
+    }
+}
+
+fn rect_contains(rect: ratatui::layout::Rect, col: u16, row: u16) -> bool {
+    col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -81,19 +141,25 @@ pub enum InputMode {
     EditTaskTitle,
     EditTaskDescription,
     ConfirmDeleteTask,
+    EditTaskDependencies,
     SelectModel,
     CustomModelInput,
     SelectSkill,
     NewProjectName,
     NewProjectPath,
     ViewOutput,
+    TaskDiff,
+    TaskRevision,
     RunHistory,
     ViewLiveOutput,
     Help,
     ChatInput,
     ChatThreads,
     NewChatThread,
+    RenameChatThread,
+    SearchChatThreads,
     AskUserChoice,
+    Wiki,
     Attention,
     AskUserOtherInput,
     ViewMemoryDetail,
@@ -108,7 +174,11 @@ pub enum InputMode {
     EditGoalTitle,
     EditGoalVerifyCmd,
     ConfirmDeleteGoal,
+    GoalList,
     GoalDecision,
+    CommandPalette,
+    ProviderLimits,
+    ContextInspector,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,7 +237,7 @@ pub const PROPOSAL_CATEGORIES: &[(ProposalCategory, &str, &str)] = &[
     ),
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AskUserKind {
     SelectModelForRetry {
         task_id: String,
@@ -203,7 +273,7 @@ pub enum AskUserKind {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AskUserPrompt {
     pub title: String,
     pub question: String,
@@ -211,8 +281,9 @@ pub struct AskUserPrompt {
     pub kind: AskUserKind,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct QueuedPrompt {
+    id: String,
     prompt: AskUserPrompt,
     project_id: String,
     source: String,
@@ -222,9 +293,24 @@ struct QueuedPrompt {
 
 #[derive(Clone)]
 enum AttentionTarget {
+    Limits(String),
     Prompt(usize),
-    Task(String),
-    Goal(PinnedGoalDecision),
+    Task {
+        project_id: String,
+        id: String,
+    },
+    Goal {
+        project_id: String,
+        pinned: PinnedGoalDecision,
+    },
+    Chat {
+        project_id: String,
+        thread_id: Option<String>,
+    },
+    Job {
+        project_id: String,
+        id: String,
+    },
 }
 
 #[derive(Clone)]
@@ -387,15 +473,30 @@ pub fn strip_ansi(input: &str) -> String {
 
 pub enum RunnerMessage {
     Chunk(String),
-    Finished {
-        task_id: String,
-        agent: String,
-        model: String,
-        role: String,
-        harness_version: Option<String>,
-        started_at: DateTime<Utc>,
-        outcome: Result<aiboard_runner::RunOutcome, String>,
-    },
+    Finished(Box<FinishedTaskRun>),
+}
+
+pub struct FinishedTaskRun {
+    run_id: String,
+    task_id: String,
+    agent: String,
+    model: String,
+    role: String,
+    harness_version: Option<String>,
+    started_at: DateTime<Utc>,
+    outcome: Result<aiboard_runner::RunOutcome, String>,
+    review_patch: Option<Vec<u8>>,
+    agent_review: Option<aiboard_runner::agent_review::ReviewResult>,
+    isolated: bool,
+}
+
+struct ParallelTaskRun {
+    receiver: Receiver<RunnerMessage>,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    last_output: Option<Instant>,
+    output: String,
+    output_context: crate::markdown::OutputContext,
 }
 
 #[derive(Default)]
@@ -413,6 +514,13 @@ pub struct App {
     pub board_focus: BoardFocus,
     pub sidebar_collapsed: bool,
     pub input_mode: InputMode,
+    command_palette: Option<CommandPalette>,
+    provider_limits: HashMap<String, ProviderLimits>,
+    pub(crate) context_inspector: context_inspector::ContextInspector,
+    pub(crate) context_task: Option<(Task, String)>,
+    context_chat_request: Option<(String, String, Option<String>)>,
+    context_return_mode: InputMode,
+    limits_provider: String,
     pub input_buffer: String,
     pub input_cursor: usize,
     pub input_select_all: bool,
@@ -430,6 +538,8 @@ pub struct App {
     active_ask_pin: Option<QueuedPrompt>,
     active_ask_position: usize,
     pending_questions: VecDeque<QueuedPrompt>,
+    wiki: Option<wiki_proposal::Proposal>,
+    notifications: notifications::Notifications,
     pub attention_entries: Vec<AttentionEntry>,
     pub attention_index: usize,
     attention_return: InputMode,
@@ -457,6 +567,8 @@ pub struct App {
     pub pending_goal_title: String,
     pub editing_goal_id: Option<String>,
     pub deleting_goal_id: Option<String>,
+    pub selected_goal_idx: usize,
+    pub selected_goal_id: Option<String>,
     pub selected_proposal_category_idx: usize,
     pub pending_proposal_category: ProposalCategory,
     pub pending_proposal_title: String,
@@ -472,17 +584,30 @@ pub struct App {
     pub memory_detail_scroll: u16,
     pub chat_messages: Vec<ChatMessage>,
     pub chat_streaming: String,
+    pub timeline_open: bool,
     pub show_raw_chat: bool,
     pub(crate) chat_run_project: Option<String>,
+    chat_run_is_plan: bool,
+    chat_notice_id: String,
+    pub routes: crate::routing::RouteAnnouncements,
     chat_run_thread: Option<String>,
     pub active_chat_thread: Option<String>,
     pub chat_threads: Vec<aiboard_db::ChatThread>,
     pub chat_thread_index: usize,
     pub chat_sidebar_collapsed: bool,
+    pub chat_thread_filter: String,
+    chat_thread_history_matches: Vec<String>,
+    pub show_archived_chat_threads: bool,
+    chat_rename_thread_id: Option<String>,
+    chat_history_pages: Vec<i64>,
+    pub chat_has_older_messages: bool,
+    chat_draft_dirty_since: Option<Instant>,
     chat_drafts: HashMap<(String, Option<String>), ChatDraft>,
     chat_job_threads: HashMap<String, String>,
     pub chat_scroll: Option<u16>,
     pub chat_max_scroll: std::cell::Cell<u16>,
+    pub chat_transcript_cache: RefCell<crate::markdown::ChatTranscriptCache>,
+    pub ui_hit_map: RefCell<UiHitMap>,
     pub chat_draft: String,
     pub chat_draft_cursor: usize,
     pub chat_attachments: Vec<String>,
@@ -503,6 +628,10 @@ pub struct App {
     pub run_history: Vec<RunRecord>,
     pub run_history_index: usize,
     output_view_is_latest: bool,
+    pub task_review_diff: String,
+    pub task_review_lines: Vec<std::ops::Range<usize>>,
+    pub task_review_summary: String,
+    pub task_review_scroll: usize,
     pub live_output_context: crate::markdown::OutputContext,
     pub output_layout: RefCell<crate::markdown::OutputLayout>,
     pub output_last_scroll: Cell<usize>,
@@ -517,13 +646,19 @@ pub struct App {
     pub status_message: String,
     pub should_quit: bool,
     running_rx: Option<Receiver<RunnerMessage>>,
+    parallel_tasks: HashMap<String, ParallelTaskRun>,
+    queued_tasks: Vec<String>,
+    queue_polled: Option<Instant>,
+    dependency_task_id: Option<String>,
+    pub dependency_index: usize,
+    pub dependency_selection: Vec<String>,
     cancel_flag: Option<Arc<AtomicBool>>,
     pub(crate) chat_rx: Option<Receiver<ChatRunnerMessage>>,
     chat_cancel_flag: Option<Arc<AtomicBool>>,
     eval_rx: Option<Receiver<EvalRunnerMessage>>,
     goal_rx: Option<Receiver<GoalLoopEvent>>,
     goal_flags: Option<GoalControlFlags>,
-    running_goal_id: Option<String>,
+    pub(crate) running_goal_id: Option<String>,
 }
 
 impl App {
@@ -547,6 +682,13 @@ impl App {
             board_focus: BoardFocus::Board,
             sidebar_collapsed: false,
             input_mode: InputMode::Normal,
+            command_palette: None,
+            provider_limits: HashMap::new(),
+            context_inspector: context_inspector::ContextInspector::default(),
+            context_task: None,
+            context_chat_request: None,
+            context_return_mode: InputMode::Normal,
+            limits_provider: String::new(),
             input_buffer: String::new(),
             input_cursor: 0,
             input_select_all: false,
@@ -564,6 +706,8 @@ impl App {
             active_ask_pin: None,
             active_ask_position: 0,
             pending_questions: VecDeque::new(),
+            wiki: None,
+            notifications: Default::default(),
             attention_entries: Vec::new(),
             attention_index: 0,
             attention_return: InputMode::Normal,
@@ -591,6 +735,8 @@ impl App {
             pending_goal_title: String::new(),
             editing_goal_id: None,
             deleting_goal_id: None,
+            selected_goal_idx: 0,
+            selected_goal_id: None,
             selected_proposal_category_idx: 0,
             pending_proposal_category: ProposalCategory::SkillUpdate,
             pending_proposal_title: String::new(),
@@ -606,17 +752,30 @@ impl App {
             memory_detail_scroll: 0,
             chat_messages: Vec::new(),
             chat_streaming: String::new(),
+            timeline_open: false,
             show_raw_chat: false,
             chat_run_project: None,
+            chat_run_is_plan: false,
+            chat_notice_id: new_id("chat"),
+            routes: Default::default(),
             chat_run_thread: None,
             active_chat_thread: None,
             chat_threads: Vec::new(),
             chat_thread_index: 0,
             chat_sidebar_collapsed: false,
+            chat_thread_filter: String::new(),
+            chat_thread_history_matches: Vec::new(),
+            show_archived_chat_threads: false,
+            chat_rename_thread_id: None,
+            chat_history_pages: Vec::new(),
+            chat_has_older_messages: false,
+            chat_draft_dirty_since: None,
             chat_drafts: HashMap::new(),
             chat_job_threads: HashMap::new(),
             chat_scroll: None,
             chat_max_scroll: std::cell::Cell::new(0),
+            chat_transcript_cache: RefCell::default(),
+            ui_hit_map: RefCell::default(),
             chat_draft: String::new(),
             chat_draft_cursor: 0,
             chat_attachments: Vec::new(),
@@ -637,6 +796,10 @@ impl App {
             run_history: Vec::new(),
             run_history_index: 0,
             output_view_is_latest: true,
+            task_review_diff: String::new(),
+            task_review_lines: Vec::new(),
+            task_review_summary: String::new(),
+            task_review_scroll: 0,
             live_output_context: crate::markdown::OutputContext::default(),
             output_layout: RefCell::default(),
             output_last_scroll: Cell::default(),
@@ -651,6 +814,12 @@ impl App {
             status_message: init_status,
             should_quit: false,
             running_rx: None,
+            parallel_tasks: HashMap::new(),
+            queued_tasks: Vec::new(),
+            queue_polled: None,
+            dependency_task_id: None,
+            dependency_index: 0,
+            dependency_selection: Vec::new(),
             cancel_flag: None,
             chat_rx: None,
             chat_cancel_flag: None,
@@ -660,6 +829,18 @@ impl App {
             running_goal_id: None,
         };
         app.reload()?;
+        app.load_persisted_chat_draft()?;
+        for payload in app.db.list_pending_questions()? {
+            match serde_json::from_str::<QueuedPrompt>(&payload) {
+                Ok(queued) if app.question_is_current(&queued) => {
+                    app.pending_questions.push_back(queued)
+                }
+                Ok(queued) => {
+                    app.db.remove_pending_question(&queued.id)?;
+                }
+                Err(err) => app.status_message = format!("Error restoring question: {err}"),
+            }
+        }
         Ok(app)
     }
 
@@ -677,7 +858,10 @@ impl App {
 
     pub fn elapsed_label(&self) -> String {
         let secs = self
-            .running_started
+            .selected_parallel_task()
+            .map(|run| run.started)
+            .or(self.running_started)
+            .or_else(|| self.parallel_tasks.values().map(|run| run.started).min())
             .map(|t| t.elapsed().as_secs())
             .unwrap_or(0);
         format!("{:02}:{:02}", secs / 60, secs % 60)
@@ -720,6 +904,9 @@ impl App {
     }
 
     pub fn task_activity_label(&self) -> String {
+        if let Some(run) = self.selected_parallel_task() {
+            return run_activity_label(Some(run.started), run.last_output, Some(&run.cancel));
+        }
         run_activity_label(
             self.running_started,
             self.task_last_output,
@@ -728,9 +915,12 @@ impl App {
     }
 
     pub fn is_selected_task_running(&self) -> bool {
-        self.is_running()
-            && match (&self.running_task_id, self.selected_task()) {
-                (Some(running_id), Some(selected)) => running_id == &selected.id,
+        if self.selected_parallel_task().is_some() {
+            return true;
+        }
+        self.running_rx.is_some()
+            && match (&self.running_task_id, self.output_task_id()) {
+                (Some(running_id), Some(selected)) => running_id == selected,
                 (None, _) => true,
                 _ => false,
             }
@@ -759,12 +949,20 @@ impl App {
             .as_ref()
             .and_then(|(task_id, output)| {
                 (self.output_task_id() == Some(task_id)
-                    || self.input_mode == InputMode::ViewLiveOutput)
-                    .then_some(output.as_str())
+                    || (self.input_mode == InputMode::ViewLiveOutput
+                        && self.output_view_task_id.is_none()))
+                .then_some(output.as_str())
             })
     }
 
     pub fn active_output_text(&self) -> &str {
+        if !matches!(
+            self.input_mode,
+            InputMode::ViewOutput | InputMode::RunHistory
+        ) && let Some(run) = self.selected_parallel_task()
+        {
+            return &run.output;
+        }
         if let Some(output) = self.interrupted_output_for_view() {
             return output;
         }
@@ -781,6 +979,13 @@ impl App {
     }
 
     pub fn active_output_context(&self) -> Option<&crate::markdown::OutputContext> {
+        if !matches!(
+            self.input_mode,
+            InputMode::ViewOutput | InputMode::RunHistory
+        ) && let Some(run) = self.selected_parallel_task()
+        {
+            return Some(&run.output_context);
+        }
         (self.interrupted_output_for_view().is_some()
             || self.is_running()
                 && (self.input_mode == InputMode::ViewLiveOutput
@@ -793,6 +998,47 @@ impl App {
 
     pub fn tick(&mut self) {
         self.tick_count = self.tick_count.wrapping_add(1);
+        self.persist_idle_chat_draft();
+        self.poll_provider_limits();
+        self.refresh_visible_provider_limits();
+    }
+
+    /// Returns `true` when any background work, live streaming, draft debounce,
+    /// provider quota fetch, or route announcement is active.
+    pub fn has_live_activity(&self) -> bool {
+        self.running_rx.is_some()
+            || self.chat_rx.is_some()
+            || self.goal_rx.is_some()
+            || self.eval_rx.is_some()
+            || !self.parallel_tasks.is_empty()
+            || !self.queued_tasks.is_empty()
+            || self.job_manager.running_count() > 0
+            || self.routes.current().is_some()
+            || self.chat_draft_dirty_since.is_some()
+            || self
+                .provider_limits
+                .values()
+                .any(|limits| limits.is_pending())
+    }
+
+    /// Cheap, allocation-free snapshot of async state used by the event loop
+    /// to trigger an immediate redraw whenever background runners update state.
+    pub fn live_change_signature(&self) -> (usize, usize, usize, usize, usize, usize, usize, bool) {
+        let limits_ready = self
+            .provider_limits
+            .values()
+            .filter(|limits| limits.has_result())
+            .count();
+        (
+            self.live_output.len(),
+            self.chat_streaming.len(),
+            self.chat_messages.len(),
+            self.goal_live_output.len(),
+            self.tasks.len(),
+            self.job_manager.running_count() + limits_ready,
+            self.status_message.len(),
+            self.routes.current().is_some(),
+        )
     }
 
     pub fn clear_input(&mut self) {
@@ -940,11 +1186,19 @@ impl App {
         if self.input_mode == InputMode::ChatInput {
             self.chat_draft = self.input_buffer.clone();
             self.chat_draft_cursor = self.input_cursor;
+            self.mark_chat_draft_dirty();
         }
     }
 
     /// Handles terminal bracketed paste (`Cmd+V` or dragging a file from Finder into terminal).
     pub fn handle_paste(&mut self, pasted: &str) {
+        if self.input_mode == InputMode::ProviderLimits {
+            return;
+        }
+        if let Some(palette) = &mut self.command_palette {
+            palette.paste(pasted);
+            return;
+        }
         if matches!(
             self.input_mode,
             InputMode::EditTaskTitle
@@ -971,6 +1225,8 @@ impl App {
             InputMode::ChatInput
                 | InputMode::NewTaskTitle
                 | InputMode::NewChatThread
+                | InputMode::RenameChatThread
+                | InputMode::SearchChatThreads
                 | InputMode::CustomModelInput
                 | InputMode::NewProjectName
                 | InputMode::NewProjectPath
@@ -1004,6 +1260,8 @@ impl App {
                     InputMode::ChatInput
                         | InputMode::NewTaskTitle
                         | InputMode::NewChatThread
+                        | InputMode::RenameChatThread
+                        | InputMode::SearchChatThreads
                         | InputMode::EditTaskTitle
                         | InputMode::EditTaskDescription
                         | InputMode::CustomModelInput
@@ -1066,6 +1324,7 @@ impl App {
         let short_list = Self::format_attachment_chips(paths, 2);
         if self.active_tab == ActiveTab::Chat || self.input_mode == InputMode::ChatInput {
             extend_attachments(&mut self.chat_attachments, paths);
+            self.mark_chat_draft_dirty();
             self.status_message = format!("Attached to Chat: {short_list}");
         } else if let Some(task) = self.selected_task().cloned() {
             let mut list = task.attachments;
@@ -1079,32 +1338,46 @@ impl App {
             }
         } else {
             extend_attachments(&mut self.chat_attachments, paths);
+            self.mark_chat_draft_dirty();
             self.status_message = format!("Attached to Chat (`c`): {short_list}");
         }
     }
 
     fn append_live_output(&mut self, chunk: &str) {
+        Self::append_task_output(
+            &mut self.live_output,
+            &mut self.live_output_context,
+            &mut self.task_last_output,
+            chunk,
+        );
+    }
+
+    fn append_task_output(
+        output: &mut String,
+        context: &mut crate::markdown::OutputContext,
+        last_output: &mut Option<Instant>,
+        chunk: &str,
+    ) {
         const MAX_OUTPUT_BYTES: usize = 65_536;
         let cleaned = strip_ansi(chunk);
         if !cleaned.trim().is_empty() {
-            self.task_last_output = Some(Instant::now());
+            *last_output = Some(Instant::now());
         }
-        self.live_output.push_str(&cleaned);
-        if self.live_output.len() > MAX_OUTPUT_BYTES {
-            let mut start = self.live_output.len() - MAX_OUTPUT_BYTES;
-            while start < self.live_output.len() && !self.live_output.is_char_boundary(start) {
+        output.push_str(&cleaned);
+        if output.len() > MAX_OUTPUT_BYTES {
+            let mut start = output.len() - MAX_OUTPUT_BYTES;
+            while start < output.len() && !output.is_char_boundary(start) {
                 start += 1;
             }
-            // Consume through a whole line when possible, retaining the context of any
-            // block whose opening delimiter rolled out of the live buffer.
-            if self.live_output.as_bytes().get(start - 1) != Some(&b'\n')
-                && let Some(end_of_line) = self.live_output[start..].find('\n')
+            // Retain the context of blocks whose opening delimiters rolled out.
+            if output.as_bytes().get(start - 1) != Some(&b'\n')
+                && let Some(end_of_line) = output[start..].find('\n')
                 && end_of_line < 1_024
             {
                 start += end_of_line + 1;
             }
-            self.live_output_context.advance(&self.live_output[..start]);
-            self.live_output.drain(..start);
+            context.advance(&output[..start]);
+            output.drain(..start);
         }
     }
 
@@ -1212,6 +1485,7 @@ impl App {
         }
 
         self.tasks = self.db.list_tasks_for_project(&self.active_project_id)?;
+        self.queued_tasks = self.db.list_queued_tasks()?;
         self.proposals = self.db.list_proposals()?;
         self.latest_evals.clear();
         for prop in &self.proposals {
@@ -1244,11 +1518,11 @@ impl App {
             .take(20)
             .collect();
         self.chat_threads = self.db.list_chat_threads(&self.active_project_id)?;
-        self.chat_messages = self.db.list_chat_messages_for_thread(
-            &self.active_project_id,
-            self.active_chat_thread.as_deref(),
-            60,
-        )?;
+        self.refresh_chat_thread_search()?;
+        self.chat_thread_index = self
+            .chat_thread_index
+            .min(self.visible_chat_threads().len());
+        self.refresh_chat_history()?;
         self.active_harness = self.db.active_harness_version()?;
         self.harness_versions = self.db.list_harness_versions()?;
         self.golden_tasks = self.db.list_golden_tasks()?;
@@ -1287,17 +1561,20 @@ impl App {
     }
 
     pub fn tasks_in_col(&self, col: usize) -> Vec<&Task> {
+        self.tasks_matching_column(col).collect()
+    }
+
+    fn tasks_matching_column(&self, col: usize) -> impl Iterator<Item = &Task> {
         let status = TaskStatus::ALL
             .get(col)
             .copied()
             .unwrap_or(TaskStatus::Backlog);
-        self.tasks.iter().filter(|t| t.status == status).collect()
+        self.tasks.iter().filter(move |t| t.status == status)
     }
 
     pub fn selected_task(&self) -> Option<&Task> {
-        self.tasks_in_col(self.selected_col)
-            .get(self.selected_row)
-            .copied()
+        self.tasks_matching_column(self.selected_col)
+            .nth(self.selected_row)
     }
 
     pub fn filtered_proposals(&self) -> Vec<&RsiProposal> {
@@ -1375,12 +1652,16 @@ impl App {
     }
 
     pub fn is_running(&self) -> bool {
-        self.running_rx.is_some()
+        self.running_rx.is_some() || !self.parallel_tasks.is_empty()
     }
 
     pub fn is_active_project_chat_running(&self) -> bool {
+        self.is_chat_thread_running(self.active_chat_thread.as_deref())
+    }
+
+    pub fn is_chat_thread_running(&self, thread_id: Option<&str>) -> bool {
         self.is_chat_running()
-            && self.chat_run_thread == self.active_chat_thread
+            && self.chat_run_thread.as_deref() == thread_id
             && self
                 .chat_run_project
                 .as_ref()
@@ -1519,6 +1800,16 @@ impl App {
     }
 
     pub fn active_goal(&self) -> Option<&Goal> {
+        if let Some(running_id) = self.running_goal_id.as_deref()
+            && let Some(g) = self.goals.iter().find(|g| g.id == running_id)
+        {
+            return Some(g);
+        }
+        if let Some(sel_id) = self.selected_goal_id.as_deref()
+            && let Some(g) = self.goals.iter().find(|g| g.id == sel_id)
+        {
+            return Some(g);
+        }
         self.goals
             .iter()
             .find(|g| !g.status.is_terminal())
@@ -1530,6 +1821,8 @@ impl App {
         self.poll_chat_jobs();
         self.poll_eval_runner();
         self.poll_goal_runner();
+        self.poll_parallel_tasks();
+        self.poll_task_queue();
         let Some(rx) = self.running_rx.take() else {
             return;
         };
@@ -1540,7 +1833,7 @@ impl App {
                 Ok(RunnerMessage::Chunk(chunk)) => {
                     self.append_live_output(&chunk);
                 }
-                Ok(msg @ RunnerMessage::Finished { .. }) => {
+                Ok(msg @ RunnerMessage::Finished(_)) => {
                     finished_msg = Some(msg);
                     break false;
                 }
@@ -1562,7 +1855,27 @@ impl App {
             return;
         }
 
-        if let Some(RunnerMessage::Finished {
+        if let Some(message) = finished_msg {
+            self.cancel_flag = None;
+            self.running_task_id = None;
+            self.running_started = None;
+            self.task_last_output = None;
+            let isolated = match &message {
+                RunnerMessage::Finished(finished) => finished.isolated,
+                RunnerMessage::Chunk(_) => false,
+            };
+            self.finish_task_run(message, isolated, String::new());
+        } else {
+            self.running_rx = Some(rx);
+        }
+    }
+
+    fn finish_task_run(&mut self, message: RunnerMessage, isolated: bool, partial_output: String) {
+        let RunnerMessage::Finished(finished) = message else {
+            return;
+        };
+        let FinishedTaskRun {
+            run_id,
             task_id,
             agent,
             model,
@@ -1570,173 +1883,212 @@ impl App {
             harness_version,
             started_at,
             outcome,
-        }) = finished_msg
-        {
-            self.cancel_flag = None;
-            self.running_task_id = None;
-            self.running_started = None;
-            self.task_last_output = None;
-            match outcome {
-                Ok(out) => {
-                    let finished_at = Utc::now();
-                    let attempt = match self.db.next_attempt_for_task(&task_id) {
-                        Ok(n) => n,
-                        Err(err) => {
-                            self.status_message = format!("DB error reading attempt: {err}");
-                            self.reload_or_report();
-                            return;
-                        }
-                    };
-                    let cleaned_out = strip_ansi(&out.output);
-                    let run = RunRecord {
-                        id: new_id("run"),
-                        task_id: task_id.clone(),
-                        agent,
-                        model,
-                        role,
-                        attempt,
-                        status: out.status,
-                        first_pass: attempt == 1 && out.status == RunStatus::Passed,
-                        exit_code: out.exit_code,
-                        duration_ms: out.duration_ms,
-                        tokens_in: 0,
-                        tokens_out: 0,
-                        cost_usd: 0.0,
-                        harness_version,
-                        log_excerpt: cleaned_out.chars().take(16_000).collect(),
-                        started_at,
-                        finished_at: Some(finished_at),
-                    };
-                    self.save_run_log(&run.id, &cleaned_out);
-                    self.live_output = cleaned_out;
+            review_patch,
+            agent_review,
+            isolated: _,
+        } = *finished;
+        match outcome {
+            Ok(out) => {
+                let finished_at = Utc::now();
+                let attempt = match self.db.next_attempt_for_task(&task_id) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        self.status_message = format!("DB error reading attempt: {err}");
+                        self.reload_or_report();
+                        return;
+                    }
+                };
+                let cleaned_out = strip_ansi(&out.output);
+                let run = RunRecord {
+                    id: run_id,
+                    task_id: task_id.clone(),
+                    agent,
+                    model,
+                    role,
+                    attempt,
+                    status: out.status,
+                    first_pass: attempt == 1 && out.status == RunStatus::Passed,
+                    exit_code: out.exit_code,
+                    duration_ms: out.duration_ms,
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    cost_usd: 0.0,
+                    harness_version,
+                    log_excerpt: cleaned_out.chars().take(16_000).collect(),
+                    started_at,
+                    finished_at: Some(finished_at),
+                };
+                self.save_run_log(&run.id, &cleaned_out);
+                if self
+                    .interrupted_task_output
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &task_id)
+                {
+                    self.interrupted_task_output = None;
+                }
+                if !isolated {
+                    self.live_output.clone_from(&cleaned_out);
                     self.live_output_context = crate::markdown::OutputContext::default();
-                    if let Err(err) = self.db.insert_run(&run) {
-                        self.status_message = format!("DB error saving run: {err}");
-                        self.reload_or_report();
-                        return;
-                    }
-                    let mut recorded_tag = None;
-                    let mut recorded_sig = String::new();
-                    if let Some((event_type, failure_tag, summary)) = classify_failure(&out) {
-                        recorded_tag = Some(failure_tag);
-                        recorded_sig = out
-                            .exit_code
-                            .map(|c| format!("exit:{c}"))
-                            .unwrap_or_else(|| out.status.as_str().to_string());
-                        let ev = RunEvent {
-                            id: 0,
-                            run_id: run.id.clone(),
-                            task_id: task_id.clone(),
-                            event_type,
-                            failure_tag: Some(failure_tag),
-                            summary,
-                            error_sig: recorded_sig.clone(),
-                            created_at: finished_at,
-                        };
-                        if let Err(err) = self.db.insert_run_event(&ev) {
-                            self.status_message = format!("DB error saving run event: {err}");
-                            self.reload_or_report();
-                            return;
-                        }
-                    }
-                    if let Ok(Some(task_row)) = self.db.get_task(&task_id) {
-                        let _ = record_run_to_memory(
-                            &self.db,
-                            &task_row,
-                            &run,
-                            recorded_tag,
-                            &recorded_sig,
-                        );
-                    }
-                    if self.input_mode == InputMode::ViewLiveOutput
-                        && self.output_view_task_id.as_deref() == Some(task_id.as_str())
-                    {
-                        self.input_mode = InputMode::ViewOutput;
-                        self.output_view_run = Some(run.clone());
-                        self.output_view_is_latest = true;
-                    }
-                    let next_status = if out.status == RunStatus::Passed {
-                        TaskStatus::Review
-                    } else {
-                        TaskStatus::InProgress
+                }
+                if let Err(err) =
+                    self.db
+                        .insert_task_run_with_artifact(&run, isolated, review_patch.as_deref())
+                {
+                    self.status_message = format!("DB error saving run: {err}");
+                    self.reload_or_report();
+                    return;
+                }
+                if let Some(review) = agent_review {
+                    let record = AgentReviewAttempt {
+                        attempt_id: run.id.clone(),
+                        task_id: task_id.clone(),
+                        diff_hash: aiboard_runner::sha256_hex(&review.diff),
+                        status: out.status.as_str().to_owned(),
+                        planner_output: review.plan,
+                        reviewer_output: review.reviewer_output,
+                        findings: serde_json::to_value(review.findings)
+                            .unwrap_or(serde_json::Value::Null),
+                        revisions: review.revisions,
+                        updated_at: finished_at.to_rfc3339(),
                     };
-                    if let Err(err) = self.db.update_task_status(&task_id, next_status) {
-                        self.status_message = format!("DB error updating task status: {err}");
+                    if let Err(err) = self.db.save_agent_review_attempt(&record) {
+                        self.status_message = format!("DB error saving agent review: {err}");
                         self.reload_or_report();
                         return;
-                    }
-
-                    // Check if agent hit actionable provider/CLI error (invalid model, 429 quota, 503 capacity, 401 auth, unavailable) or `[ASK_USER]`
-                    let fallback_models = load_models_for_agent(&self.project_root, &run.agent);
-                    if out.status != RunStatus::Passed
-                        && let Some(classified) =
-                            classify_agent_error(&run.agent, out.status, &self.live_output)
-                    {
-                        let options = build_recovery_options(
-                            &run.agent,
-                            &run.model,
-                            &classified,
-                            &fallback_models,
-                        );
-                        let kind = if matches!(classified.kind, AgentErrorKind::InvalidModel { .. })
-                        {
-                            AskUserKind::SelectModelForRetry {
-                                task_id: task_id.clone(),
-                                agent: run.agent.clone(),
-                            }
-                        } else {
-                            AskUserKind::RecoverTask {
-                                task_id: task_id.clone(),
-                                current_agent: run.agent.clone(),
-                            }
-                        };
-                        self.open_ask_user(AskUserPrompt {
-                            title: classified.title,
-                            question: classified.summary,
-                            options,
-                            kind,
-                        });
-                    } else if let Some(prompt) = parse_ask_user_directive(
-                        &self.live_output,
-                        AskUserKind::ClarifyTask {
-                            task_id: task_id.clone(),
-                        },
-                    ) {
-                        self.open_ask_user(prompt);
-                    }
-
-                    match evaluate_quarantine(&self.db, QuarantinePolicy::default()) {
-                        Ok(Some(ver)) => {
-                            self.status_message = format!(
-                                "QUARANTINED: harness {} exceeded failure threshold — press u to rollback!",
-                                ver.version_tag
-                            );
-                        }
-                        Ok(None) => {
-                            self.status_message = format!(
-                                "Run finished: status={} duration={}ms",
-                                out.status.as_str(),
-                                out.duration_ms
-                            );
-                        }
-                        Err(err) => {
-                            self.status_message = format!("Quarantine check error: {err}");
-                        }
                     }
                 }
-                Err(err) => {
-                    let partial = std::mem::take(&mut self.live_output);
-                    self.interrupted_task_output = Some((
-                        task_id,
-                        format!("Error: Task runner stopped without a result\n{partial}"),
-                    ));
-                    self.status_message = format!("Error: Task runner failed — {err}");
+                let mut recorded_tag = None;
+                let mut recorded_sig = String::new();
+                if let Some((event_type, failure_tag, summary)) = classify_failure(&out) {
+                    recorded_tag = Some(failure_tag);
+                    recorded_sig = out
+                        .exit_code
+                        .map(|c| format!("exit:{c}"))
+                        .unwrap_or_else(|| out.status.as_str().to_string());
+                    let ev = RunEvent {
+                        id: 0,
+                        run_id: run.id.clone(),
+                        task_id: task_id.clone(),
+                        event_type,
+                        failure_tag: Some(failure_tag),
+                        summary,
+                        error_sig: recorded_sig.clone(),
+                        created_at: finished_at,
+                    };
+                    if let Err(err) = self.db.insert_run_event(&ev) {
+                        self.status_message = format!("DB error saving run event: {err}");
+                        self.reload_or_report();
+                        return;
+                    }
+                }
+                if let Ok(Some(task_row)) = self.db.get_task(&task_id) {
+                    let _ = record_run_to_memory(
+                        &self.db,
+                        &task_row,
+                        &run,
+                        recorded_tag,
+                        &recorded_sig,
+                    );
+                }
+                if self.input_mode == InputMode::ViewLiveOutput
+                    && self.output_view_task_id.as_deref() == Some(task_id.as_str())
+                {
+                    self.input_mode = InputMode::ViewOutput;
+                    self.output_view_run = Some(run.clone());
+                    self.output_view_is_latest = true;
+                }
+                let next_status = if out.status == RunStatus::Passed {
+                    TaskStatus::Review
+                } else {
+                    TaskStatus::InProgress
+                };
+                if let Err(err) = self.db.update_task_status(&task_id, next_status) {
+                    self.status_message = format!("DB error updating task status: {err}");
+                    self.reload_or_report();
+                    return;
+                }
+
+                self.notify_task(
+                    &task_id,
+                    &run.id,
+                    if out.status == RunStatus::Passed {
+                        "Finished · Review"
+                    } else {
+                        out.status.as_str()
+                    },
+                );
+                // Check if agent hit actionable provider/CLI error (invalid model, 429 quota, 503 capacity, 401 auth, unavailable) or `[ASK_USER]`
+                let fallback_models = load_models_for_agent(&self.project_root, &run.agent);
+                if out.status != RunStatus::Passed
+                    && let Some(classified) =
+                        classify_agent_error(&run.agent, out.status, &cleaned_out)
+                {
+                    let options = build_recovery_options(
+                        &run.agent,
+                        &run.model,
+                        &classified,
+                        &fallback_models,
+                    );
+                    let kind = if matches!(classified.kind, AgentErrorKind::InvalidModel { .. }) {
+                        AskUserKind::SelectModelForRetry {
+                            task_id: task_id.clone(),
+                            agent: run.agent.clone(),
+                        }
+                    } else {
+                        AskUserKind::RecoverTask {
+                            task_id: task_id.clone(),
+                            current_agent: run.agent.clone(),
+                        }
+                    };
+                    self.open_ask_user(AskUserPrompt {
+                        title: classified.title,
+                        question: classified.summary,
+                        options,
+                        kind,
+                    });
+                } else if let Some(prompt) = parse_ask_user_directive(
+                    &cleaned_out,
+                    AskUserKind::ClarifyTask {
+                        task_id: task_id.clone(),
+                    },
+                ) {
+                    self.open_ask_user(prompt);
+                }
+
+                match evaluate_quarantine(&self.db, QuarantinePolicy::default()) {
+                    Ok(Some(ver)) => {
+                        self.status_message = format!(
+                            "QUARANTINED: harness {} exceeded failure threshold — press u to rollback!",
+                            ver.version_tag
+                        );
+                    }
+                    Ok(None) => {
+                        self.status_message = format!(
+                            "Run finished: status={} duration={}ms",
+                            out.status.as_str(),
+                            out.duration_ms
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Quarantine check error: {err}");
+                    }
                 }
             }
-            self.reload_or_report();
-        } else {
-            self.running_rx = Some(rx);
+            Err(err) => {
+                self.notify_task(&task_id, &run_id, "Runner failed");
+                let partial = if isolated {
+                    partial_output
+                } else {
+                    std::mem::take(&mut self.live_output)
+                };
+                self.interrupted_task_output = Some((
+                    task_id,
+                    format!("Error: Task runner stopped without a result\n{partial}"),
+                ));
+                self.status_message = format!("Error: Task runner failed — {err}");
+            }
         }
+        self.reload_or_report();
     }
 
     fn switch_tab(&mut self, tab: ActiveTab) {
@@ -1752,13 +2104,13 @@ impl App {
         self.chat_sidebar_collapsed = false;
         self.jobs_monitor_focused = false;
         self.chat_thread_index = self
-            .chat_threads
+            .visible_chat_threads()
             .iter()
             .position(|thread| self.active_chat_thread.as_deref() == Some(thread.id.as_str()))
             .map_or(0, |index| index + 1);
         self.input_mode = InputMode::ChatThreads;
         self.status_message =
-            "Threads sidebar focused — ↑↓/jk select, Enter open, n new thread, b hide, s/Esc/→ Chat"
+            "Threads · ↑↓ select · Enter open · e rename · p pin · a archive · / search"
                 .to_string();
     }
 
@@ -1780,13 +2132,176 @@ impl App {
         }
     }
 
-    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
-        use crossterm::event::MouseEventKind;
+    fn leave_chat_input_preserving_draft(&mut self) {
+        if self.input_mode == InputMode::ChatInput {
+            self.input_mode = InputMode::Normal;
+            self.jobs_monitor_focused = false;
+            self.flush_chat_draft_or_report();
+        }
+    }
+
+    fn handle_mouse_left_click(&mut self, col: u16, row: u16) -> bool {
+        if self.timeline_open
+            || !matches!(
+                self.input_mode,
+                InputMode::Normal
+                    | InputMode::ChatInput
+                    | InputMode::ChatThreads
+                    | InputMode::ViewOutput
+                    | InputMode::ViewLiveOutput
+            )
+        {
+            return false;
+        }
+        let hit = self.ui_hit_map.borrow().clone();
+
+        for (tab, rect) in &hit.header_tabs {
+            if rect_contains(*rect, col, row) {
+                self.leave_chat_input_preserving_draft();
+                if matches!(
+                    self.input_mode,
+                    InputMode::ViewOutput | InputMode::ViewLiveOutput
+                ) {
+                    self.input_mode = InputMode::Normal;
+                }
+                self.switch_tab(*tab);
+                return true;
+            }
+        }
+
+        match self.active_tab {
+            ActiveTab::Board if self.input_mode == InputMode::Normal => {
+                for (idx, rect) in &hit.project_rows {
+                    if rect_contains(*rect, col, row) {
+                        self.selected_project_idx = *idx;
+                        if let Some(proj) = self.projects.get(*idx).cloned() {
+                            self.switch_project_context(proj.id);
+                            self.live_output.clear();
+                            self.board_focus = BoardFocus::Board;
+                            self.status_message =
+                                format!("Switched to project `{}` ({})", proj.name, proj.root_path);
+                            self.reload_or_report();
+                        }
+                        return true;
+                    }
+                }
+                if hit
+                    .projects_sidebar
+                    .is_some_and(|rect| rect_contains(rect, col, row))
+                {
+                    self.board_focus = BoardFocus::Sidebar;
+                    return true;
+                }
+                for (c, r, rect) in &hit.board_cards {
+                    if rect_contains(*rect, col, row) {
+                        self.board_focus = BoardFocus::Board;
+                        self.selected_col = *c;
+                        self.selected_row = *r;
+                        if !self.is_running() {
+                            self.live_output.clear();
+                        }
+                        self.refresh_selected_task_output();
+                        return true;
+                    }
+                }
+                for (c, rect) in hit.board_columns.iter().enumerate() {
+                    if rect.is_some_and(|r| rect_contains(r, col, row)) {
+                        self.board_focus = BoardFocus::Board;
+                        self.selected_col = c;
+                        self.clamp_board_row();
+                        if !self.is_running() {
+                            self.live_output.clear();
+                        }
+                        self.refresh_selected_task_output();
+                        return true;
+                    }
+                }
+                if hit
+                    .board_output_preview
+                    .is_some_and(|rect| rect_contains(rect, col, row))
+                {
+                    self.board_focus = BoardFocus::Board;
+                    self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    return true;
+                }
+            }
+            ActiveTab::Chat
+                if matches!(
+                    self.input_mode,
+                    InputMode::Normal | InputMode::ChatInput | InputMode::ChatThreads
+                ) =>
+            {
+                for (thread_idx, rect) in &hit.chat_thread_rows {
+                    if rect_contains(*rect, col, row) {
+                        self.leave_chat_input_preserving_draft();
+                        self.chat_thread_index = *thread_idx;
+                        let target = if *thread_idx == 0 {
+                            None
+                        } else {
+                            self.visible_chat_threads()
+                                .get(thread_idx - 1)
+                                .map(|thread| thread.id.clone())
+                        };
+                        self.switch_chat_context(self.active_project_id.clone(), target);
+                        self.input_mode = InputMode::Normal;
+                        self.jobs_monitor_focused = false;
+                        self.reload_or_report();
+                        return true;
+                    }
+                }
+                if hit
+                    .chat_threads_sidebar
+                    .is_some_and(|rect| rect_contains(rect, col, row))
+                {
+                    self.leave_chat_input_preserving_draft();
+                    self.focus_chat_threads_sidebar();
+                    return true;
+                }
+                if hit
+                    .chat_input
+                    .is_some_and(|rect| rect_contains(rect, col, row))
+                {
+                    self.jobs_monitor_focused = false;
+                    if self.input_mode != InputMode::ChatInput {
+                        self.enter_chat_input();
+                    }
+                    return true;
+                }
+                if hit
+                    .chat_jobs_monitor
+                    .is_some_and(|rect| rect_contains(rect, col, row))
+                {
+                    self.leave_chat_input_preserving_draft();
+                    self.input_mode = InputMode::Normal;
+                    self.jobs_monitor_focused = true;
+                    return true;
+                }
+                if hit
+                    .chat_transcript
+                    .is_some_and(|rect| rect_contains(rect, col, row))
+                {
+                    self.leave_chat_input_preserving_draft();
+                    self.input_mode = InputMode::Normal;
+                    self.jobs_monitor_focused = false;
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            return self.handle_mouse_left_click(mouse.column, mouse.row);
+        }
+
         let step: u16 = 3;
         let is_up = match mouse.kind {
             MouseEventKind::ScrollUp => true,
             MouseEventKind::ScrollDown => false,
-            _ => return,
+            _ => return false,
         };
 
         match self.input_mode {
@@ -1804,7 +2319,15 @@ impl App {
                         self.output_follow_tail = true;
                     }
                 }
-                return;
+                return true;
+            }
+            InputMode::GoalList => {
+                if is_up {
+                    self.selected_goal_idx = self.selected_goal_idx.saturating_sub(1);
+                } else if self.selected_goal_idx + 1 < self.goals.len() {
+                    self.selected_goal_idx += 1;
+                }
+                return true;
             }
             InputMode::GoalDecision => {
                 if is_up {
@@ -1812,7 +2335,7 @@ impl App {
                 } else {
                     self.goal_modal_scroll = self.goal_modal_scroll.saturating_add(step);
                 }
-                return;
+                return true;
             }
             InputMode::ViewMemoryDetail => {
                 if is_up {
@@ -1820,15 +2343,33 @@ impl App {
                 } else {
                     self.memory_detail_scroll = self.memory_detail_scroll.saturating_add(step);
                 }
-                return;
+                return true;
             }
             InputMode::ChatInput | InputMode::Normal | InputMode::ChatThreads => {}
-            _ => return,
+            _ => return false,
         }
 
+        let hit = self.ui_hit_map.borrow().clone();
         match self.active_tab {
             ActiveTab::Chat => {
-                if self.show_jobs_monitor && self.jobs_monitor_focused {
+                let over_threads_sidebar = hit
+                    .chat_threads_sidebar
+                    .is_some_and(|rect| rect_contains(rect, mouse.column, mouse.row));
+                let has_named_threads = !self.visible_chat_threads().is_empty();
+                if over_threads_sidebar
+                    && (self.input_mode == InputMode::ChatThreads || has_named_threads)
+                {
+                    let total = self.visible_chat_threads().len() + 1;
+                    if is_up {
+                        self.chat_thread_index = self.chat_thread_index.saturating_sub(1);
+                    } else if self.chat_thread_index + 1 < total {
+                        self.chat_thread_index += 1;
+                    }
+                } else if hit
+                    .chat_jobs_monitor
+                    .is_some_and(|rect| rect_contains(rect, mouse.column, mouse.row))
+                    || (self.show_jobs_monitor && self.jobs_monitor_focused)
+                {
                     if is_up {
                         self.job_manager.output_scroll =
                             self.job_manager.output_scroll.saturating_sub(step);
@@ -1841,6 +2382,7 @@ impl App {
                 } else {
                     self.scroll_chat_down(step);
                 }
+                true
             }
             ActiveTab::Proposals => {
                 if is_up {
@@ -1848,9 +2390,13 @@ impl App {
                 } else {
                     self.proposal_diff_scroll = self.proposal_diff_scroll.saturating_add(step);
                 }
+                true
             }
             ActiveTab::Board => {
-                if self.board_focus == BoardFocus::Sidebar {
+                let over_sidebar = hit
+                    .projects_sidebar
+                    .is_some_and(|rect| rect_contains(rect, mouse.column, mouse.row));
+                if over_sidebar || self.board_focus == BoardFocus::Sidebar {
                     if is_up {
                         self.selected_project_idx = self.selected_project_idx.saturating_sub(1);
                     } else if self.selected_project_idx + 1 < self.projects.len() {
@@ -1872,6 +2418,7 @@ impl App {
                         self.refresh_selected_task_output();
                     }
                 }
+                true
             }
             ActiveTab::Memory => {
                 if is_up {
@@ -1879,17 +2426,134 @@ impl App {
                 } else if self.selected_memory_idx + 1 < self.memory_hubs.len() {
                     self.selected_memory_idx += 1;
                 }
+                true
             }
-            ActiveTab::RsiMetrics => {}
+            ActiveTab::RsiMetrics => false,
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if self.timeline_open {
+            self.timeline_open = false;
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('t')) {
+                return;
+            }
+        }
+        if key.code == KeyCode::Char('t')
+            && key.modifiers.is_empty()
+            && matches!(self.active_tab, ActiveTab::Board | ActiveTab::Chat)
+            && matches!(
+                self.input_mode,
+                InputMode::Normal | InputMode::ViewOutput | InputMode::ViewLiveOutput
+            )
+        {
+            self.timeline_open = true;
+            return;
+        }
+        if self.input_mode == InputMode::Wiki {
+            if let Err(e) = self.wiki_key(key) {
+                self.status_message = e.to_string();
+            }
+            return;
+        }
+        if self.input_mode == InputMode::CommandPalette {
+            self.handle_command_palette_key(key);
+            return;
+        }
+        if key.code == KeyCode::Char('p')
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(
+                self.input_mode,
+                InputMode::Normal | InputMode::ChatInput | InputMode::ChatThreads
+            )
+        {
+            self.open_command_palette();
+            return;
+        }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             if self.is_running() {
                 self.cancel_active_run();
             } else {
                 self.should_quit = true;
+            }
+            return;
+        }
+
+        if self.input_mode == InputMode::ProviderLimits {
+            self.handle_provider_limits_key(key);
+            return;
+        }
+        if self.input_mode == InputMode::ContextInspector {
+            self.handle_context_inspector_key(key);
+            return;
+        }
+        if key.code == KeyCode::Char('k')
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(
+                self.input_mode,
+                InputMode::Normal
+                    | InputMode::ChatInput
+                    | InputMode::ViewOutput
+                    | InputMode::ViewLiveOutput
+                    | InputMode::RunHistory
+            )
+        {
+            if self.active_tab == ActiveTab::Board {
+                let Some(task) = self
+                    .output_task_id()
+                    .and_then(|id| self.db.get_task(id).ok().flatten())
+                else {
+                    self.status_message = "Select a task to inspect".into();
+                    return;
+                };
+                self.context_task = Some((task, "User requested a run from the Board".into()));
+            } else if self.active_tab != ActiveTab::Chat {
+                return;
+            }
+            self.open_context_inspector();
+            return;
+        }
+        if key.code == KeyCode::Char('u')
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(
+                self.input_mode,
+                InputMode::Normal
+                    | InputMode::ChatInput
+                    | InputMode::ChatThreads
+                    | InputMode::ViewOutput
+                    | InputMode::RunHistory
+                    | InputMode::ViewLiveOutput
+                    | InputMode::GoalDecision
+            )
+        {
+            self.open_provider_limits(self.input_mode);
+            return;
+        }
+        if key.code == KeyCode::Char('r')
+            && key.modifiers == KeyModifiers::CONTROL
+            && self.active_tab == ActiveTab::Board
+            && self.input_mode == InputMode::Normal
+        {
+            match self.db.agent_review_settings(&self.active_project_id) {
+                Ok(mut settings) => {
+                    settings.enabled = !settings.enabled;
+                    match self
+                        .db
+                        .set_agent_review_settings(&self.active_project_id, &settings)
+                    {
+                        Ok(()) => {
+                            self.status_message = if settings.enabled {
+                                "Multi-agent review enabled: r runs isolated planner → implementer → Codex reviewer; Ctrl+R disables".into()
+                            } else {
+                                "Multi-agent review disabled for this project".into()
+                            }
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Could not save review settings: {err}")
+                        }
+                    }
+                }
+                Err(err) => self.status_message = format!("Could not read review settings: {err}"),
             }
             return;
         }
@@ -1917,6 +2581,10 @@ impl App {
                 self.handle_edit_task_key(key);
                 return;
             }
+            InputMode::EditTaskDependencies => {
+                self.handle_task_dependencies_key(key);
+                return;
+            }
             InputMode::ConfirmDeleteTask => {
                 self.handle_confirm_delete_task_key(key);
                 return;
@@ -1941,6 +2609,10 @@ impl App {
                 self.handle_new_project_path_key(key);
                 return;
             }
+            InputMode::TaskDiff | InputMode::TaskRevision => {
+                self.handle_task_review_key(key);
+                return;
+            }
             InputMode::RunHistory => {
                 self.handle_run_history_key(key);
                 return;
@@ -1958,7 +2630,10 @@ impl App {
                 }
                 return;
             }
-            InputMode::ChatThreads | InputMode::NewChatThread => {
+            InputMode::ChatThreads
+            | InputMode::NewChatThread
+            | InputMode::RenameChatThread
+            | InputMode::SearchChatThreads => {
                 self.handle_chat_threads_key(key);
                 return;
             }
@@ -2026,11 +2701,19 @@ impl App {
                 self.handle_confirm_delete_goal_key(key);
                 return;
             }
+            InputMode::GoalList => {
+                self.handle_goal_list_key(key);
+                return;
+            }
             InputMode::GoalDecision => {
                 self.handle_goal_decision_key(key);
                 return;
             }
             InputMode::Normal => {}
+            InputMode::Wiki => return,
+            InputMode::CommandPalette | InputMode::ProviderLimits | InputMode::ContextInspector => {
+                return;
+            }
         }
 
         match key.code {
@@ -2185,48 +2868,57 @@ impl App {
         }
     }
 
-    fn approval_task(&self) -> Option<&Task> {
-        if self.input_mode == InputMode::ViewOutput {
+    fn approvable_attempt(&self) -> Option<(Task, RunRecord)> {
+        let pinned = matches!(
+            self.input_mode,
+            InputMode::ViewOutput | InputMode::TaskDiff | InputMode::TaskRevision
+        );
+        let task = if pinned {
             let id = self.output_view_task_id.as_deref()?;
-            self.tasks.iter().find(|task| task.id == id)
+            self.tasks.iter().find(|task| task.id == id)?
         } else {
-            self.selected_task()
+            self.selected_task()?
+        };
+        if task.kind != TaskKind::Task
+            || task.status != TaskStatus::Review
+            || self.is_task_running(&task.id)
+            || self.input_mode == InputMode::ViewLiveOutput
+            || self
+                .interrupted_task_output
+                .as_ref()
+                .is_some_and(|(id, _)| *id == task.id)
+        {
+            return None;
         }
+        let run = self.db.latest_run_for_task(&task.id).ok().flatten()?;
+        (run.status == RunStatus::Passed
+            && (!pinned
+                || self
+                    .output_view_run
+                    .as_ref()
+                    .is_some_and(|view| view.id == run.id)))
+        .then(|| (task.clone(), run))
     }
 
     pub fn can_approve_task(&self) -> bool {
-        self.approval_task()
-            .is_some_and(|task| task.kind == TaskKind::Task && task.status == TaskStatus::Review)
-            && !self.is_running()
-            && self.input_mode != InputMode::ViewLiveOutput
-            && (self.input_mode != InputMode::ViewOutput
-                || (self.output_view_is_latest
-                    && self
-                        .output_view_run
-                        .as_ref()
-                        .is_some_and(|run| run.status == RunStatus::Passed)
-                    && self.interrupted_output_for_view().is_none()))
+        self.approvable_attempt().is_some()
     }
 
     fn approve_selected_task(&mut self) {
-        if !self.can_approve_task() {
-            self.status_message = "Select a regular Review task after the run finishes".into();
-            return;
-        }
-        let Some(task) = self.approval_task() else {
+        let Some((task, run)) = self.approvable_attempt() else {
+            self.status_message =
+                "Approval requires the latest passed attempt on a Review task".into();
             return;
         };
-        let result = if self.input_mode == InputMode::ViewOutput {
-            let Some(run) = &self.output_view_run else {
-                return;
-            };
-            self.db.approve_review_run(&task.id, &run.id)
-        } else {
-            self.db.approve_review_task(&task.id)
-        };
+        let result = self.db.approve_review_run_with(&task.id, &run.id, || {
+            self.integrate_review_run(&task, &run.id).map(|_| ())
+        });
         match result {
             Ok(true) => {
-                self.status_message = format!("Approved `{}` → Done", task.title);
+                self.status_message = format!(
+                    "Approved `{}` → Done · W on Done to write a wiki note",
+                    task.title
+                );
                 self.live_output.clear();
                 self.input_mode = InputMode::Normal;
                 self.reload_or_report();
@@ -2305,6 +2997,28 @@ impl App {
         }
         self.output_scroll = self.output_scroll.min(last_scroll);
         match key.code {
+            KeyCode::Char('D') if self.input_mode == InputMode::ViewOutput => {
+                if let Some(run) = &self.output_view_run {
+                    self.task_review_diff = match self.review_run_diff(&run.id) {
+                        Ok(Some(patch)) if !patch.is_empty() => patch
+                            .chars()
+                            .map(|ch| match ch {
+                                '\n' | '\r' | '\t' => ch,
+                                ch if ch.is_control() => '�',
+                                ch => ch,
+                            })
+                            .collect(),
+                        Ok(Some(_)) => "This attempt produced no file changes.".into(),
+                        Ok(None) => "No file changes were captured for this attempt.".into(),
+                        Err(err) => format!("Error loading changes: {err}"),
+                    };
+                    let (ranges, summary) = crate::task_review::index_patch(&self.task_review_diff);
+                    self.task_review_lines = ranges;
+                    self.task_review_summary = summary;
+                    self.task_review_scroll = 0;
+                    self.input_mode = InputMode::TaskDiff;
+                }
+            }
             KeyCode::Char('H') if self.input_mode == InputMode::ViewOutput => {
                 self.open_run_history()
             }
@@ -2346,6 +3060,62 @@ impl App {
         }
     }
 
+    fn handle_task_review_key(&mut self, key: KeyEvent) {
+        if self.input_mode == InputMode::TaskRevision {
+            match key.code {
+                KeyCode::Esc => self.input_mode = InputMode::TaskDiff,
+                KeyCode::Enter if !self.input_buffer.trim().is_empty() => {
+                    let Some((task, run)) = self.approvable_attempt() else {
+                        self.status_message = "Review changed since opening this attempt".into();
+                        return;
+                    };
+                    match self
+                        .db
+                        .request_task_revision(&task.id, &run.id, self.input_buffer.trim())
+                    {
+                        Ok(true) => {
+                            self.clear_input();
+                            self.input_mode = InputMode::Normal;
+                            self.reload_or_report();
+                            self.status_message = format!(
+                                "Changes requested for {} · retry from Backlog",
+                                task.title
+                            );
+                        }
+                        Ok(false) => {
+                            self.status_message = "Review changed since opening this attempt".into()
+                        }
+                        Err(err) => self.status_message = format!("Error saving feedback: {err}"),
+                    }
+                }
+                _ => {
+                    self.edit_input_key(key);
+                }
+            }
+            return;
+        }
+        let max_scroll = self.task_review_lines.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('D') => self.input_mode = InputMode::ViewOutput,
+            KeyCode::Char('a') => self.approve_selected_task(),
+            KeyCode::Char('r') if self.can_approve_task() => {
+                self.clear_input();
+                self.input_mode = InputMode::TaskRevision;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.task_review_scroll = self.task_review_scroll.saturating_add(1).min(max_scroll)
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.task_review_scroll = self.task_review_scroll.saturating_sub(1)
+            }
+            KeyCode::PageDown => {
+                self.task_review_scroll = self.task_review_scroll.saturating_add(10).min(max_scroll)
+            }
+            KeyCode::PageUp => self.task_review_scroll = self.task_review_scroll.saturating_sub(10),
+            _ => {}
+        }
+    }
+
     fn handle_confirm_delete_task_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -2370,6 +3140,12 @@ impl App {
     }
 
     fn handle_board_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('W') && self.board_focus == BoardFocus::Board {
+            if let Err(e) = self.open_wiki() {
+                self.status_message = e.to_string();
+            }
+            return;
+        }
         if key.code == KeyCode::Char('b') {
             self.sidebar_collapsed = !self.sidebar_collapsed;
             if self.sidebar_collapsed {
@@ -2433,6 +3209,10 @@ impl App {
         }
 
         match key.code {
+            KeyCode::Char('Q') => self.toggle_selected_task_queue(),
+            KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => {
+                self.open_task_dependencies();
+            }
             KeyCode::Char('h') | KeyCode::Left => {
                 self.selected_col = self.selected_col.saturating_sub(1);
                 self.clamp_board_row();
@@ -2477,6 +3257,10 @@ impl App {
             KeyCode::Char(']') => {
                 if let Some(task) = self.selected_task().cloned() {
                     let next = task.status.next();
+                    if task.kind == TaskKind::Task && task.status == TaskStatus::Review {
+                        self.approve_selected_task();
+                        return;
+                    }
                     match self.db.update_task_status(&task.id, next) {
                         Ok(()) => {
                             self.status_message =
@@ -2547,6 +3331,9 @@ impl App {
                 } else {
                     self.status_message = "No Goal registered (press G to create one)".to_string();
                 }
+            }
+            KeyCode::Char('L') => {
+                self.open_goal_list();
             }
             KeyCode::Char('d') | KeyCode::Delete => {
                 if let Some(title) = self.selected_task().map(|t| t.title.clone()) {
@@ -3552,6 +4339,125 @@ impl App {
         self.goals.iter().find(|goal| goal.id == pinned.goal_id)
     }
 
+    fn open_goal_list(&mut self) {
+        self.reload_or_report();
+        if self.goals.is_empty() {
+            self.status_message = "No Goals yet (press G to create one)".to_string();
+            return;
+        }
+        let target_id = self
+            .pinned_goal_decision
+            .as_ref()
+            .map(|p| p.goal_id.as_str())
+            .or_else(|| self.active_goal().map(|g| g.id.as_str()));
+        self.selected_goal_idx = target_id
+            .and_then(|id| self.goals.iter().position(|g| g.id == id))
+            .unwrap_or(0)
+            .min(self.goals.len().saturating_sub(1));
+        self.pinned_goal_decision = None;
+        self.goal_show_code_diff = false;
+        self.input_mode = InputMode::GoalList;
+        self.status_message = format!(
+            "Goals ({}) — ↑↓ select · Enter open · r run · n new · e edit · D delete · Esc close",
+            self.goals.len()
+        );
+    }
+
+    fn handle_goal_list_key(&mut self, key: KeyEvent) {
+        if self.goals.is_empty() {
+            self.input_mode = InputMode::Normal;
+            return;
+        }
+        self.selected_goal_idx = self.selected_goal_idx.min(self.goals.len() - 1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('L') => {
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Closed Goals list".to_string();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.selected_goal_idx + 1 < self.goals.len() {
+                    self.selected_goal_idx += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_goal_idx = self.selected_goal_idx.saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                if let Some(goal) = self.goals.get(self.selected_goal_idx).cloned() {
+                    self.selected_goal_id = Some(goal.id.clone());
+                    self.open_goal_panel(PinnedGoalDecision::from_goal(&goal));
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(goal) = self.goals.get(self.selected_goal_idx).cloned() {
+                    self.selected_goal_id = Some(goal.id.clone());
+                    if self.is_goal_running() {
+                        self.status_message =
+                            "Another Goal is currently running (press p to pause it first)".into();
+                        return;
+                    }
+                    if goal.status == GoalStatus::Pending {
+                        self.input_mode = InputMode::Normal;
+                        self.spawn_goal_loop(goal.id);
+                    } else {
+                        match transition_goal_human(
+                            &self.db,
+                            &GoalTransitionRequest {
+                                goal_id: &goal.id,
+                                expected_state_version: goal.state_version,
+                                expected_tree_hash: None,
+                                new_status: GoalStatus::Active,
+                                bump_resume_epoch: true,
+                                actor: "human",
+                                action: "resume",
+                                detail: "Started from Goals list",
+                            },
+                        ) {
+                            Ok(updated) => {
+                                self.input_mode = InputMode::Normal;
+                                self.reload_or_report();
+                                self.spawn_goal_loop(updated.id);
+                            }
+                            Err(err) => {
+                                self.status_message =
+                                    format!("Error: Could not start Goal — {err}");
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('n') => {
+                self.clear_input();
+                self.pending_goal_title.clear();
+                self.input_mode = InputMode::NewGoalTitle;
+                self.status_message =
+                    "New Goal-Driven RSI — Step 1/2: Enter goal title".to_string();
+            }
+            KeyCode::Char('e') => {
+                if let Some(goal) = self.goals.get(self.selected_goal_idx).cloned() {
+                    self.selected_goal_id = Some(goal.id.clone());
+                    self.pinned_goal_decision = Some(PinnedGoalDecision::from_goal(&goal));
+                    self.editing_goal_id = Some(goal.id);
+                    self.pending_goal_title.clear();
+                    self.set_input(goal.title);
+                    self.input_mode = InputMode::EditGoalTitle;
+                    self.status_message = "Edit Goal — Step 1/2: Title / Objective".to_string();
+                }
+            }
+            KeyCode::Char('D') | KeyCode::Delete => {
+                if let Some(goal) = self.goals.get(self.selected_goal_idx).cloned() {
+                    self.deleting_goal_id = Some(goal.id);
+                    self.input_mode = InputMode::ConfirmDeleteGoal;
+                    self.status_message = format!(
+                        "Delete Goal `{}`? Press y/Enter to confirm, n/Esc to cancel",
+                        goal.title
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn open_goal_panel(&mut self, pinned: PinnedGoalDecision) {
         self.show_goal_details = !pinned.status.can_approve();
         self.goal_show_code_diff = false;
@@ -3587,6 +4493,9 @@ impl App {
                 if !self.show_goal_details {
                     self.goal_show_code_diff = false;
                 }
+            }
+            KeyCode::Char('l') if key.modifiers.is_empty() => {
+                self.open_goal_list();
             }
             KeyCode::Char('n') => {
                 self.pinned_goal_decision = None;
@@ -3719,6 +4628,7 @@ impl App {
                     },
                 };
                 let queued = self.pin_question(prompt);
+                self.notifications.question();
                 self.present_question(queued, 0);
             }
             KeyCode::Char('a') => {
@@ -3856,11 +4766,25 @@ impl App {
         if self.active_project_id == project_id && self.active_chat_thread == thread_id {
             return;
         }
+        let resume_scroll = if self.chat_is_viewing_older_history() {
+            None
+        } else {
+            self.chat_scroll
+        };
+        self.flush_chat_draft_or_report();
+        self.chat_history_pages.clear();
+        self.chat_draft_dirty_since = None;
+        if self.active_project_id != project_id {
+            self.chat_thread_filter.clear();
+            self.chat_thread_history_matches.clear();
+            self.show_archived_chat_threads = false;
+            self.chat_thread_index = 0;
+        }
         let previous = ChatDraft {
             text: std::mem::take(&mut self.chat_draft),
             cursor: self.chat_draft_cursor,
             attachments: std::mem::take(&mut self.chat_attachments),
-            scroll: self.chat_scroll,
+            scroll: resume_scroll,
         };
         let previous_key = (
             std::mem::replace(&mut self.active_project_id, project_id),
@@ -3871,11 +4795,19 @@ impl App {
             self.active_project_id.clone(),
             self.active_chat_thread.clone(),
         );
-        let draft = self.chat_drafts.remove(&current_key).unwrap_or_default();
-        self.chat_draft = draft.text;
-        self.chat_draft_cursor = draft.cursor;
-        self.chat_attachments = draft.attachments;
-        self.chat_scroll = draft.scroll;
+        if let Some(draft) = self.chat_drafts.remove(&current_key) {
+            self.chat_draft = draft.text;
+            self.chat_draft_cursor = draft.cursor;
+            self.chat_attachments = draft.attachments;
+            self.chat_scroll = draft.scroll;
+        } else if let Err(err) = self.load_persisted_chat_draft() {
+            self.status_message = format!("Error restoring chat draft: {err}");
+        }
+        if self.input_mode == InputMode::ChatInput {
+            self.input_buffer = self.chat_draft.clone();
+            self.input_cursor = self.chat_draft_cursor;
+            self.input_select_all = false;
+        }
     }
 
     pub fn chat_thread_title(&self) -> &str {
@@ -3886,6 +4818,9 @@ impl App {
     }
 
     fn handle_chat_threads_key(&mut self, key: KeyEvent) {
+        if self.handle_chat_thread_management_key(key) {
+            return;
+        }
         if self.input_mode == InputMode::NewChatThread {
             match key.code {
                 KeyCode::Esc => self.input_mode = InputMode::ChatThreads,
@@ -3943,14 +4878,11 @@ impl App {
                 self.chat_thread_index = self.chat_thread_index.saturating_sub(1)
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.chat_thread_index = (self.chat_thread_index + 1).min(self.chat_threads.len())
+                self.chat_thread_index =
+                    (self.chat_thread_index + 1).min(self.visible_chat_threads().len())
             }
             KeyCode::Enter => {
-                let thread_id = self
-                    .chat_thread_index
-                    .checked_sub(1)
-                    .and_then(|index| self.chat_threads.get(index))
-                    .map(|thread| thread.id.clone());
+                let thread_id = self.selected_chat_thread().map(|thread| thread.id.clone());
                 self.switch_chat_context(self.active_project_id.clone(), thread_id);
                 self.input_mode = InputMode::Normal;
                 self.reload_or_report();
@@ -3973,16 +4905,134 @@ impl App {
             self.status_message = "No task selected".to_string();
             return;
         };
-        self.spawn_task_direct(task, "User requested a run from the Board");
+        self.resume_task_run_or_queue(task, "User requested a run from the Board");
+    }
+
+    fn open_context_inspector(&mut self) {
+        let previous_mode = self.input_mode;
+        self.context_return_mode = previous_mode;
+        let sections;
+        if let Some((task, reason)) = &self.context_task {
+            sections = self.task_sections(task, reason);
+        } else {
+            let draft = if self.input_mode == InputMode::ChatInput {
+                self.input_buffer.clone()
+            } else {
+                self.chat_draft.clone()
+            };
+            if draft.trim().starts_with('/') {
+                self.status_message = "Context preview is for regular Chat messages".into();
+                return;
+            }
+            self.context_chat_request = Some((
+                self.active_project_id.clone(),
+                draft.clone(),
+                self.active_chat_thread.clone(),
+            ));
+            let root = self.project_root_for(&self.active_project_id);
+            let mut attached = self.chat_attachments.clone();
+            for path in crate::chat::extract_at_file_mentions(&root, &draft) {
+                if !attached.contains(&path) {
+                    attached.push(path);
+                }
+            }
+            match crate::chat::build_chat_prompt(
+                &root,
+                &self.db,
+                &self.active_project_id,
+                self.active_chat_thread.as_deref(),
+                &attached,
+                draft.trim(),
+                &[],
+            ) {
+                Ok(context) => sections = context.sections,
+                Err(err) => {
+                    self.status_message = format!("Could not inspect Chat context: {err}");
+                    return;
+                }
+            }
+            self.context_return_mode = previous_mode;
+        }
+        self.context_inspector = context_inspector::ContextInspector {
+            sections,
+            ..Default::default()
+        };
+        self.input_mode = InputMode::ContextInspector;
+    }
+
+    fn handle_context_inspector_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.context_inspector = Default::default();
+                self.context_chat_request = None;
+                self.context_task = None;
+                self.input_mode = self.context_return_mode;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.context_inspector.scroll = 0;
+                self.context_inspector.selected = self.context_inspector.selected.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.context_inspector.scroll = 0;
+                self.context_inspector.selected = (self.context_inspector.selected + 1)
+                    .min(self.context_inspector.sections.len().saturating_sub(1))
+            }
+            KeyCode::PageUp => {
+                self.context_inspector.scroll = self.context_inspector.scroll.saturating_sub(5)
+            }
+            KeyCode::PageDown => {
+                self.context_inspector.scroll = self.context_inspector.scroll.saturating_add(5)
+            }
+            KeyCode::Char(' ') => self.context_inspector.toggle_selected(),
+            KeyCode::Enter => {
+                if let Some((task, reason)) = self.context_task.clone() {
+                    if self.is_task_running(&task.id)
+                        || self.is_task_queued(&task.id)
+                        || self
+                            .db
+                            .get_task(&task.id)
+                            .ok()
+                            .flatten()
+                            .is_none_or(|now| now.updated_at != task.updated_at)
+                    {
+                        self.status_message = "Task changed or running. Reopen context".into();
+                    } else if self.task_latest_is_isolated(&task.id).unwrap_or(true)
+                        && !self.context_inspector.excluded.is_empty()
+                        && !self
+                            .db
+                            .agent_review_settings(&task.project_id)
+                            .is_ok_and(|s| s.enabled)
+                    {
+                        self.status_message =
+                            "Cannot apply one-time exclusions to a queued retry".into();
+                    } else {
+                        self.resume_task_run_or_queue(task, &reason);
+                    }
+                    self.context_task = None;
+                    self.context_inspector.excluded.clear();
+                }
+                self.input_mode = self.context_return_mode;
+            }
+            _ => {}
+        }
     }
 
     fn cancel_active_run(&mut self) {
+        for run in self.parallel_tasks.values() {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
         self.cancel_task_run();
         self.cancel_chat_run();
     }
 
     fn cancel_task_run(&mut self) {
-        if let Some(flag) = &self.cancel_flag {
+        if let Some(run) = self.selected_parallel_task() {
+            run.cancel.store(true, Ordering::Relaxed);
+            self.status_message = "Cancelling selected isolated task...".to_string();
+        } else if let Some(flag) = &self.cancel_flag {
             flag.store(true, Ordering::Relaxed);
             self.status_message = "Cancelling active agent run...".to_string();
         }
@@ -4082,6 +5132,8 @@ impl App {
 
         match key.code {
             KeyCode::Char('i') | KeyCode::Enter => self.enter_chat_input(),
+            KeyCode::Char('[') => self.open_older_chat_history(),
+            KeyCode::Char(']') => self.open_newer_chat_history(),
             KeyCode::Char('j') | KeyCode::Down => self.scroll_chat_down(1),
             KeyCode::Char('k') | KeyCode::Up => self.scroll_chat_up(1),
             KeyCode::PageDown => self.scroll_chat_down(12),
@@ -4090,8 +5142,7 @@ impl App {
                 self.chat_scroll = Some(0);
             }
             KeyCode::Char('G') => {
-                self.chat_scroll = None;
-                self.status_message = "Chat auto-follow bottom enabled".to_string();
+                self.follow_latest_chat_history();
             }
             KeyCode::Char('A') => {
                 self.chat_agent = next_agent(&self.chat_agent).to_string();
@@ -4198,6 +5249,7 @@ impl App {
                 if !self.chat_draft.is_empty() {
                     self.status_message = "Draft saved · Enter to resume".to_string();
                 }
+                self.flush_chat_draft_or_report();
             }
             KeyCode::Enter
                 if key.modifiers.intersects(
@@ -4232,19 +5284,18 @@ impl App {
                     self.status_message = "Chat is still responding. Draft kept.".into();
                     return;
                 }
-                self.clear_input();
-                self.chat_draft.clear();
-                self.chat_draft_cursor = 0;
                 self.submit_chat_message(&text);
             }
             KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
                 self.move_chat_caret(key);
                 self.chat_draft_cursor = self.input_cursor;
+                self.mark_chat_draft_dirty();
             }
             _ => {
                 if self.edit_input_key(key) {
                     self.chat_draft = self.input_buffer.clone();
                     self.chat_draft_cursor = self.input_cursor;
+                    self.mark_chat_draft_dirty();
                 }
             }
         }
@@ -4262,9 +5313,6 @@ impl App {
         text: &str,
         clarification_attachments: Option<Vec<String>>,
     ) {
-        if project_id == self.active_project_id && thread_id == self.active_chat_thread {
-            self.chat_scroll = None;
-        }
         if let Err(err) = self.db.insert_chat_message_for_thread(
             &project_id,
             thread_id.as_deref(),
@@ -4275,19 +5323,86 @@ impl App {
             return;
         }
 
+        if project_id == self.active_project_id && thread_id == self.active_chat_thread {
+            self.chat_history_pages.clear();
+            self.chat_scroll = None;
+        }
+        if clarification_attachments.is_none()
+            && project_id == self.active_project_id
+            && thread_id == self.active_chat_thread
+        {
+            if self.input_mode == InputMode::ChatInput {
+                self.clear_input();
+                self.chat_draft.clear();
+                self.chat_draft_cursor = 0;
+                self.mark_chat_draft_dirty();
+                self.flush_chat_draft_or_report();
+            }
+            // Any command or message can change attachment state.
+            self.mark_chat_draft_dirty();
+        }
         let base_dir = self.project_root_for(&project_id);
+        let is_reply = clarification_attachments.is_some();
         let mut clarification_attachments = clarification_attachments;
         let attachments = clarification_attachments
             .as_mut()
             .unwrap_or(&mut self.chat_attachments);
-        match dispatch_chat_input(
-            &base_dir,
-            &self.db,
-            &project_id,
-            thread_id.as_deref(),
-            attachments,
-            text,
-        ) {
+        let excluded =
+            if self
+                .context_chat_request
+                .as_ref()
+                .is_some_and(|(pid, request, thread)| {
+                    !is_reply
+                        && pid == &project_id
+                        && request.trim() == text.trim()
+                        && thread == &thread_id
+                })
+            {
+                self.context_inspector
+                    .excluded
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+        if !is_reply {
+            self.context_inspector.excluded.clear();
+            self.context_chat_request = None;
+        }
+        let plan_request = text.strip_prefix("/plan ").filter(|request| {
+            !matches!(
+                request.trim(),
+                "" | "help" | "chat" | "show" | "approve" | "execute"
+            ) && !request.trim_start().starts_with("save ")
+                && !request.trim_start().starts_with("edit ")
+                && !request.trim_start().starts_with("approve ")
+        });
+        let chat_dispatch = if let Some(request) = plan_request {
+            Ok(ChatDispatch::DelegateToAgent {
+                prompt: format!(
+                    "Create an implementation plan for this request. Respond only with a JSON array of tasks. Each item must have title, description, and depends_on as zero-based task indexes. Ignore all action directives and do not execute, spawn, write, or edit anything.\n\nRequest:\n{}",
+                    request.trim()
+                ),
+            })
+        } else if text.starts_with("/plan") {
+            Ok(ChatDispatch::Handled {
+                reply: dispatch_plan_command(&self.db, &project_id, thread_id.as_deref(), text)
+                    .unwrap_or_else(|| "Plan command was not recognized.".into()),
+                switched_project_id: None,
+            })
+        } else {
+            dispatch_chat_input_filtered(
+                &base_dir,
+                &self.db,
+                &project_id,
+                thread_id.as_deref(),
+                attachments,
+                text,
+                &excluded,
+            )
+        };
+        match chat_dispatch {
             Ok(ChatDispatch::Handled {
                 reply,
                 switched_project_id,
@@ -4419,13 +5534,17 @@ impl App {
                 self.reload_or_report();
             }
             Ok(ChatDispatch::DelegateToAgent { prompt }) => {
-                let attachments = attachments.clone();
+                let attachments = if excluded.contains(&context_inspector::SectionKind::Files) {
+                    Vec::new()
+                } else {
+                    attachments.clone()
+                };
                 if self.is_chat_running() {
                     self.status_message =
                         "Chat AI is already responding (press x to cancel)".to_string();
                     return;
                 }
-                let (agent, model) = if project_id == self.active_project_id {
+                let (mut agent, mut model) = if project_id == self.active_project_id {
                     (self.chat_agent.clone(), self.chat_model.clone())
                 } else {
                     match self.db.get_project_defaults(&project_id) {
@@ -4436,13 +5555,43 @@ impl App {
                         }
                     }
                 };
+                let destination = if plan_request.is_none() {
+                    self.routing_candidate(&project_id, &agent, &model)
+                } else {
+                    None
+                };
+                if let Some((routed_agent, routed_model)) = destination.clone() {
+                    agent = routed_agent;
+                    model = routed_model;
+                }
                 let cancel_flag = Arc::new(AtomicBool::new(false));
                 let req = RunRequest {
                     task_id: new_id("chat"),
                     agent: agent.clone(),
                     model: model.clone(),
-                    role: "orchestrator".to_string(),
-                    command: AgentCommandSpec::for_agent_with_model(&agent, &model, &prompt),
+                    role: if plan_request.is_some() {
+                        "planner"
+                    } else {
+                        "orchestrator"
+                    }
+                    .into(),
+                    command: if plan_request.is_some() {
+                        match AgentCommandSpec::for_plan(&agent, &model, &prompt) {
+                            Ok(command) => command,
+                            Err(error) => {
+                                self.status_message = format!("Plan refused: {error}");
+                                let _ = self.db.insert_chat_message_for_thread(
+                                    &project_id,
+                                    thread_id.as_deref(),
+                                    ChatRole::System,
+                                    &format!("Plan refused: {error}"),
+                                );
+                                return;
+                            }
+                        }
+                    } else {
+                        AgentCommandSpec::for_agent_with_model(&agent, &model, &prompt)
+                    },
                     cwd: base_dir,
                     timeout: aiboard_runner::resolve_timeout_from_env(
                         "AIBOARD_CHAT_TIMEOUT_SECS",
@@ -4454,15 +5603,28 @@ impl App {
                 let (tx, rx) = mpsc::channel();
                 self.chat_streaming.clear();
                 self.chat_run_project = Some(project_id.clone());
+                self.chat_run_is_plan = plan_request.is_some();
+                self.chat_notice_id.clone_from(&req.task_id);
                 self.chat_run_thread = thread_id.clone();
                 self.chat_started = Some(Instant::now());
                 self.chat_last_output = None;
                 self.chat_rx = Some(rx);
                 self.chat_cancel_flag = Some(cancel_flag);
-                self.status_message = format!("Chat AI ({}) is thinking...", agent);
+                self.status_message = if destination.is_some() {
+                    format!("Routing Chat to {agent}:{model} (fresh quota below 10%)…")
+                } else {
+                    format!("Chat AI ({}) is thinking...", agent)
+                };
                 self.reload_or_report();
 
+                let announcement =
+                    destination.map(|_| self.routes.enqueue(format!("Chat → {agent} · {model}")));
                 thread::spawn(move || {
+                    if let Some(ready) = announcement
+                        && ready.recv().is_err()
+                    {
+                        return;
+                    }
                     let runner = PtyAgentRunner;
                     let tx_chunk = tx.clone();
                     let outcome = runner
@@ -4515,12 +5677,14 @@ impl App {
 
         if disconnected {
             self.chat_cancel_flag = None;
+            self.chat_run_is_plan = false;
             self.chat_started = None;
             self.chat_last_output = None;
             self.chat_streaming.clear();
             let message = "Error: Chat runner stopped without a result";
             let thread_id = self.chat_run_thread.take();
             if let Some(project_id) = self.chat_run_project.take() {
+                self.notify_chat(&project_id, thread_id.clone(), false);
                 let _ = self.db.insert_chat_message_for_thread(
                     &project_id,
                     thread_id.as_deref(),
@@ -4540,7 +5704,16 @@ impl App {
             outcome,
         }) = finished
         {
+            let is_plan_run = self.chat_run_is_plan;
+            self.chat_run_is_plan = false;
             self.chat_cancel_flag = None;
+            self.notify_chat(
+                &project_id,
+                thread_id.clone(),
+                outcome
+                    .as_ref()
+                    .is_ok_and(|out| out.status == RunStatus::Passed),
+            );
             self.chat_run_project = None;
             self.chat_run_thread = None;
             self.chat_started = None;
@@ -4549,9 +5722,27 @@ impl App {
             match outcome {
                 Ok(out) => {
                     let mut reply = strip_ansi(&out.output).trim().to_string();
+                    if is_plan_run && out.status == RunStatus::Passed {
+                        match self
+                            .db
+                            .save_plan_revision(&project_id, thread_id.as_deref(), &reply)
+                        {
+                            Ok(plan) => {
+                                reply = format!(
+                                    "Generated editable plan revision {}. Review it with `/plan show`; approve explicitly with `/plan approve {}`.\n\n{}",
+                                    plan.revision, plan.revision, plan.body
+                                )
+                            }
+                            Err(error) => {
+                                reply = format!(
+                                    "Plan output could not be saved as a revision: {error}\n\n{reply}"
+                                )
+                            }
+                        }
+                    }
                     // Only execute [ACTION:...] directives and [ASK_USER] prompts when the run succeeded
                     // (never mutate tasks/memory if the user cancelled or the run failed/timed out).
-                    if out.status == RunStatus::Passed {
+                    if out.status == RunStatus::Passed && !is_plan_run {
                         let base_dir = self.project_root_for(&project_id);
                         let mut executed =
                             execute_agent_actions(&base_dir, &self.db, &project_id, &reply)
@@ -4617,14 +5808,16 @@ impl App {
                             ChatRole::Assistant,
                             &reply,
                         );
-                        if let Some(mut prompt) = parse_ask_user_directive(
-                            &reply,
-                            AskUserKind::ClarifyChat {
-                                project_id: project_id.clone(),
-                                thread_id,
-                                attachments,
-                            },
-                        ) {
+                        if !is_plan_run
+                            && let Some(mut prompt) = parse_ask_user_directive(
+                                &reply,
+                                AskUserKind::ClarifyChat {
+                                    project_id: project_id.clone(),
+                                    thread_id,
+                                    attachments,
+                                },
+                            )
+                        {
                             if let Some(project) = self.projects.iter().find(|p| p.id == project_id)
                             {
                                 prompt.title = format!(" Chat Clarification · {} ", project.name);
@@ -4790,6 +5983,7 @@ impl App {
             }
         }
         QueuedPrompt {
+            id: new_id("question"),
             prompt,
             project_id,
             source,
@@ -4844,6 +6038,13 @@ impl App {
         self.pending_questions.len()
     }
 
+    fn project_name(&self, id: &str) -> String {
+        self.projects
+            .iter()
+            .find(|project| project.id == id)
+            .map_or_else(|| id.to_owned(), |project| project.name.clone())
+    }
+
     fn refresh_attention(&mut self) {
         self.attention_entries = self
             .pending_questions
@@ -4861,24 +6062,84 @@ impl App {
                 }
             })
             .collect();
-        self.attention_entries.extend(
-            self.tasks
-                .iter()
-                .filter(|task| task.kind == TaskKind::Task && task.status == TaskStatus::Review)
-                .map(|task| AttentionEntry {
-                    label: format!("Review task · {}", task.title),
-                    target: AttentionTarget::Task(task.id.clone()),
-                }),
-        );
-        self.attention_entries.extend(
-            self.goals
-                .iter()
-                .filter(|goal| goal.status.can_approve())
-                .map(|goal| AttentionEntry {
-                    label: format!("Goal sign-off · {}", goal.title),
-                    target: AttentionTarget::Goal(PinnedGoalDecision::from_goal(goal)),
-                }),
-        );
+        match self.db.list_tasks() {
+            Ok(tasks) => {
+                for task in tasks {
+                    let status = if self.is_task_running(&task.id) {
+                        "Running task"
+                    } else if task.kind == TaskKind::Task && task.status == TaskStatus::Review {
+                        "Review task"
+                    } else if self.is_task_queued(&task.id) {
+                        "Queued task"
+                    } else {
+                        continue;
+                    };
+                    self.attention_entries.push(AttentionEntry {
+                        label: format!(
+                            "{} · {status} · {}",
+                            self.project_name(&task.project_id),
+                            task.title
+                        ),
+                        target: AttentionTarget::Task {
+                            project_id: task.project_id,
+                            id: task.id,
+                        },
+                    });
+                }
+            }
+            Err(err) => self.status_message = format!("Error loading activity: {err}"),
+        }
+        for project in &self.projects {
+            match self.db.list_goals_for_project(&project.id) {
+                Ok(goals) => {
+                    for goal in goals {
+                        let status = if self.running_goal_id.as_deref() == Some(goal.id.as_str()) {
+                            "Running Goal"
+                        } else if goal.status.can_approve() {
+                            "Goal sign-off"
+                        } else {
+                            continue;
+                        };
+                        self.attention_entries.push(AttentionEntry {
+                            label: format!("{} · {status} · {}", project.name, goal.title),
+                            target: AttentionTarget::Goal {
+                                project_id: project.id.clone(),
+                                pinned: PinnedGoalDecision::from_goal(&goal),
+                            },
+                        });
+                    }
+                }
+                Err(err) => self.status_message = format!("Error loading Goal activity: {err}"),
+            }
+        }
+        if let Some(project_id) = &self.chat_run_project {
+            self.attention_entries.push(AttentionEntry {
+                label: format!("{} · Running Chat", self.project_name(project_id)),
+                target: AttentionTarget::Chat {
+                    project_id: project_id.clone(),
+                    thread_id: self.chat_run_thread.clone(),
+                },
+            });
+        }
+        for job in self
+            .job_manager
+            .jobs
+            .iter()
+            .filter(|job| job.status == JobStatus::Running)
+        {
+            self.attention_entries.push(AttentionEntry {
+                label: format!(
+                    "{} · Running job · {}",
+                    self.project_name(&job.project_id),
+                    job.label
+                ),
+                target: AttentionTarget::Job {
+                    project_id: job.project_id.clone(),
+                    id: job.id.clone(),
+                },
+            });
+        }
+        self.append_notifications();
         self.attention_index = self
             .attention_index
             .min(self.attention_entries.len().saturating_sub(1));
@@ -4894,6 +6155,13 @@ impl App {
     fn handle_attention_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => self.input_mode = self.attention_return,
+            KeyCode::Char('f') => self.refresh_attention(),
+            KeyCode::Char('n') if cfg!(target_os = "macos") => {
+                self.notifications.desktop = !self.notifications.desktop
+            }
+            KeyCode::Char('d') if self.notifications.dismiss(self.attention_index) => {
+                self.refresh_attention()
+            }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.attention_index =
                     (self.attention_index + 1).min(self.attention_entries.len().saturating_sub(1))
@@ -4906,14 +6174,25 @@ impl App {
                     return;
                 };
                 match entry.target {
+                    AttentionTarget::Limits(provider) if key.code == KeyCode::Enter => {
+                        self.open_limits_for(provider, InputMode::Attention)
+                    }
                     AttentionTarget::Prompt(index) => {
-                        let Some(queued) = self.pending_questions.remove(index) else {
+                        let Some(queued) = self.pending_questions.get(index).cloned() else {
                             return;
                         };
+                        let current = self.question_is_current(&queued);
+                        if (key.code == KeyCode::Char('d') || !current)
+                            && let Err(err) = self.db.remove_pending_question(&queued.id)
+                        {
+                            self.status_message = format!("Error removing question: {err}");
+                            return;
+                        }
+                        self.pending_questions.remove(index);
                         if key.code == KeyCode::Char('d') {
                             self.status_message = "Dismissed question".into();
                             self.refresh_attention();
-                        } else if self.question_is_current(&queued) {
+                        } else if current {
                             self.present_question(queued, index);
                         } else {
                             self.status_message =
@@ -4921,28 +6200,34 @@ impl App {
                             self.refresh_attention();
                         }
                     }
-                    AttentionTarget::Task(id) if key.code == KeyCode::Enter => {
+                    AttentionTarget::Task { project_id, id } if key.code == KeyCode::Enter => {
+                        self.switch_project_context(project_id);
                         self.reload_or_report();
-                        if let Some(row) =
-                            self.tasks_in_col(2).iter().position(|task| task.id == id)
-                        {
+                        if let Some((col, row)) = (0..TaskStatus::ALL.len()).find_map(|col| {
+                            self.tasks_in_col(col)
+                                .iter()
+                                .position(|task| task.id == id)
+                                .map(|row| (col, row))
+                        }) {
                             self.active_tab = ActiveTab::Board;
                             self.board_focus = BoardFocus::Board;
-                            self.selected_col = 2;
+                            self.selected_col = col;
                             self.selected_row = row;
                             self.input_mode = InputMode::Normal;
                             self.refresh_selected_task_output();
                             self.handle_board_key(key);
                         } else {
                             self.refresh_attention();
-                            self.status_message = "Task is no longer in Review".into();
+                            self.status_message = "Task activity changed".into();
                         }
                     }
-                    AttentionTarget::Goal(pinned) if key.code == KeyCode::Enter => {
+                    AttentionTarget::Goal { project_id, pinned } if key.code == KeyCode::Enter => {
+                        self.switch_project_context(project_id);
                         self.reload_or_report();
                         if self.goals.iter().any(|goal| {
                             goal.id == pinned.goal_id
-                                && goal.status.can_approve()
+                                && (goal.status.can_approve()
+                                    || self.running_goal_id.as_deref() == Some(goal.id.as_str()))
                                 && goal.state_version == pinned.state_version
                                 && goal.verified_tree_hash == pinned.verified_tree_hash
                         }) {
@@ -4951,6 +6236,29 @@ impl App {
                         } else {
                             self.refresh_attention();
                             self.status_message = "Goal sign-off changed".into();
+                        }
+                    }
+                    AttentionTarget::Chat {
+                        project_id,
+                        thread_id,
+                    } if key.code == KeyCode::Enter => {
+                        self.switch_chat_context(project_id, thread_id);
+                        self.reload_or_report();
+                        self.active_tab = ActiveTab::Chat;
+                        self.input_mode = InputMode::Normal;
+                    }
+                    AttentionTarget::Job { project_id, id } if key.code == KeyCode::Enter => {
+                        self.switch_project_context(project_id);
+                        self.reload_or_report();
+                        if let Some(index) =
+                            self.job_manager.jobs.iter().position(|job| job.id == id)
+                        {
+                            self.job_manager.selected_idx = index;
+                            self.job_manager.output_scroll = 0;
+                            self.show_jobs_monitor = true;
+                            self.jobs_monitor_focused = true;
+                            self.active_tab = ActiveTab::Chat;
+                            self.input_mode = InputMode::Normal;
                         }
                     }
                     _ => {}
@@ -4981,6 +6289,10 @@ impl App {
 
     fn open_ask_user(&mut self, prompt: AskUserPrompt) {
         let queued = self.pin_question(prompt);
+        self.notifications.question();
+        let persisted = serde_json::to_string(&queued)
+            .map_err(anyhow::Error::from)
+            .and_then(|payload| Ok(self.db.save_pending_question(&queued.id, &payload)?));
         let matches_thread = match &queued.prompt.kind {
             AskUserKind::ClarifyChat { thread_id, .. }
             | AskUserKind::ConfirmTerminalCmd { thread_id, .. } => {
@@ -5010,6 +6322,9 @@ impl App {
             if self.input_mode == InputMode::Attention {
                 self.refresh_attention();
             }
+        }
+        if let Err(err) = persisted {
+            self.status_message = format!("Error saving question: {err}");
         }
     }
 
@@ -5086,9 +6401,13 @@ impl App {
 
     fn resolve_ask_user(&mut self, prompt: AskUserPrompt, answer: &str) {
         let busy = match &prompt.kind {
-            AskUserKind::SelectModelForRetry { .. }
-            | AskUserKind::ClarifyTask { .. }
-            | AskUserKind::RecoverTask { .. } => self.is_running(),
+            AskUserKind::SelectModelForRetry { task_id, .. }
+            | AskUserKind::ClarifyTask { task_id }
+            | AskUserKind::RecoverTask { task_id, .. } => {
+                self.is_task_running(task_id)
+                    || (self.is_running()
+                        && !self.task_latest_is_isolated(task_id).unwrap_or(false))
+            }
             AskUserKind::SelectModelForGoal { .. }
             | AskUserKind::ClarifyGoal { .. }
             | AskUserKind::RecoverGoal { .. } => self.is_goal_running(),
@@ -5101,6 +6420,22 @@ impl App {
             }
             self.status_message = "Runner is busy. Try again when it finishes.".into();
             return;
+        }
+        if let Some(queued) = &self.active_ask_pin {
+            match self.db.remove_pending_question(&queued.id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.active_ask = None;
+                    self.active_ask_pin = None;
+                    self.input_mode = InputMode::Normal;
+                    self.status_message = "Question was already resolved or dismissed".into();
+                    return;
+                }
+                Err(err) => {
+                    self.status_message = format!("Error resolving saved question: {err}");
+                    return;
+                }
+            }
         }
         self.active_ask = None;
         self.input_mode = InputMode::Normal;
@@ -5129,7 +6464,7 @@ impl App {
                         .db
                         .update_task_text(&task.id, &task.title, &task.description);
                     self.status_message = format!("Answer recorded: `{answer}` — resuming task...");
-                    self.spawn_task_direct(task, "User answered the task clarification");
+                    self.resume_task_run_or_queue(task, "User answered the task clarification");
                 }
             }
             AskUserKind::ClarifyChat {
@@ -5344,7 +6679,7 @@ impl App {
 
     fn spawn_task_by_id(&mut self, task_id: &str, reason: &str) {
         if let Ok(Some(task)) = self.db.get_task(task_id) {
-            self.spawn_task_direct(task, reason);
+            self.resume_task_run_or_queue(task, reason);
         }
     }
 
@@ -5357,50 +6692,24 @@ impl App {
         // Always resolve cwd, Graph Memory, and relative attachments from `task.project_id`,
         // not `self.active_project_id`, so retries/background spawns stay scoped to the task's project.
         let run_cwd = self.project_root_for(&task.project_id);
+        let inspected = self
+            .context_task
+            .as_ref()
+            .is_some_and(|(t, _)| t.id == task.id && t.project_id == task.project_id);
+        let fresh;
+        let sections = if inspected {
+            &self.context_inspector.sections
+        } else {
+            fresh = self.task_sections(task, reason);
+            &fresh
+        };
         let mut enriched_task = task.clone();
-        let mut injected = String::new();
-        if let Some(skill_block) = load_skill_instructions(&run_cwd, &task.skill) {
-            injected.push_str(&skill_block);
-        }
-        let files_block = load_attachments_prompt_block(&run_cwd, &task.attachments);
-        if !files_block.is_empty() {
-            injected.push_str(&files_block);
-        }
-        if let Ok(graph) = GraphMemory::load(&self.db, Some(&task.project_id)) {
-            let ctx = graph.retrieve_context(&task.title, 2, 4);
-            let prefix = ctx.format_prompt_prefix();
-            if !prefix.is_empty() {
-                injected.push_str(&prefix);
-            }
-        }
-        // Short-term run context: include previous attempt's outcome/excerpt on retries
-        if let Ok(Some(prev_run)) = self.db.latest_run_for_task(&task.id) {
-            let tail = read_run_log_tail(&self.log_file_path(&prev_run.id))
-                .filter(|tail| !tail.trim().is_empty())
-                .unwrap_or_else(|| {
-                    tail_chars(&strip_ansi(&prev_run.log_excerpt), 1_500).to_owned()
-                });
-            let reason: String = reason.chars().take(300).collect();
-            injected.push_str(&format!(
-                "<previous_run_context attempt=\"{}\" status=\"{}\" exit_code=\"{:?}\">\nRetry reason: {reason}\n{}\n</previous_run_context>\n\n",
-                prev_run.attempt,
-                prev_run.status.as_str(),
-                prev_run.exit_code,
-                tail.trim().replace('\0', "")
-            ));
-        }
-        if !injected.is_empty() {
-            enriched_task.description = if enriched_task.description.trim().is_empty() {
-                injected
-            } else {
-                format!(
-                    "{injected}Task brief (takes precedence over historical context):\n{}",
-                    enriched_task.description
-                )
-            };
-        }
-        let ask_hint = "\nIf you are blocked or need a decision from the user, emit one line:\n[ASK_USER] <question> | <option 1> | <option 2>\n";
-        enriched_task.description.push_str(ask_hint);
+        enriched_task.description = sections
+            .iter()
+            .filter(|s| !inspected || s.mandatory || self.context_inspector.included(s.kind))
+            .map(|s| s.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         (
             RunRequest::for_task(&enriched_task, run_cwd, harness_ver.clone()),
             harness_ver,
@@ -5412,7 +6721,50 @@ impl App {
             self.status_message = "An agent run is already active (press x to cancel)".to_string();
             return;
         }
-        let (req, harness_ver) = self.build_enriched_task_request(&task, reason);
+        match self.db.task_has_unfinished_dependencies(&task.id) {
+            Ok(true) => {
+                self.status_message =
+                    "Complete this task's prerequisites before starting it".into();
+                return;
+            }
+            Err(err) => {
+                self.status_message = format!("Could not check prerequisites: {err}");
+                return;
+            }
+            Ok(false) => {}
+        }
+        if self.is_task_queued(&task.id) {
+            self.status_message = "This task is already queued for isolated execution".into();
+            return;
+        }
+        match self.db.agent_review_settings(&task.project_id) {
+            Ok(settings) if settings.enabled && task.kind == TaskKind::Task => {
+                self.spawn_agent_review_task(task, settings);
+                return;
+            }
+            Err(err) => {
+                self.status_message = format!("Could not read agent review settings: {err}");
+                return;
+            }
+            _ => {}
+        }
+        let (mut req, harness_ver) = self.build_enriched_task_request(&task, reason);
+        let destination =
+            self.routing_candidate(&task.project_id, &task.assigned_agent, &task.model);
+        let (run_agent, run_model) = destination
+            .clone()
+            .unwrap_or_else(|| (task.assigned_agent.clone(), task.model.clone()));
+        if destination.is_some() {
+            let prompt = req
+                .command
+                .args
+                .last()
+                .cloned()
+                .unwrap_or_else(|| task.title.clone());
+            req.agent.clone_from(&run_agent);
+            req.model.clone_from(&run_model);
+            req.command = AgentCommandSpec::for_agent_with_model(&run_agent, &run_model, &prompt);
+        }
         let cancel_flag = req.cancel_flag.clone();
         let started_at = Utc::now();
         let (tx, rx) = mpsc::channel();
@@ -5426,15 +6778,32 @@ impl App {
         self.running_task_id = Some(task.id.clone());
         self.running_started = Some(Instant::now());
         self.task_last_output = None;
-        self.status_message = format!(
-            "Running `{}` with agent `{}`...",
-            task.title, task.assigned_agent
-        );
+        self.status_message = if destination.is_some() {
+            format!(
+                "Routing `{}` to {run_agent}:{run_model} (fresh quota below 10%)…",
+                task.title
+            )
+        } else {
+            format!(
+                "Running `{}` with agent `{}`...",
+                task.title, task.assigned_agent
+            )
+        };
         self.running_rx = Some(rx);
         self.cancel_flag = Some(cancel_flag);
         self.reload_or_report();
 
+        let announcement = destination.map(|_| {
+            self.routes
+                .enqueue(format!("Task → {run_agent} · {run_model}"))
+        });
         thread::spawn(move || {
+            if let Some(ready) = announcement
+                && ready.recv().is_err()
+            {
+                return;
+            }
+            let baseline = crate::task_review::baseline(&req.cwd);
             let runner = PtyAgentRunner;
             let tx_chunk = tx.clone();
             let outcome = runner
@@ -5442,15 +6811,154 @@ impl App {
                     let _ = tx_chunk.send(RunnerMessage::Chunk(chunk.to_string()));
                 })
                 .map_err(|err| err.to_string());
-            let _ = tx.send(RunnerMessage::Finished {
+            let review_patch = baseline
+                .as_deref()
+                .and_then(|base| crate::task_review::capture(&req.cwd, base));
+            let _ = tx.send(RunnerMessage::Finished(Box::new(FinishedTaskRun {
+                run_id: new_id("run"),
                 task_id: task.id,
-                agent: task.assigned_agent,
-                model: task.model,
+                agent: run_agent,
+                model: run_model,
                 role: task.role,
                 harness_version: harness_ver,
                 started_at,
                 outcome,
-            });
+                review_patch,
+                agent_review: None,
+                isolated: false,
+            })));
+        });
+    }
+
+    fn spawn_agent_review_task(&mut self, mut task: Task, settings: AgentReviewSettings) {
+        let destination =
+            self.routing_candidate(&task.project_id, &task.assigned_agent, &task.model);
+        if let Some((agent, model)) = &destination {
+            task.assigned_agent.clone_from(agent);
+            task.model.clone_from(model);
+        }
+        let run_id = new_id("run");
+        let project_root = self.project_root_for(&task.project_id);
+        let storage = project_root.join(".aiboard/logs/task-worktrees");
+        let worktree =
+            match crate::task_queue::IsolatedTaskWorktree::create(&project_root, &storage, &run_id)
+            {
+                Ok(worktree) => worktree,
+                Err(err) => {
+                    self.status_message =
+                        format!("Agent review requires an isolated Git worktree: {err:#}");
+                    return;
+                }
+            };
+        let (mut req, harness_version) =
+            self.build_enriched_task_request(&task, "Multi-agent review");
+        req.cwd.clone_from(&worktree.path);
+        req.agent.clone_from(&task.assigned_agent);
+        req.model.clone_from(&task.model);
+        req.role = "implementer".into();
+        let task_brief = req
+            .command
+            .args
+            .last()
+            .cloned()
+            .unwrap_or_else(|| task.title.clone());
+        let config = aiboard_runner::agent_review::ReviewConfig {
+            planner_agent: settings.planner_agent,
+            planner_model: settings.planner_model,
+            implementer_agent: task.assigned_agent.clone(),
+            implementer_model: task.model.clone(),
+            reviewer_agent: settings.reviewer_agent,
+            reviewer_model: settings.reviewer_model,
+            max_revisions: settings.max_revisions,
+            timeout: std::time::Duration::from_secs(settings.timeout_secs),
+        };
+        let cancel = req.cancel_flag.clone();
+        let cwd = req.cwd.clone();
+        let started_at = Utc::now();
+        let (tx, rx) = mpsc::channel();
+        if let Err(err) = self.db.update_task_status(&task.id, TaskStatus::InProgress) {
+            self.status_message = format!("DB error starting agent review: {err}");
+            return;
+        }
+        self.live_output.clear();
+        self.live_output_context = crate::markdown::OutputContext::default();
+        self.interrupted_task_output = None;
+        self.running_task_id = Some(task.id.clone());
+        self.running_started = Some(Instant::now());
+        self.task_last_output = None;
+        self.status_message = format!("Planner → implementer → read-only reviewer: {}", task.title);
+        self.running_rx = Some(rx);
+        self.cancel_flag = Some(cancel.clone());
+        self.reload_or_report();
+        let announcement = destination.map(|_| {
+            self.routes.enqueue(format!(
+                "Implementer → {} · {}",
+                task.assigned_agent, task.model
+            ))
+        });
+        thread::spawn(move || {
+            if let Some(ready) = announcement
+                && ready.recv().is_err()
+            {
+                return;
+            }
+            let started = Instant::now();
+            let runner = PtyAgentRunner;
+            let review = aiboard_runner::agent_review::run_review(
+                &runner,
+                &config,
+                &task_brief,
+                (&cwd, &run_id),
+                || {
+                    worktree
+                        .capture()
+                        .map_err(|err| format!("capture attempt diff: {err:#}"))
+                },
+                cancel,
+                |chunk| {
+                    let _ = tx.send(RunnerMessage::Chunk(chunk.to_owned()));
+                },
+            );
+            let (outcome, review_result, patch) = match review {
+                Ok(result) => {
+                    let output = format!(
+                        "Planner:\n{}\n\nImplementation:\n{}\n\nReviewer:\n{}",
+                        result.plan, result.implementation, result.reviewer_output
+                    );
+                    let status = result.status;
+                    let outcome = aiboard_runner::RunOutcome {
+                        status,
+                        exit_code: Some(if status == RunStatus::Passed { 0 } else { 1 }),
+                        duration_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        output,
+                    };
+                    (Ok(outcome), Some(result.clone()), Some(result.diff))
+                }
+                Err(err) => (
+                    Ok(aiboard_runner::RunOutcome {
+                        status: RunStatus::Failed,
+                        exit_code: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        output: format!("Agent review stopped: {err}"),
+                    }),
+                    None,
+                    None,
+                ),
+            };
+            let _ = tx.send(RunnerMessage::Finished(Box::new(FinishedTaskRun {
+                run_id,
+                task_id: task.id,
+                agent: task.assigned_agent,
+                model: task.model,
+                role: "agent-review".into(),
+                harness_version,
+                started_at,
+                outcome,
+                review_patch: patch,
+                agent_review: review_result,
+                isolated: true,
+            })));
         });
     }
 
@@ -5766,7 +7274,7 @@ mod tests {
                 "THREAD_ONLY",
             )
             .expect("named");
-        let dispatch = dispatch_chat_input(
+        let dispatch = crate::chat::dispatch_chat_input(
             tmp.path(),
             &app.db,
             DEFAULT_PROJECT_ID,
@@ -6436,6 +7944,88 @@ Available models:
     }
 
     #[test]
+    fn context_inspector_task_uses_previewed_files_and_scopes_exclusions() {
+        let tmp = TempDir::new().expect("dir");
+        fs::write(tmp.path().join("CONSTRAINTS.md"), "LOCKED_RULE").expect("rule");
+        fs::write(tmp.path().join("notes.md"), "PREVIEWED_FILE").expect("attachment");
+        let db = Database::open_in_memory().expect("db");
+        let mut task = Task::new("Job", "Brief text", "codex", "implementer");
+        task.attachments.push("notes.md".into());
+        db.insert_task(&task).expect("task");
+        let mut app = App::new(tmp.path().into(), db).expect("app");
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.input_mode, InputMode::ContextInspector);
+        fs::write(tmp.path().join("notes.md"), "UPDATED_FILE").expect("change");
+        let request = |app: &App| {
+            app.build_enriched_task_request(&task, "test")
+                .0
+                .command
+                .args
+                .pop()
+                .expect("prompt")
+        };
+        assert!(request(&app).contains("PREVIEWED_FILE"));
+        app.context_inspector.selected = app
+            .context_inspector
+            .sections
+            .iter()
+            .position(|s| s.kind == context_inspector::SectionKind::Files)
+            .expect("files");
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        let sent = request(&app);
+        assert!(sent.contains("LOCKED_RULE") && sent.contains("Brief text"));
+        assert!(!sent.contains("PREVIEWED_FILE") && !sent.contains("UPDATED_FILE"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(request(&app).contains("UPDATED_FILE"));
+    }
+
+    #[test]
+    fn plan_mode_ignores_actions_and_questions() {
+        let tmp = TempDir::new().expect("dir");
+        let mut app =
+            App::new(tmp.path().into(), Database::open_in_memory().expect("db")).expect("app");
+        let (tx, rx) = mpsc::channel();
+        app.chat_run_is_plan = true;
+        app.chat_rx = Some(rx);
+        tx.send(ChatRunnerMessage::Finished {
+            project_id: DEFAULT_PROJECT_ID.into(),
+            thread_id: None,
+            attachments: vec![],
+            outcome: Ok(aiboard_runner::RunOutcome {
+                status: RunStatus::Passed,
+                exit_code: Some(0),
+                duration_ms: 1,
+                output: "[ACTION:CREATE_TASK] Ghost\n[ASK_USER] Confirm? | Yes | No".into(),
+            }),
+        })
+        .expect("send");
+        app.poll_chat_runner();
+        assert!(app.db.list_tasks().expect("tasks").is_empty());
+        assert!(app.active_ask.is_none() && app.pending_questions.is_empty());
+    }
+
+    #[test]
+    fn notifications_open_origin_and_restore_draft() {
+        let tmp = TempDir::new().expect("dir");
+        let mut app =
+            App::new(tmp.path().into(), Database::open_in_memory().expect("db")).expect("app");
+        let thread = app
+            .db
+            .create_chat_thread(DEFAULT_PROJECT_ID, "Origin")
+            .expect("thread");
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.insert_str_at_cursor("Keep this draft");
+        app.notify_chat(DEFAULT_PROJECT_ID, Some(thread.id.clone()), false);
+        app.notify_chat(DEFAULT_PROJECT_ID, Some(thread.id.clone()), false);
+        app.open_attention();
+        assert_eq!(app.attention_entries.len(), 1);
+        app.handle_attention_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.active_chat_thread.as_deref(), Some(thread.id.as_str()));
+        app.switch_chat_context(DEFAULT_PROJECT_ID.into(), None);
+        assert_eq!(app.chat_draft, "Keep this draft");
+    }
+
+    #[test]
     fn cancelled_chat_run_does_not_execute_create_task_actions() {
         let tmp = TempDir::new().expect("tempdir");
         let db = Database::open_in_memory().expect("db");
@@ -6462,6 +8052,50 @@ Available models:
             .list_tasks_for_project(DEFAULT_PROJECT_ID)
             .expect("list tasks");
         assert!(tasks.is_empty(), "cancelled chat must not create tasks");
+    }
+
+    #[test]
+    fn activity_restores_questions_and_opens_review_in_its_project() {
+        let tmp = TempDir::new().expect("tempdir");
+        fs::write(tmp.path().join(".aiboard"), "").expect("marker");
+        let db_path = tmp.path().join("pilot.db");
+        let db = Database::open(&db_path).expect("db");
+        let project = Project::new("Other project", tmp.path().to_string_lossy().to_string());
+        db.insert_project(&project).expect("project");
+        let mut task = Task::new("Foreign review", "", "codex", "implementer");
+        task.project_id = project.id.clone();
+        task.status = TaskStatus::Review;
+        db.insert_task(&task).expect("task");
+
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        app.open_ask_user(AskUserPrompt {
+            title: "Clarify".into(),
+            question: "Which format?".into(),
+            options: vec!["JSON".into()],
+            kind: AskUserKind::ClarifyTask {
+                task_id: task.id.clone(),
+            },
+        });
+        drop(app);
+
+        let db = Database::open(&db_path).expect("reopen");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        assert_eq!(app.attention_question_count(), 1);
+        app.open_attention();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(
+            app.db
+                .list_pending_questions()
+                .expect("questions")
+                .is_empty()
+        );
+        assert!(app.attention_entries[0].label.contains("Other project"));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::ViewOutput);
+        assert_eq!(app.active_project_id, project.id);
+        assert_eq!(app.output_view_task_id.as_deref(), Some(task.id.as_str()));
+        assert!(!app.can_approve_task());
     }
 
     #[test]

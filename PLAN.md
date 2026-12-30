@@ -20,3 +20,19 @@ Spec: `SPEC.md` (status: proposed)
 | S14 | AC15 / R3 | Additive Chat thread migration, picker, and asynchronous routing | `aiboard-db`, `aiboard-tui` | high | `cargo test --offline --workspace chat_threads` | [x] |
 | S15 | Chat Threads sidebar | Move the thread picker into Chat and preserve keyboard focus and drafts | `aiboard-tui` | low | `cargo test --offline -p aiboard-tui chat_threads_sidebar` | [x] |
 | S16 | Shared sidebar shortcuts | Align focus, list actions, and tab navigation in Board and Chat | `aiboard-tui` | low | `cargo test --offline -p aiboard-tui sidebar` | [x] |
+| S17 | Approval and recovery | Approval parity, durable drafts and questions, older chat history | `aiboard-db`, `aiboard-tui` | high | Workspace tests | [x] |
+| S18 | Command Palette | Search actions and navigate to project data | `aiboard-tui` | low | Workspace tests | [x] |
+| S19 | Task Diff Review | Attempt-specific diff and revision feedback | `aiboard-db`, `aiboard-tui` | medium | Workspace tests | [x] |
+| S20 | Global Activity | Cross-project questions, runs and sign-offs | `aiboard-tui` | medium | Workspace tests | [x] |
+| S21 | Thread organization | Rename, pin, archive and search | `aiboard-db`, `aiboard-tui` | high | Workspace tests | [x] |
+| S22 | Task dependencies and queue | Persistent queue and cycle-safe dependency checks | `aiboard-db`, `aiboard-tui` | high | Workspace tests | [x] |
+| S23 | Isolated parallel runs | Bounded execution and review in Git worktrees | `aiboard-db`, `aiboard-tui` | high | Workspace tests | [x] |
+| S24 | Provider limits | Compact, non-blocking 5-hour and weekly CLI quota lookup | `aiboard-tui` | low | Provider fixtures and workspace tests | [x] |
+| S25 | Inline provider limits | Surface cached limits in Chat, Task and Goal | `aiboard-tui` | low | TUI rendering and workspace tests | [x] |
+| S26 | AC16 R4 | Provider routing | aiboard-tui, aiboard-db | high | `cargo test --locked --offline --workspace routing` | [x] |
+| S27 | AC17 R5 | Activity timeline | aiboard-tui, aiboard-runner | high | `cargo test --locked --offline --workspace timeline` | [x] |
+| S28 | AC18 R6 | Context inspector | aiboard-tui | high | `cargo test --locked --offline --workspace context_inspector` | [x] |
+| S29 | AC19 R7 | Notification center | aiboard-tui | high | `cargo test --locked --offline --workspace notifications` | [x] |
+| S30 | AC20 R8 | Plan mode | aiboard-tui, aiboard-db, aiboard-runner | high | `cargo test --locked --offline --workspace plan_mode` | [x] |
+| S31 | AC21 R9 | Multi-agent review | aiboard-tui, aiboard-db, aiboard-runner | high | `cargo test --locked --offline --workspace agent_review` | [x] |
+| S32 | AC22 R10 | Project memory and wiki | aiboard-tui, aiboard-db, aiboard-memory | high | `cargo test --locked --offline --workspace wiki_proposal` | [x] |

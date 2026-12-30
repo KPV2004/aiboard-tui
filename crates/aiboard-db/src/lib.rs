@@ -1,7 +1,12 @@
+mod agent_review;
 mod chat_threads;
 pub mod goals;
-pub use chat_threads::ChatThread;
+mod plan_mode;
+mod task_queue;
+pub use agent_review::{AgentReviewAttempt, AgentReviewSettings};
+pub use chat_threads::{ChatThread, SavedChatDraft};
 pub use goals::{GoalAuditInput, GoalTransitionRequest};
+pub use plan_mode::{PlanDraft, PlanTask};
 
 use std::fs;
 use std::path::Path;
@@ -19,6 +24,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
 const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS wiki_drafts (run_id TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS projects (
     id              TEXT PRIMARY KEY,
     name            TEXT NOT NULL,
@@ -163,6 +169,36 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     created_at      TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS pending_questions (
+    id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_review_settings (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    planner_agent TEXT NOT NULL DEFAULT 'codex',
+    planner_model TEXT NOT NULL DEFAULT '',
+    implementer_agent TEXT NOT NULL DEFAULT 'claude',
+    implementer_model TEXT NOT NULL DEFAULT '',
+    reviewer_agent TEXT NOT NULL DEFAULT 'codex',
+    reviewer_model TEXT NOT NULL DEFAULT '',
+    max_revisions INTEGER NOT NULL DEFAULT 2 CHECK (max_revisions BETWEEN 0 AND 2),
+    timeout_secs INTEGER NOT NULL DEFAULT 300 CHECK (timeout_secs BETWEEN 1 AND 3600)
+);
+
+CREATE TABLE IF NOT EXISTS agent_review_attempts (
+    attempt_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    diff_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    planner_output TEXT NOT NULL DEFAULT '',
+    reviewer_output TEXT NOT NULL DEFAULT '',
+    findings_json TEXT NOT NULL DEFAULT '[]',
+    revisions INTEGER NOT NULL DEFAULT 0 CHECK (revisions BETWEEN 0 AND 2),
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_task_id ON runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_runs_agent_role ON runs(agent, role);
 CREATE INDEX IF NOT EXISTS idx_runs_harness_ver ON runs(harness_version, started_at);
@@ -187,6 +223,12 @@ pub enum DbError {
     ParseEnum(#[from] ParseEnumError),
     #[error("invalid timestamp in database: {0}")]
     ParseTimestamp(#[from] chrono::ParseError),
+    #[error("task dependency {0} must be a regular task in this project")]
+    InvalidTaskDependency(String),
+    #[error("task dependency would create a cycle")]
+    TaskDependencyCycle,
+    #[error("invalid plan: {0}")]
+    InvalidPlan(String),
     #[error("chat thread title cannot be empty")]
     EmptyChatThreadTitle,
     #[error("chat thread {thread_id} is unavailable in project {project_id}")]
@@ -264,6 +306,9 @@ impl Database {
         )?;
         self.init_goal_migrations()?;
         self.init_chat_thread_migrations()?;
+        self.init_task_queue()?;
+        self.init_plan_mode()?;
+        self.init_agent_review()?;
         Ok(())
     }
 
@@ -396,12 +441,34 @@ impl Database {
     }
 
     pub fn approve_review_task(&self, id: &str) -> Result<bool, DbError> {
-        let changed = self.conn.execute(
-            "UPDATE tasks SET status = 'done', updated_at = ?1
-             WHERE id = ?2 AND kind = 'task' AND status = 'review'",
-            params![Utc::now().to_rfc3339(), id],
+        match self.latest_run_for_task(id)? {
+            Some(run) => self.approve_review_run(id, &run.id),
+            None => Ok(false),
+        }
+    }
+
+    pub fn save_pending_question(&self, id: &str, payload: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO pending_questions (id, payload) VALUES (?1, ?2)",
+            params![id, payload],
         )?;
-        Ok(changed == 1)
+        Ok(())
+    }
+
+    pub fn remove_pending_question(&self, id: &str) -> Result<bool, DbError> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM pending_questions WHERE id = ?1", [id])?
+            == 1)
+    }
+
+    pub fn list_pending_questions(&self) -> Result<Vec<String>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT payload FROM pending_questions ORDER BY rowid")?;
+        Ok(stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn approve_review_run(&self, task_id: &str, run_id: &str) -> Result<bool, DbError> {
@@ -414,6 +481,57 @@ impl Database {
                                ORDER BY attempt DESC, rowid DESC LIMIT 1)
                )",
             params![Utc::now().to_rfc3339(), task_id, run_id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn approve_review_run_with<E: From<DbError>>(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        apply: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(DbError::from)?;
+        let ready: bool = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM tasks WHERE id = ?1 AND kind = 'task' AND status = 'review'
+                  AND ?2 = (SELECT id FROM runs WHERE task_id = ?1 ORDER BY attempt DESC, rowid DESC LIMIT 1)
+                  AND EXISTS (SELECT 1 FROM runs WHERE id = ?2 AND status = 'passed')
+             )",
+            params![task_id, run_id],
+            |row| row.get(0),
+        ).map_err(DbError::from)?;
+        if !ready {
+            return Ok(false);
+        }
+        apply()?;
+        let changed = self.approve_review_run(task_id, run_id)?;
+        tx.commit().map_err(DbError::from)?;
+        Ok(changed)
+    }
+
+    pub fn request_task_revision(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        feedback: &str,
+    ) -> Result<bool, DbError> {
+        let changed = self.conn.execute(
+            "UPDATE tasks SET status = 'backlog', updated_at = ?1,
+                description = description || ?4
+             WHERE id = ?2 AND kind = 'task' AND status = 'review'
+               AND ?3 = (SELECT id FROM runs WHERE task_id = ?2
+                         ORDER BY attempt DESC, rowid DESC LIMIT 1)",
+            params![
+                Utc::now().to_rfc3339(),
+                task_id,
+                run_id,
+                format!("\n\nReview feedback for attempt {run_id}:\n{feedback}")
+            ],
         )?;
         Ok(changed == 1)
     }
@@ -883,6 +1001,20 @@ impl Database {
         }
     }
 
+    pub fn wiki_draft(&self, run: &str) -> Result<Option<String>, DbError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT body FROM wiki_drafts WHERE run_id=?1",
+                [run],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+    pub fn save_wiki_draft(&self, run: &str, body: &str) -> Result<(), DbError> {
+        self.conn.execute("INSERT INTO wiki_drafts VALUES (?1, ?2) ON CONFLICT(run_id) DO UPDATE SET body=excluded.body",[run,body])?;
+        Ok(())
+    }
     pub fn upsert_memory_node(
         &self,
         project_id: &str,

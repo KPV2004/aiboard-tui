@@ -46,7 +46,10 @@ Agent availability depends on the binaries on your `PATH` (`agy`, `claude`, `cod
 | `r` / `x` | Run the selected task or cancel the active run |
 | `Enter` / `o` | Focus the task log in Board. `v` toggles raw output and Esc returns to the cards |
 | `a` | Approve a Review card from Board or its saved output |
-| `G` / `V` / `p` | Create a Goal, open Goal Live Inspector, or pause/resume |
+| `Ctrl+P` | Search commands, projects, tasks, and Chat threads |
+| `Ctrl+U` | Check the selected provider's account limits |
+| `Ctrl+D` / `Q` | Edit prerequisites or toggle the isolated run queue for the selected task |
+| `G` / `L` / `V` / `p` | Create a Goal, open Goals List, open Goal Inspector, or pause/resume |
 | `A` / `m` / `S` | Choose the agent, model, or skill (persisted per project) |
 | `s` / `b` | Focus or collapse the Sidebar (shared in Board & Chat) |
 | `Tab` / `Shift+Tab` | Switch tabs forward / backward (works from sidebars too) |
@@ -55,18 +58,26 @@ Agent availability depends on the binaries on your `PATH` (`agy`, `claude`, `cod
 
 Live Task and Chat views show elapsed time and when output last arrived. A quiet run has produced no text output for at least 30 seconds. Live task output appears under the cards. Press `Enter` to focus it for scrolling, `v` to see raw output, or `x` to stop the task.
 
-In a saved task transcript, press `H` for **Run History**. Use the arrow keys and Enter to open an attempt. Press `!` from Board or Chat, or `Ctrl+G` while composing, for **Needs Attention**. It lists queued questions and approvals for the current board. Press `d` to dismiss a queued question.
+In a saved task transcript, press `H` to choose a run and `D` to inspect that attempt's saved diff. From the diff, press `r` to save revision feedback and return the card to Backlog. Press `a` on a Review card or its latest passed attempt to approve it. A direct run can capture a diff when the Git project was clean at launch.
+
+Press `!` from Board or Chat, or `Ctrl+G` while composing, to open **Activity**. It lists running work, questions, and review items across projects. Enter jumps to the item's source, `f` refreshes the list, and `d` dismisses a queued question. Questions are restored from SQLite if their source is still current.
+
+Queue eligible Git tasks with `Q` to run up to two isolated workers at a time. The queue waits for prerequisites to reach Done. Approving an isolated attempt applies its reviewed patch to the project. Resolve any conflicting local changes before approving again. Waiting entries survive restart. If the app closes during an active attempt, use `Q` to queue that task again. Its worktree is retained under `.aiboard/logs/task-worktrees/<run-id>`.
+
+<img src="docs/assets/pilotboard-palette.png" alt="PilotBoard Command Palette (Ctrl+P) searching commands, projects, tasks, and goals" width="100%" />
 
 ## Goal-Driven RSI Mode
 
-Press `G` on **Board** (or type `/goal <objective> | <verify_cmd>` in **Chat**) to create a bounded autonomous Goal:
+Press `G` on **Board** (or type `/goal <objective> | <verify_cmd>` in **Chat**) to create a bounded autonomous Goal, or press `L` to open the **Goals List** when managing multiple Goals:
 
-- Runs each iteration inside an isolated git worktree (`.aiboard/worktrees/<goal_id>`) and verifies progress against your check command.
-- Protects `CONSTRAINTS.md`, `.aiboard/harness/`, and immutable eval suites with post-run integrity checks.
-- Press `V` to open the **Goal Live Inspector**. At sign-off it opens a compact approval panel. Press `v` for the full report, changed files, and verification history.
-- Automatically classifies provider/CLI errors (`429` quota, `503` capacity, `401` auth, invalid model, network) and opens an interactive recovery modal with **Switch model**, **Switch agent**, **Retry**, **Pause**, or custom **Other** input.
-- Approving a verified Goal (`a`) commits and merges the worktree changes back into your main checkout, cleans up the worktree, and starts the next pending Goal automatically.
-- Also available headlessly via `aiboard goal <create|list|status|start|pause|resume|approve|reject|cancel|audit>`.
+- **Git & non-git workspaces:** Runs inside an isolated git worktree (`.aiboard/worktrees/<goal_id>`) for Git repos, or directly inside non-git folders (such as research/docs projects) using directory SHA-256 fingerprinting.
+- **Guardrails:** Protects `CONSTRAINTS.md`, `.aiboard/harness/`, and immutable eval suites with post-run integrity checks.
+- **Goal Live Inspector (`V`) & Code Diff (`d`):** Shows full wrapped Goal details, check history, changed files, and a syntax-colored unified Code Diff (`d`). Manage Goals directly from Inspector or Goals List (`l` list, `n` new, `e` edit, `D` delete, `A` switch agent, `T` spawn & run Board task, `[`/`]` switch Goals).
+- **Interactive error recovery:** Classifies provider/CLI errors (`429` quota, `503` capacity, `401` auth, invalid model, network) and immediately pops up an interactive recovery modal with **Switch model**, **Switch agent**, **Retry**, **Pause**, or custom **Other** input.
+- **Approve & Auto-Merge (`a`):** Commits and merges verified worktree changes back into your main checkout, cleans up the worktree, and starts the next pending Goal automatically.
+- **Headless CLI:** Available via `aiboard goal <create|list|status|start|pause|resume|approve|reject|cancel|audit>`.
+
+<img src="docs/assets/pilotboard-goal.png" alt="PilotBoard Goal Inspector with syntax-colored Code Diff viewer and Goal CRUD controls" width="100%" />
 
 ## Write in Chat & Run Background Jobs
 
@@ -79,7 +90,28 @@ Press `c` to open **Chat** and start typing:
 - **Short-term context & visibility:** Chat uses recent history from the active thread. Tasks carry their brief, and retries include the previous run's outcome and log tail. Internal context blocks and protocol directives are hidden by default — press `v` while browsing Chat or Task Output to inspect raw output.
 - **Parallel sub-agents & terminal runner:** Use `/subagent <label> | <prompt>`, `/term <cmd>`, `/jobs`, and `/kill <id>` directly, or let Chat AI propose them (terminal commands require your explicit confirmation). Press `M` in Chat to toggle the **Live Jobs Monitor** side panel.
 
-Chat shows **Threads** in the left sidebar. Press `T` while browsing Chat to focus it, then `n` to create a named thread or Enter to open the selected thread. Press `b` to collapse or restore it. Existing conversations appear under **Main**. Use the threaded version of AI Board to browse databases that contain named-thread messages, since older binaries read all messages for a project into one conversation.
+Chat drafts are saved per project and thread. Use `[` and `]` to page through history, and `G` to return to the latest messages. In the Threads sidebar, use `e` to rename, `p` to pin, `a` to archive or restore, `z` to show archived threads, and `/` to search names and recent messages. Existing conversations appear under **Main**.
+
+## Check provider limits
+
+Press `Ctrl+U` or search for **Provider Limits** in `Ctrl+P`. The panel uses the provider selected in Chat or assigned to the selected Board task. It shows the remaining quota and local reset time for each available 5-hour and 1-week window. Press `r` to refresh and `Esc` to close.
+
+The Chat composer, Task preview and editor, and Goal banner, editor and inspector show a compact balance that refreshes in the background. In a Task transcript or Goal inspector, `Ctrl+U` opens limits for that view. For Antigravity, `min` indicates the lowest reported balance per window when the selected model's group is unknown.
+
+- **Codex** reads the ChatGPT account limits from the installed Codex CLI.
+- **Antigravity** uses `agy usage --json` and lists the quota separately for each provider-reported model group.
+- **Claude Code** reads the latest account limits reported by an optional status-line hook. To enable it, merge this setting into `~/.claude/settings.json`:
+
+  ```json
+  {
+    "statusLine": {
+      "type": "command",
+      "command": "aiboard capture-claude-limits"
+    }
+  }
+  ```
+
+  Use the full binary path if `aiboard` is outside Claude Code's PATH. If you already have a status-line script, pass the same JSON input to the capture command inside your script and discard its stdout to preserve your existing display. After Claude Code reports quota during a session, PilotBoard shows the captured percentages, reset times and report time. Use `/usage` in Claude Code to see the account's current limits directly.
 
 ## Attach several files
 
@@ -92,6 +124,30 @@ Paths may be absolute or relative to the selected project. Repeated paths are ad
 In Chat you can also type `/attach docs/brief.md, notes/review notes.md`, use `/attachments` to see the list, and use `/clear-files` to clear it. Text attachments add bounded excerpts to the agent prompt. Binary attachments are referenced by path.
 
 <img src="docs/assets/aiboard-chat.png" alt="AI Board Project Control Chat with file attachments and automated task creation" width="100%" />
+
+## Assisted workflows
+
+| Where | Control | What happens |
+| --- | --- | --- |
+| Board or Chat | `Ctrl+K` | Inspect the next request. Use ↑/↓ to select a section, Space to toggle optional context and PgUp/PgDn to read it. Enter runs the selected task or applies the choices to the matching Chat draft. Esc cancels. |
+| Board, task output or Chat | `t` | Expand or fold the activity timeline. Supported tool events show elapsed seconds. Plain streams show the latest readable output. A quiet period means no new text for 30 seconds. |
+| Activity | `!` or `Ctrl+G` | Open questions, reviews, recent outcomes and low-quota notices. Enter jumps to the source. Use `d` to dismiss recent notices, and `n` on macOS to toggle generic desktop alerts for this session. |
+| Board | `Ctrl+R` | Toggle multi-agent review for the project. This sends the task context and diff to Codex for planning and review. The implementer uses the assigned or routed provider. |
+| Done card | `W` | Edit a project lesson. Esc saves the local draft. Enter previews publication and `y` writes the note to project memory and `wiki/<run-id>.md`. Esc backs out of confirmation. |
+
+### Provider fallback
+
+Routing is off by default. In Chat, enter `/routing add codex <model>` or `/routing add agy Gemini Pro` once per destination, in priority order. Check the list with `/routing` and use `/routing on` only if you consent to sending the request, including selected files and history, to those providers. Use `/routing off` to stop switching or `/routing clear` to remove destinations.
+
+Before a regular Chat or Task dispatch, a fresh balance below 10% in either window can select the first configured destination with enough reported quota. Unknown or stale balances do not trigger switching. The footer shows the destination before launch. Active processes and project defaults stay unchanged. Planning and independent review require Codex.
+
+### Plan a change in Chat
+
+1. Select Codex and enter `/plan add a settings page`. The planning call runs read-only. Other providers are refused for generation.
+2. Use `/plan show` to inspect the current thread’s saved revision. To supply or replace the plan, use `/plan edit [{"title":"Settings API"},{"title":"Settings page","depends_on":[0]}]`. Dependency indexes start at zero.
+3. Enter `/plan approve 1` with the displayed revision number. Editing invalidates approval. Use `/plan execute` to create Backlog cards once, then `r` or `Q` to run them separately. Ordinary messages remain Chat messages.
+
+Multi-agent review requires a Git project. The planner and independent reviewer use read-only Codex calls. Implementation runs in a separate Git worktree. Review stops after at most two revisions, cancellation, failure or timeout. Inspect the saved log and patch before pressing `a` to integrate a passing attempt. Review does not approve its own changes.
 
 ## Development
 

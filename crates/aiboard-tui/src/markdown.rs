@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -231,6 +233,141 @@ impl OutputLayout {
         }
         &self.lines
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ChatHistoryCacheKey {
+    width: usize,
+    show_raw: bool,
+    msg_count: usize,
+    fingerprint: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ChatStreamingCacheKey {
+    width: usize,
+    show_raw: bool,
+    len: usize,
+    fingerprint: u64,
+}
+
+#[derive(Default)]
+pub struct ChatHistoryCache {
+    key: Option<ChatHistoryCacheKey>,
+    lines: Vec<Line<'static>>,
+    visual_lines: usize,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+impl ChatHistoryCache {
+    pub fn lines<F, V>(
+        &mut self,
+        width: usize,
+        show_raw: bool,
+        messages: &[aiboard_core::ChatMessage],
+        build: F,
+        count_visual: V,
+    ) -> (&[Line<'static>], usize)
+    where
+        F: FnOnce() -> Vec<Line<'static>>,
+        V: FnOnce(&[Line<'static>], usize) -> usize,
+    {
+        let mut hasher = DefaultHasher::new();
+        for msg in messages {
+            msg.id.hash(&mut hasher);
+            msg.role.as_str().hash(&mut hasher);
+            msg.content.hash(&mut hasher);
+        }
+        let key = ChatHistoryCacheKey {
+            width,
+            show_raw,
+            msg_count: messages.len(),
+            fingerprint: hasher.finish(),
+        };
+        if self.key.as_ref() != Some(&key) {
+            self.lines = build();
+            self.visual_lines = count_visual(&self.lines, width);
+            self.key = Some(key);
+            #[cfg(test)]
+            {
+                self.rebuilds += 1;
+            }
+        }
+        (&self.lines, self.visual_lines)
+    }
+
+    #[cfg(test)]
+    pub fn rebuilds(&self) -> usize {
+        self.rebuilds
+    }
+}
+
+#[derive(Default)]
+pub struct ChatStreamingCache {
+    key: Option<ChatStreamingCacheKey>,
+    lines: Vec<Line<'static>>,
+    visual_lines: usize,
+}
+
+impl ChatStreamingCache {
+    pub fn lines<F, V>(
+        &mut self,
+        width: usize,
+        show_raw: bool,
+        streaming: &str,
+        build: F,
+        count_visual: V,
+    ) -> (&[Line<'static>], usize)
+    where
+        F: FnOnce() -> Vec<Line<'static>>,
+        V: FnOnce(&[Line<'static>], usize) -> usize,
+    {
+        let mut hasher = DefaultHasher::new();
+        streaming.hash(&mut hasher);
+        let key = ChatStreamingCacheKey {
+            width,
+            show_raw,
+            len: streaming.len(),
+            fingerprint: hasher.finish(),
+        };
+        if self.key.as_ref() != Some(&key) {
+            self.lines = build();
+            self.visual_lines = count_visual(&self.lines, width);
+            self.key = Some(key);
+        }
+        (&self.lines, self.visual_lines)
+    }
+}
+
+/// Caches rendered Chat transcript lines and precomputed visual line counts so
+/// scrolling, typing, and live streaming avoid re-parsing Markdown on every frame.
+#[derive(Default)]
+pub struct ChatTranscriptCache {
+    pub history: ChatHistoryCache,
+    pub streaming: ChatStreamingCache,
+}
+
+impl ChatTranscriptCache {
+    #[cfg(test)]
+    pub fn history_rebuilds(&self) -> usize {
+        self.history.rebuilds()
+    }
+}
+
+/// Borrows cached `'static` lines into frame-scoped `Line<'a>` without cloning span strings.
+pub fn borrow_cached_lines<'a>(lines: &'a [Line<'static>]) -> Vec<Line<'a>> {
+    lines
+        .iter()
+        .map(|line| {
+            let spans: Vec<Span<'a>> = line
+                .spans
+                .iter()
+                .map(|span| Span::styled(span.content.as_ref(), span.style))
+                .collect();
+            Line::from(spans).style(line.style)
+        })
+        .collect()
 }
 
 fn wrap_output_line(line: &Line<'_>, width: usize, rows: &mut Vec<Line<'static>>) {

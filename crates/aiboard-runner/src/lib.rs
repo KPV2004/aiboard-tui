@@ -1,3 +1,4 @@
+pub mod agent_review;
 pub mod errors;
 pub mod traces;
 pub mod verify;
@@ -46,6 +47,33 @@ pub struct AgentCommandSpec {
 }
 
 impl AgentCommandSpec {
+    /// Build a planning command with a provider-enforced read-only boundary.
+    /// Providers without an explicit read-only mode are rejected.
+    pub fn for_plan(agent: &str, model: &str, prompt: &str) -> Result<Self, String> {
+        if agent != "codex" {
+            return Err(format!(
+                "provider `{agent}` does not expose an enforced read-only planning mode"
+            ));
+        }
+        let model = model.trim();
+        let mut args = vec![
+            "--ask-for-approval".to_string(),
+            "never".to_string(),
+            "exec".to_string(),
+            "--sandbox".to_string(),
+            "read-only".to_string(),
+            "--ephemeral".to_string(),
+        ];
+        if !model.is_empty() {
+            args.extend(["--model".to_string(), model.to_string()]);
+        }
+        args.push(prompt.to_string());
+        Ok(Self {
+            program: "codex".to_string(),
+            args,
+        })
+    }
+
     pub fn for_agent(agent: &str, prompt: &str) -> Self {
         Self::for_agent_with_model(agent, "", prompt)
     }
@@ -226,6 +254,14 @@ impl AgentRunner for PtyAgentRunner {
             });
         };
 
+        if req.cancel_flag.load(Ordering::Relaxed) {
+            return Ok(RunOutcome {
+                status: RunStatus::Cancelled,
+                exit_code: None,
+                duration_ms: 0,
+                output: "Cancelled before launch".into(),
+            });
+        }
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -237,7 +273,23 @@ impl AgentRunner for PtyAgentRunner {
             .map_err(|err| RunnerError::Pty(err.to_string()))?;
 
         let mut cmd = CommandBuilder::new(binary);
-        cmd.args(&req.command.args);
+        // Keep the final response separate from PTY diagnostics and echoed instructions.
+        let final_message = if req.command.program == "codex"
+            && matches!(req.role.as_str(), "planner" | "reviewer")
+        {
+            let file = tempfile::NamedTempFile::new()?;
+            let Some((prompt, flags)) = req.command.args.split_last() else {
+                return Err(RunnerError::Pty("Missing read-only prompt".into()));
+            };
+            cmd.args(flags);
+            cmd.arg("--output-last-message");
+            cmd.arg(file.path());
+            cmd.arg(prompt);
+            Some(file)
+        } else {
+            cmd.args(&req.command.args);
+            None
+        };
         cmd.cwd(&req.cwd);
 
         let mut child = pair
@@ -292,7 +344,12 @@ impl AgentRunner for PtyAgentRunner {
                 break RunStatus::Cancelled;
             }
 
-            if !req.timeout.is_zero() && last_activity.elapsed() >= req.timeout {
+            let elapsed = if req.task_id == "agent-review" || req.role == "planner" {
+                started.elapsed()
+            } else {
+                last_activity.elapsed()
+            };
+            if !req.timeout.is_zero() && elapsed >= req.timeout {
                 if let Some(pid) = child.process_id() {
                     kill_process_group(pid);
                 }
@@ -329,6 +386,19 @@ impl AgentRunner for PtyAgentRunner {
             append_capped_tail(&mut output, text, MAX_SUBPROCESS_TAIL_BYTES);
         });
 
+        if let Some(file) = final_message
+            && status == RunStatus::Passed
+        {
+            output.clear();
+            std::fs::File::open(file.path())?
+                .take(65537)
+                .read_to_string(&mut output)?;
+            if output.len() > 65536 || output.trim().is_empty() {
+                return Err(RunnerError::Pty(
+                    "Missing or oversized read-only result".into(),
+                ));
+            }
+        }
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(RunOutcome {
             status,
@@ -513,6 +583,7 @@ pub struct StreamJsonDecoder {
     enabled: bool,
     line_buf: String,
     emitted_delta: bool,
+    started: Instant,
 }
 
 impl StreamJsonDecoder {
@@ -521,6 +592,7 @@ impl StreamJsonDecoder {
             enabled,
             line_buf: String::new(),
             emitted_delta: false,
+            started: Instant::now(),
         }
     }
 
@@ -554,6 +626,25 @@ impl StreamJsonDecoder {
             emit(raw_line);
             return;
         };
+
+        // Emit only fixed labels, never tool arguments or command contents.
+        let tool = match (val["type"].as_str(), val["event"].as_str()) {
+            (Some("stream_event"), _)
+                if val["event"]["type"] == "content_block_start"
+                    && val["event"]["content_block"]["type"] == "tool_use" =>
+            {
+                val["event"]["content_block"]["name"].as_str()
+            }
+            (_, Some("step_update")) => val["step_update"]["tool_name"].as_str(),
+            (_, Some("tool_call")) => val["tool_call"]["name"].as_str(),
+            _ => None,
+        };
+        if let Some(label) = tool.and_then(timeline_label) {
+            emit(&format!(
+                "\n[activity +{}s] {label}\n",
+                self.started.elapsed().as_secs()
+            ));
+        }
 
         // 1. Antigravity CLI (`agy --output-format stream-json`)
         if let Some(event_name) = val.get("event").and_then(|v| v.as_str()) {
@@ -623,6 +714,19 @@ impl StreamJsonDecoder {
                 _ => {}
             }
         }
+    }
+}
+
+fn timeline_label(tool: &str) -> Option<&'static str> {
+    match tool {
+        "Read" | "read_file" | "view_file" => Some("Read"),
+        "Grep" | "Glob" | "grep_search" | "find_by_name" | "search" => Some("Search"),
+        "Edit" | "MultiEdit" | "replace_file_content" | "multi_replace_file_content" => {
+            Some("Edit")
+        }
+        "Write" | "write_to_file" | "write_file" => Some("Write"),
+        "Bash" | "run_command" | "execute_command" => Some("Run"),
+        _ => None,
     }
 }
 
@@ -739,6 +843,26 @@ pub fn run_and_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planning_requires_enforced_read_only_provider() {
+        let cmd = AgentCommandSpec::for_plan("codex", "o3", "inspect").expect("codex plan");
+        assert_eq!(
+            cmd.args,
+            vec![
+                "--ask-for-approval",
+                "never",
+                "exec",
+                "--sandbox",
+                "read-only",
+                "--ephemeral",
+                "--model",
+                "o3",
+                "inspect"
+            ]
+        );
+        assert!(AgentCommandSpec::for_plan("claude", "", "inspect").is_err());
+    }
     use std::env::current_dir;
 
     #[test]
@@ -1003,5 +1127,21 @@ mod tests {
         );
         claude.finish(&mut |s| claude_chunks.push(s.to_string()));
         assert_eq!(claude_chunks, vec!["Hi", "error: invalid model\n"]);
+    }
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+    #[test]
+    fn timeline_structured_only() {
+        let mut decoder = StreamJsonDecoder::new(true);
+        let mut result = String::new();
+        decoder.push(concat!(r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Read"}}}"#,"\n",r#"{"event":"step_update","step_update":{"tool_name":"run_command"}}"#,"\n","bad json\n"),&mut|s|result.push_str(s));
+        assert!(result.contains("Read") && result.contains("Run") && result.contains("bad json"));
+        let mut plain = StreamJsonDecoder::new(false);
+        let mut raw = String::new();
+        plain.push("Read and Write", &mut |s| raw.push_str(s));
+        assert_eq!(raw, "Read and Write");
     }
 }

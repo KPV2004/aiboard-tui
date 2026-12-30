@@ -4,6 +4,10 @@ mod clipboard;
 mod goal_ui;
 mod jobs;
 mod markdown;
+mod plan_mode;
+mod routing;
+mod task_queue;
+mod task_review;
 mod theme;
 mod ui;
 
@@ -58,6 +62,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Capture only account quota fields from Claude Code's status-line JSON.
+    CaptureClaudeLimits,
     /// Import failure records from `.adlc/traces.jsonl` into `.aiboard/aiboard.db`.
     IngestTrace {
         #[arg(long, default_value = ".adlc/traces.jsonl")]
@@ -199,6 +205,9 @@ enum GoldenAction {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(cli.command, Some(Commands::CaptureClaudeLimits)) {
+        return app::provider_limits::capture_claude_limits();
+    }
     let project_root = match cli.root {
         Some(path) => path,
         None => env::current_dir()?,
@@ -207,6 +216,7 @@ fn main() -> Result<()> {
     let mut db = Database::open(&db_path)?;
 
     match cli.command {
+        Some(Commands::CaptureClaudeLimits) => app::provider_limits::capture_claude_limits(),
         Some(Commands::IngestTrace { path }) => {
             let full = if path.is_absolute() {
                 path
@@ -618,6 +628,7 @@ fn run_tui(project_root: PathBuf, db: Database) -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let run_result = run_event_loop(&mut terminal, &mut app);
+    let draft_result = app.flush_chat_draft();
 
     disable_raw_mode()?;
     if enhanced_keys {
@@ -631,7 +642,9 @@ fn run_tui(project_root: PathBuf, db: Database) -> Result<()> {
     )?;
     terminal.show_cursor()?;
 
-    run_result
+    run_result?;
+    draft_result?;
+    Ok(())
 }
 
 fn is_repeatable_key(app: &App, code: KeyCode) -> bool {
@@ -660,21 +673,34 @@ fn is_repeatable_key(app: &App, code: KeyCode) -> bool {
     )
 }
 
-fn dispatch_terminal_event(app: &mut App, ev: Event) {
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(16);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const LIVE_TICK_REDRAW_INTERVAL: Duration = Duration::from_millis(125);
+
+fn dispatch_terminal_event(app: &mut App, ev: Event) -> bool {
     match ev {
         Event::Key(key)
             if key.kind == KeyEventKind::Press
                 || (key.kind == KeyEventKind::Repeat && is_repeatable_key(app, key.code)) =>
         {
             app.handle_key(key);
+            true
         }
-        Event::Mouse(mouse) => {
-            app.handle_mouse(mouse);
-        }
+        Event::Mouse(mouse) => app.handle_mouse(mouse),
         Event::Paste(text) => {
             app.handle_paste(&text);
+            true
         }
-        _ => {}
+        Event::Resize(_, _) => true,
+        _ => false,
+    }
+}
+
+fn next_poll_interval(has_live_activity: bool) -> Duration {
+    if has_live_activity {
+        ACTIVE_POLL_INTERVAL
+    } else {
+        IDLE_POLL_INTERVAL
     }
 }
 
@@ -682,21 +708,45 @@ fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
 ) -> Result<()> {
+    let mut dirty = true;
+    let mut last_draw = std::time::Instant::now();
+
     while !app.should_quit {
+        let had_live = app.has_live_activity();
+        let prev_sig = app.live_change_signature();
         app.tick();
         app.poll_runner();
-        terminal.draw(|frame| ui::draw(frame, app))?;
+        let has_live = app.has_live_activity();
 
-        if event::poll(Duration::from_millis(16))? {
+        if app.live_change_signature() != prev_sig || had_live != has_live {
+            dirty = true;
+        }
+        if has_live && last_draw.elapsed() >= LIVE_TICK_REDRAW_INTERVAL {
+            dirty = true;
+        }
+
+        if dirty {
+            terminal.draw(|frame| ui::draw(frame, app))?;
+            let now = std::time::Instant::now();
+            app.routes.rendered(now);
+            last_draw = now;
+            dirty = false;
+        }
+
+        if event::poll(next_poll_interval(has_live))? {
             let first = event::read()?;
-            dispatch_terminal_event(app, first);
+            if dispatch_terminal_event(app, first) {
+                dirty = true;
+            }
             // Drain queued scroll/key events before redrawing so trackpad & key-repeat scrolling stays 60fps smooth.
             for _ in 0..32 {
                 if app.should_quit || !event::poll(Duration::ZERO)? {
                     break;
                 }
                 let next = event::read()?;
-                dispatch_terminal_event(app, next);
+                if dispatch_terminal_event(app, next) {
+                    dirty = true;
+                }
             }
         }
     }

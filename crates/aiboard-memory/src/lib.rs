@@ -322,7 +322,7 @@ impl MemoryAdmissionGate {
     }
 }
 
-fn screen_harmful_lesson(text: &str) -> Option<String> {
+pub fn screen_harmful_lesson(text: &str) -> Option<String> {
     let low = text.to_ascii_lowercase();
     const FORBIDDEN: &[&str] = &[
         "weaken constraints",

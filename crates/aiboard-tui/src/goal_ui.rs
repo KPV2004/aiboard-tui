@@ -53,6 +53,7 @@ pub struct GoalInspectorView<'a> {
     pub elapsed: &'a str,
     pub is_running: bool,
     pub scroll: u16,
+    pub limits: &'a str,
 }
 
 fn progress_bar(current: u32, max: u32, width: usize) -> String {
@@ -191,15 +192,24 @@ fn wrapped_row_count(text: &str, width: usize) -> usize {
         .max(1)
 }
 
-pub fn draw_goal_banner(
-    frame: &mut Frame<'_>,
-    goal: &Goal,
-    live_phase: Option<&str>,
-    spinner: &str,
-    pulse: &str,
-    elapsed: &str,
-    area: Rect,
-) {
+pub struct GoalBannerView<'a> {
+    pub goal: &'a Goal,
+    pub total_goals: usize,
+    pub live_phase: Option<&'a str>,
+    pub spinner: &'a str,
+    pub pulse: &'a str,
+    pub elapsed: &'a str,
+}
+
+pub fn draw_goal_banner(frame: &mut Frame<'_>, view: &GoalBannerView<'_>, area: Rect) {
+    let GoalBannerView {
+        goal,
+        total_goals,
+        live_phase,
+        spinner,
+        pulse,
+        elapsed,
+    } = *view;
     let (badge_text, badge_bg, hint) = match goal.status {
         GoalStatus::Active => (
             format!(" {spinner} GOAL RUNNING "),
@@ -235,6 +245,12 @@ pub fn draw_goal_banner(
         ),
     };
 
+    let hint_owned = if total_goals > 1 {
+        format!("{hint} · [L] {total_goals} Goals")
+    } else {
+        hint.to_string()
+    };
+    let hint = hint_owned.as_str();
     let bar = progress_bar(goal.current_iteration, goal.budget.max_iterations, 8);
     let progress_part = format!(
         "  {bar} {}/{} ",
@@ -290,12 +306,23 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
 
     let (status_pill, plain_msg, accent) = plain_status_summary(view);
 
-    let title_budget = usize::from(area.width).saturating_sub(24).max(20);
+    let show_limits = display_width(view.limits) + 32 <= usize::from(area.width);
+    let quota_width = if show_limits {
+        display_width(view.limits)
+    } else {
+        0
+    };
+    let title_budget = usize::from(area.width)
+        .saturating_sub(24 + quota_width)
+        .max(6);
     let modal_title = format!(
         " Goal Inspector — {} ",
         truncate_to_width(&view.goal.title, title_budget)
     );
-    let outer = theme::modal_block(modal_title, accent);
+    let mut outer = theme::modal_block(modal_title, accent);
+    if show_limits {
+        outer = outer.title_top(crate::ui::quota_title(view.limits.to_owned()));
+    }
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
@@ -694,8 +721,170 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
             .add_modifier(Modifier::BOLD),
     ));
     actions.push(Span::styled(
-        "  [n] New  [e] Edit  [D] Del  [A] Agent  [T] Run Task  [[]/[]] Switch  [Esc] Close",
+        "  [l] All Goals  [n] New  [e] Edit  [D] Del  [A] Agent  [T] Run Task  [[]/[]] Switch  [Esc] Close",
         Style::default().fg(TEXT_MUTED),
     ));
     frame.render_widget(Paragraph::new(Line::from(actions)), rows[2]);
+}
+
+pub fn draw_goal_list_modal(
+    frame: &mut Frame<'_>,
+    goals: &[Goal],
+    selected_idx: usize,
+    running_goal_id: Option<&str>,
+    area: Rect,
+) {
+    frame.render_widget(Clear, area);
+    let outer = theme::modal_block(
+        format!(" Goals ({}) — Pick a Goal ", goals.len()),
+        ACCENT_CYAN,
+    );
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(6),
+            Constraint::Length(5),
+            Constraint::Length(2),
+        ])
+        .split(inner);
+
+    let list_width = usize::from(rows[0].width.saturating_sub(4)).max(24);
+    let mut lines = Vec::new();
+    for (idx, g) in goals.iter().enumerate() {
+        let is_selected = idx == selected_idx;
+        let is_running = running_goal_id == Some(g.id.as_str());
+        let (pill, color) = if is_running || g.status == GoalStatus::Active {
+            ("● RUNNING", BORDER_LIVE)
+        } else {
+            match g.status {
+                GoalStatus::AwaitingFinalSignOff => ("✓ READY  ", ACCENT_GREEN),
+                GoalStatus::VerifiedComplete => ("✓ DONE   ", ACCENT_GREEN),
+                GoalStatus::AwaitingClarification => ("? INPUT  ", ACCENT_AMBER),
+                GoalStatus::PausedStuck | GoalStatus::PausedBudget | GoalStatus::PausedUser => {
+                    ("⏸ PAUSED ", ACCENT_AMBER)
+                }
+                GoalStatus::Failed => ("✖ FAILED ", BORDER_DANGER),
+                GoalStatus::Cancelled => ("✖ CANCEL ", TEXT_MUTED),
+                GoalStatus::Pending => ("○ QUEUED ", ACCENT_MAGENTA),
+                GoalStatus::Active => ("● RUNNING", BORDER_LIVE),
+            }
+        };
+        let meta = format!(
+            " {}/{} · {}",
+            g.current_iteration, g.budget.max_iterations, g.agent
+        );
+        let title_budget = list_width
+            .saturating_sub(display_width(pill) + display_width(&meta) + 5)
+            .max(12);
+        let title = truncate_to_width(&g.title, title_budget);
+        let prefix = if is_selected { "▸ " } else { "  " };
+        let row_bg = if is_selected {
+            SURFACE_MODAL
+        } else {
+            ratatui::style::Color::Reset
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                prefix,
+                Style::default()
+                    .fg(ACCENT_CYAN)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                pill,
+                Style::default()
+                    .fg(color)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default().bg(row_bg)),
+            Span::styled(
+                title,
+                Style::default()
+                    .fg(if is_selected {
+                        ACCENT_CYAN
+                    } else {
+                        TEXT_PRIMARY
+                    })
+                    .bg(row_bg)
+                    .add_modifier(if is_selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(meta, Style::default().fg(TEXT_MUTED).bg(row_bg)),
+        ]));
+    }
+    let list_scroll = u16::try_from(selected_idx.saturating_sub(4)).unwrap_or(0);
+    let list = Paragraph::new(lines).scroll((list_scroll, 0)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(BORDER_MUTED))
+            .padding(Padding::horizontal(1))
+            .title(" Project Goals "),
+    );
+    frame.render_widget(list, rows[0]);
+
+    let detail_lines = if let Some(g) = goals.get(selected_idx) {
+        let obj = if g.objective.trim().is_empty() {
+            g.title.as_str()
+        } else {
+            g.objective.as_str()
+        };
+        vec![
+            Line::from(Span::styled(
+                format!("Goal: {obj}"),
+                Style::default().fg(TEXT_PRIMARY),
+            )),
+            Line::from(Span::styled(
+                format!("Verify: {}", g.verify_cmd),
+                Style::default().fg(TEXT_MUTED),
+            )),
+        ]
+    } else {
+        vec![Line::from(Span::styled(
+            "No Goal selected.",
+            Style::default().fg(TEXT_MUTED),
+        ))]
+    };
+    let detail = Paragraph::new(detail_lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER_MUTED))
+                .padding(Padding::horizontal(1))
+                .title(" Selected Goal Details "),
+        );
+    frame.render_widget(detail, rows[1]);
+
+    let footer = Line::from(vec![
+        Span::styled(
+            " [Enter] Open ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            " [r] Run ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_GREEN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "   [n] New   [e] Edit   [D] Delete   [↑↓] Select   [Esc] Close",
+            Style::default().fg(TEXT_MUTED),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(footer), rows[2]);
 }

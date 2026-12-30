@@ -87,6 +87,35 @@ R1 uses the existing completed run records rather than starting a second run led
 - Show the current project's Threads alongside the Chat transcript. Keep each thread's draft and distinguish the open thread from the keyboard selection.
 - In Board and Chat, use `s` to toggle sidebar focus and reopen a hidden sidebar, and `b` to collapse or restore it. From a focused sidebar, use arrows or `j`/`k` to select, Enter to open, `n` to create an item, and Esc or Right to return to the main pane. Tab switching works from either sidebar. Keep `P` for projects and `T` for Threads as shortcuts.
 
+### PilotBoard workflow roadmap
+
+- Use the same latest-passed-attempt guard for regular Task approval from every entry point. Restore drafts and valid pending questions after restart, and load older messages in bounded pages.
+- Open a searchable Command Palette to navigate to commands, projects, tasks and Threads.
+- Review a saved Task attempt's file changes and send a revision brief back into its next run. Scope changes to the selected attempt.
+- Extend Attention across projects to show running work, questions and sign-offs. Opening an item selects its source project and work.
+- Manage long-lived Threads with names, pinning, archiving, and search while retaining access to history.
+- Queue tasks explicitly with dependency checks. Release a queued task when its prerequisites are Done. Reject cycles and preserve queue state across restart.
+- Support bounded parallel regular Task runs in isolated Git worktrees. Retain independently reviewable results and require explicit approval for integration. Preserve the existing serial path for other tasks.
+
+### Provider limits
+
+- Open a compact quota panel for the selected Task or Chat provider from the Command Palette or with `Ctrl+U`. Closing it restores the previous focus and draft.
+- Fetch Codex and Antigravity limits asynchronously through their local CLI. Display remaining percentage and reset time for 5-hour and weekly windows when reported. Keep Antigravity model groups distinct and show unavailable windows as such.
+- Read the latest Claude Code quota from an opt-in status-line hook that stores only the two windows and report time. Show when Claude reported the numbers and offer native `/usage` when no snapshot exists. No provider lookup sends a model prompt or reads credential files directly.
+- Show a compact 5-hour and weekly remaining balance on the Chat input border, selected Task preview and transcript, and Goal banner and inspector. Reuse asynchronous snapshots and refresh visible providers at most once per minute on the automatic path. For Antigravity, match recognized models to their group and label the lowest available values when the model group is unknown.
+
+### Assisted workflows S26–S32 (high risk, pending human review)
+
+The working tree at e86f1a8 already has project-scoped task context, a latest-run approval guard and cross-project Activity in `app.rs`. Extend these paths to keep identity checks consistent. The runner currently decodes Claude and AGY streams while Codex defaults to plain text. Treat provider capabilities and quota freshness as runtime checks. Use additive SQLite migrations for durable state, including project settings, plan revisions and proposals. Keep existing workflows available with automation disabled.
+
+- [x] AC16 (R4) — **Provider routing**. Default to manual recovery. Allow project opt-in to ordered provider/model pairs below 10% remaining in either fresh, model-specific window. Show the destination before dispatch and retain the brief and retry context. Never reroute an active run or change defaults.
+- [x] AC17 (R5) — **Activity timeline**. Show foldable Read, Search, Edit, Write and Run events with elapsed time in Task and Chat. Use provider events where available and a plain output fallback. Preserve raw output and the 30-second quiet indicator.
+- [x] AC18 (R6) — **Context inspector**. Use one assembly path for preview and launch. Show instructions, brief, history, memory, files and retry summary with source and estimated tokens. Allow optional sections to be excluded per request. Keep mandatory constraints locked.
+- [x] AC19 (R7) — **Notification center**. Extend Activity with deduplicated completion, failure, question, review and low-quota notices. Jump to the originating project and item. Offer opt-in macOS alerts with generic text and preserve TUI delivery on OS failure.
+- [x] AC20 (R8) — **Plan mode**. Offer Chat, Plan and Execute. Keep editable plan revisions scoped to a thread across restart. Use enforced read-only planning or refuse unsupported providers. Ignore action directives. Require explicit approval of the current version before atomic conversion to tasks with validated dependencies and separate execution.
+- [x] AC21 (R9) — **Multi-agent review**. Opt in to planner, implementer and independent read-only reviewer roles. Pin findings to the attempt and diff. Limit revisions to two, with cancellation and finite timeouts. Stop on failure or budget exhaustion. Keep latest-passed human sign-off mandatory.
+- [x] AC22 (R10) — **Project memory and wiki**. After task approval offer an editable project-local proposal citing task, attempt and files. Require separate confirmation before adding to project memory and local Markdown wiki. Deduplicate and validate paths and content. Keep global wiki and RSI promotion separate.
+
 ## Non-Goals
 
 - OS-level container / `sandbox-exec` isolation (deferred to v2; v1 documents the same-UID workstation threat model).
