@@ -36,6 +36,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         ActiveTab::Proposals => draw_proposals_tab(frame, app, chunks[1]),
         ActiveTab::Memory => draw_memory_tab(frame, app, chunks[1]),
         ActiveTab::Chat => draw_chat_tab(frame, app, chunks[1]),
+        ActiveTab::Files => draw_files_tab(frame, app, chunks[1]),
     }
     draw_footer(frame, app, chunks[2]);
     if app.timeline_open
@@ -232,6 +233,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
                     worktree_diff: &app.goal_worktree_diff,
                     worktree_patch: &app.goal_worktree_patch,
                     show_code_diff: app.goal_show_code_diff,
+                    diff_state: &app.goal_diff_state,
                     spinner: app.spinner_frame(),
                     pulse: app.pulse_bar(),
                     elapsed: &elapsed,
@@ -246,7 +248,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         | InputMode::ChatInput
         | InputMode::ChatThreads
         | InputMode::ViewOutput
-        | InputMode::ViewLiveOutput => {}
+        | InputMode::ViewLiveOutput
+        | InputMode::FilesFilter
+        | InputMode::FileEdit => {}
     }
 }
 
@@ -304,6 +308,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         (ActiveTab::Proposals, "3", "Proposals"),
         (ActiveTab::Memory, "4", "Memory"),
         (ActiveTab::Chat, "5", "Chat"),
+        (ActiveTab::Files, "6", "Files"),
     ];
     let mut hit_map = app.ui_hit_map.borrow_mut();
     for (tab, key, label) in tab_defs {
@@ -2023,12 +2028,34 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ("?", "Help"),
         ],
         ActiveTab::RsiMetrics => &[
-            ("1-5", "Switch Tab"),
+            ("1-6", "Switch Tab"),
             ("c", "Chat"),
             ("R", "Retro"),
             ("u", "Rollback"),
             ("?", "Help"),
             ("q", "Quit"),
+        ],
+        ActiveTab::Files if app.input_mode == InputMode::FileEdit => &[
+            ("Ctrl+S", "Save"),
+            ("Ctrl+Z/Y", "Undo/Redo"),
+            ("Tab", "Indent"),
+            ("Esc", "Exit Edit"),
+        ],
+        ActiveTab::Files if app.files_sidebar_focused => &[
+            ("↑↓/jk", "Select"),
+            ("Enter/→", "Open/Expand"),
+            ("←/h", "Collapse"),
+            ("/", "Filter"),
+            ("E", "$EDITOR"),
+            ("b", "Hide Tree"),
+        ],
+        ActiveTab::Files => &[
+            ("i", "Edit"),
+            ("d", "Git Diff"),
+            ("E", "$EDITOR"),
+            ("s/b", "Tree"),
+            ("r", "Refresh"),
+            ("?", "Help"),
         ],
     };
 
@@ -2501,35 +2528,225 @@ fn draw_chat_threads(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn draw_task_review_diff(frame: &mut Frame<'_>, app: &App) {
-    let area = centered_rect(92, 82, frame.area());
-    frame.render_widget(Clear, area);
-    let title = format!(" Task Diff · {} ", app.task_review_summary);
-    let controls = if app.can_approve_task() {
-        " ↑↓ scroll · a Approve · r Request Changes · Esc back "
+fn draw_files_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let (tree_area, editor_area) = if app.files_sidebar_collapsed {
+        (None, area)
     } else {
-        " ↑↓ scroll · Esc back "
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(28), Constraint::Percentage(72)])
+            .split(area);
+        (Some(cols[0]), cols[1])
+    };
+
+    if let Some(t_area) = tree_area {
+        let tree_focused = app.files_sidebar_focused || app.input_mode == InputMode::FilesFilter;
+        let title = if app.input_mode == InputMode::FilesFilter {
+            format!(" Files · /{} ", app.input_buffer)
+        } else if !app.files_tree.filter.is_empty() {
+            format!(" Files (/{}) ", app.files_tree.filter)
+        } else {
+            " Project Files (s/b) ".to_string()
+        };
+        let block = theme::panel_block(title, tree_focused);
+        let inner_h = usize::from(block.inner(t_area).height).max(1);
+        let scroll = app.files_tree.selected.saturating_sub(inner_h / 2);
+        let lines: Vec<Line<'static>> = if app.files_tree.entries.is_empty() {
+            vec![Line::from(Span::styled(
+                "No matching files.",
+                Style::default().fg(TEXT_MUTED),
+            ))]
+        } else {
+            app.files_tree
+                .entries
+                .get(scroll..)
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .take(inner_h)
+                .map(|(offset, e)| {
+                    let i = scroll + offset;
+                    let is_sel = i == app.files_tree.selected;
+                    let indent = "  ".repeat(e.depth);
+                    let icon = if e.is_dir {
+                        if e.expanded { "▾ " } else { "▸ " }
+                    } else {
+                        "  "
+                    };
+                    let bg = if is_sel { SURFACE_MODAL } else { Color::Reset };
+                    let mut spans = vec![
+                        Span::styled(
+                            format!("{indent}{icon}"),
+                            Style::default().fg(ACCENT_CYAN).bg(bg),
+                        ),
+                        Span::styled(
+                            e.name.clone(),
+                            Style::default()
+                                .fg(if is_sel {
+                                    ACCENT_CYAN
+                                } else if e.is_dir {
+                                    ACCENT_PRIMARY
+                                } else {
+                                    TEXT_PRIMARY
+                                })
+                                .bg(bg)
+                                .add_modifier(if is_sel || e.is_dir {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                    ];
+                    if let Some(badge) = e.git_badge {
+                        let color = match badge {
+                            'M' => ACCENT_AMBER,
+                            'A' | '?' => ACCENT_GREEN,
+                            'D' => ACCENT_RED,
+                            _ => TEXT_MUTED,
+                        };
+                        spans.push(Span::styled(
+                            format!(" [{badge}]"),
+                            Style::default()
+                                .fg(color)
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    Line::from(spans)
+                })
+                .collect()
+        };
+        frame.render_widget(Paragraph::new(lines).block(block), t_area);
+    }
+
+    if app.files_editor.show_diff {
+        crate::diff_view::render_diff_explorer(
+            frame,
+            &app.files_editor.file_diff_parsed,
+            &app.files_editor.file_diff_state,
+            editor_area,
+        );
+        return;
+    }
+
+    let ed = &app.files_editor;
+    let editor_focused = !app.files_sidebar_focused || app.input_mode == InputMode::FileEdit;
+    let dirty_mark = if ed.dirty { " ● modified" } else { "" };
+    let mode_tag = if ed.editing { "EDIT" } else { "VIEW" };
+    let title = if ed.rel_path.is_empty() {
+        " Code Viewer / Editor · select a file from tree ".to_string()
+    } else {
+        format!(
+            " {} [{mode_tag}]{dirty_mark} · Ln {}, Col {} ",
+            ed.rel_path,
+            ed.cursor_row + 1,
+            ed.cursor_col + 1
+        )
+    };
+    let block = theme::panel_block(title, editor_focused);
+    let inner = block.inner(editor_area);
+    let inner_h = usize::from(inner.height).max(1);
+
+    let lines: Vec<Line<'static>> = if let Some(notice) = &ed.read_only_notice {
+        vec![Line::from(Span::styled(
+            notice.clone(),
+            Style::default().fg(ACCENT_AMBER),
+        ))]
+    } else if ed.file_path.is_none() {
+        vec![
+            Line::from(Span::styled(
+                "Select a file in the Project Tree (Enter / →) to view or edit.",
+                Style::default().fg(TEXT_MUTED),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Shortcuts: [i] Built-in Editor · [Ctrl+S] Save · [Ctrl+Z/Y] Undo/Redo · [d] Git Diff · [E] External $EDITOR",
+                Style::default().fg(TEXT_SECONDARY),
+            )),
+        ]
+    } else {
+        ed.lines
+            .get(ed.scroll_row..)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .take(inner_h)
+            .map(|(offset, text)| {
+                let row_idx = ed.scroll_row + offset;
+                let is_cur = ed.editing && row_idx == ed.cursor_row;
+                let ln_style = Style::default().fg(if is_cur { ACCENT_CYAN } else { TEXT_MUTED });
+                let mut spans = vec![Span::styled(format!("{:>4} │ ", row_idx + 1), ln_style)];
+                if is_cur {
+                    let chars: Vec<char> = text.chars().collect();
+                    let col = ed.cursor_col.min(chars.len());
+                    let before: String = chars[..col].iter().collect();
+                    let caret: String = chars
+                        .get(col)
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| " ".to_string());
+                    let after: String = if col < chars.len() {
+                        chars[col + 1..].iter().collect()
+                    } else {
+                        String::new()
+                    };
+                    if !before.is_empty() {
+                        spans.push(Span::styled(before, Style::default().fg(TEXT_PRIMARY)));
+                    }
+                    spans.push(Span::styled(
+                        caret,
+                        Style::default()
+                            .fg(SURFACE_MODAL)
+                            .bg(ACCENT_CYAN)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    if !after.is_empty() {
+                        spans.push(Span::styled(after, Style::default().fg(TEXT_PRIMARY)));
+                    }
+                } else {
+                    spans.push(Span::styled(
+                        text.clone(),
+                        Style::default().fg(TEXT_PRIMARY),
+                    ));
+                }
+                Line::from(spans)
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines).block(block), editor_area);
+}
+
+fn draw_task_review_diff(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(94, 86, frame.area());
+    frame.render_widget(Clear, area);
+    let title = format!(
+        " Task Diff · {} · {} ",
+        app.task_review_summary,
+        app.task_diff_state.mode.label()
+    );
+    let controls = if app.can_approve_task() {
+        " h/l/Tab Pane · ↑↓ Scroll · s Split/Unified · [/] Hunk · a Approve · r Changes · Esc Back "
+    } else {
+        " h/l/Tab Pane · ↑↓ Scroll · s Split/Unified · [/] Hunk · Esc Back "
     };
     let block = theme::modal_block(title, ACCENT_CYAN).title_bottom(controls);
-    let visible = usize::from(block.inner(area).height);
-    let lines = app
-        .task_review_lines
-        .get(app.task_review_scroll..)
-        .unwrap_or_default()
-        .iter()
-        .take(visible)
-        .map(|range| {
-            let line = &app.task_review_diff[range.clone()];
-            let color = match line.as_bytes().first() {
-                Some(b'+') => ACCENT_GREEN,
-                Some(b'-') => ACCENT_RED,
-                Some(b'@') => ACCENT_CYAN,
-                _ => TEXT_PRIMARY,
-            };
-            Line::styled(line, Style::default().fg(color))
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if app.task_diff_parsed.files.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                app.task_review_diff.as_str(),
+                Style::default().fg(TEXT_MUTED),
+            )),
+            inner,
+        );
+    } else {
+        crate::diff_view::render_diff_explorer(
+            frame,
+            &app.task_diff_parsed,
+            &app.task_diff_state,
+            inner,
+        );
+    }
 }
 
 fn timeline_lines(source: &str, limit: usize) -> Vec<&str> {
@@ -3403,6 +3620,8 @@ mod tests {
         assert!(app.chat_sidebar_collapsed);
         app.handle_key(focus);
         assert!(!app.chat_sidebar_collapsed);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.active_tab, ActiveTab::Files);
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.active_tab, ActiveTab::Board);
         assert_eq!(app.input_mode, InputMode::Normal);
@@ -4349,6 +4568,54 @@ mod tests {
         // Press `l` inside Goal Inspector -> returns to Goal List
         app.handle_key(key(KeyCode::Char('l')));
         assert_eq!(app.input_mode, InputMode::GoalList);
+    }
+
+    #[test]
+    fn files_tab_browses_tree_edits_saves_and_requests_external_editor() {
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join("src")).expect("src");
+        std::fs::write(tmp.path().join("src/lib.rs"), "pub fn hi() {}\n").expect("lib");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Open Tab `6 Files`
+        app.handle_key(key(KeyCode::Char('6')));
+        assert_eq!(app.active_tab, ActiveTab::Files);
+        let screen = render_to_string(&app, 120, 30);
+        assert!(screen.contains("Project Files"));
+        assert!(screen.contains("src"));
+
+        // Expand `src`, select `lib.rs`, open it
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.files_editor.rel_path, "src/lib.rs");
+        let opened = render_to_string(&app, 120, 30);
+        assert!(opened.contains("pub fn hi()"));
+
+        // Enter built-in edit mode, edit, Ctrl+S save, Esc exit
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(app.input_mode, InputMode::FileEdit);
+        app.handle_key(key(KeyCode::End));
+        app.handle_paste("\n// saved from TUI");
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(!app.files_editor.dirty);
+        assert!(
+            std::fs::read_to_string(tmp.path().join("src/lib.rs"))
+                .expect("read")
+                .contains("// saved from TUI")
+        );
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.input_mode, InputMode::Normal);
+
+        // Press `E` -> queues external $EDITOR path
+        app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT));
+        assert!(
+            app.pending_external_editor
+                .as_ref()
+                .is_some_and(|p| p.ends_with("src/lib.rs"))
+        );
     }
 
     #[test]

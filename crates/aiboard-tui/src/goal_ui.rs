@@ -48,6 +48,7 @@ pub struct GoalInspectorView<'a> {
     pub worktree_diff: &'a str,
     pub worktree_patch: &'a str,
     pub show_code_diff: bool,
+    pub diff_state: &'a crate::diff_view::DiffViewState,
     pub spinner: &'a str,
     pub pulse: &'a str,
     pub elapsed: &'a str,
@@ -412,213 +413,218 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
         );
     frame.render_widget(header_box, rows[0]);
 
-    // 2. Middle Split: Left = Steps History + Files, Right = Readable Agent Report / Live Output
-    let mid = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
-        .split(rows[1]);
-
-    let left_split = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(mid[0]);
-
-    let mut timeline_lines = Vec::new();
-    if view.verifications.is_empty() {
-        timeline_lines.push(Line::from(Span::styled(
-            if view.is_running {
-                "Running baseline check..."
-            } else {
-                "No rounds run yet. Press [r] to start."
-            },
-            Style::default().fg(TEXT_MUTED),
-        )));
+    // 2. Middle Area: Full 2-Column Code Diff Explorer OR Split (History+Files | Agent Output)
+    if view.show_code_diff {
+        let parsed = crate::diff_view::ParsedDiff::parse(view.worktree_patch);
+        crate::diff_view::render_diff_explorer(frame, &parsed, view.diff_state, rows[1]);
     } else {
-        for v in view.verifications {
-            let (icon, color) = if v.verify_passed && v.heldout_passed.unwrap_or(true) {
-                ("✓ PASS", ACCENT_GREEN)
-            } else {
-                ("✖ FAIL", ACCENT_RED)
-            };
-            let label = if v.iteration_index == 0 {
-                "Baseline".to_string()
-            } else {
-                format!("Round {} ", v.iteration_index)
-            };
-            timeline_lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{label} "),
-                    Style::default()
-                        .fg(ACCENT_CYAN)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{icon} "),
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("({:.1}s)", v.duration_ms as f64 / 1000.0),
-                    Style::default().fg(TEXT_MUTED),
-                ),
-            ]));
-            if !v.verify_passed {
-                timeline_lines.push(Line::from(Span::styled(
-                    format!("  {}", v.summary),
-                    Style::default().fg(ACCENT_RED),
-                )));
+        let mid = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+            .split(rows[1]);
+
+        let left_split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(mid[0]);
+
+        let mut timeline_lines = Vec::new();
+        if view.verifications.is_empty() {
+            timeline_lines.push(Line::from(Span::styled(
+                if view.is_running {
+                    "Running baseline check..."
+                } else {
+                    "No rounds run yet. Press [r] to start."
+                },
+                Style::default().fg(TEXT_MUTED),
+            )));
+        } else {
+            for v in view.verifications {
+                let (icon, color) = if v.verify_passed && v.heldout_passed.unwrap_or(true) {
+                    ("✓ PASS", ACCENT_GREEN)
+                } else {
+                    ("✖ FAIL", ACCENT_RED)
+                };
+                let label = if v.iteration_index == 0 {
+                    "Baseline".to_string()
+                } else {
+                    format!("Round {} ", v.iteration_index)
+                };
+                timeline_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{label} "),
+                        Style::default()
+                            .fg(ACCENT_CYAN)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{icon} "),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("({:.1}s)", v.duration_ms as f64 / 1000.0),
+                        Style::default().fg(TEXT_MUTED),
+                    ),
+                ]));
+                if !v.verify_passed {
+                    timeline_lines.push(Line::from(Span::styled(
+                        format!("  {}", v.summary),
+                        Style::default().fg(ACCENT_RED),
+                    )));
+                }
             }
         }
-    }
-    let timeline_box = Paragraph::new(timeline_lines)
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(BORDER_MUTED))
-                .padding(Padding::horizontal(1))
-                .title(format!(" Check History ({}) ", view.verifications.len())),
-        );
-    frame.render_widget(timeline_box, left_split[0]);
+        let timeline_box = Paragraph::new(timeline_lines)
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(BORDER_MUTED))
+                    .padding(Padding::horizontal(1))
+                    .title(format!(" Check History ({}) ", view.verifications.len())),
+            );
+        frame.render_widget(timeline_box, left_split[0]);
 
-    let files_lines: Vec<Line<'_>> = if view.goal.status == GoalStatus::VerifiedComplete
-        && view.worktree_diff.trim().is_empty()
-    {
-        vec![
-            Line::from(Span::styled(
-                "✓ Merged into your main project!",
-                Style::default()
-                    .fg(ACCENT_GREEN)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                "Temporary worktree has been cleaned up.",
-                Style::default().fg(TEXT_MUTED),
-            )),
-        ]
-    } else if view.worktree_diff.trim().is_empty() {
-        vec![Line::from(Span::styled(
-            if view.is_running {
-                "Waiting for agent to edit files..."
-            } else {
-                "(No file changes yet)"
-            },
-            Style::default().fg(TEXT_MUTED),
-        ))]
-    } else {
-        view.worktree_diff
-            .lines()
-            .map(|l| {
-                let color = if l.starts_with(" M") || l.starts_with("M ") {
-                    ACCENT_AMBER
-                } else if l.starts_with("??") || l.starts_with("A ") {
-                    ACCENT_GREEN
-                } else if l.starts_with(" D") || l.starts_with("D ") {
-                    ACCENT_RED
-                } else {
-                    TEXT_SECONDARY
-                };
-                Line::from(Span::styled(l.to_string(), Style::default().fg(color)))
-            })
-            .collect()
-    };
-    let files_box = Paragraph::new(files_lines)
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(BORDER_MUTED))
-                .padding(Padding::horizontal(1))
-                .title(" Files Changed "),
-        );
-    frame.render_widget(files_box, left_split[1]);
-
-    // Right: Clean Markdown-rendered Agent Report / Live Output OR Syntax-Colored Code Diff
-    let right_width = usize::from(mid[1].width.saturating_sub(4)).max(24);
-    let (stream_lines, right_title): (Vec<Line<'static>>, &str) = if view.show_code_diff {
-        let diff_lines = if view.worktree_patch.trim().is_empty() {
+        let files_lines: Vec<Line<'_>> = if view.goal.status == GoalStatus::VerifiedComplete
+            && view.worktree_diff.trim().is_empty()
+        {
+            vec![
+                Line::from(Span::styled(
+                    "✓ Merged into your main project!",
+                    Style::default()
+                        .fg(ACCENT_GREEN)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "Temporary worktree has been cleaned up.",
+                    Style::default().fg(TEXT_MUTED),
+                )),
+            ]
+        } else if view.worktree_diff.trim().is_empty() {
             vec![Line::from(Span::styled(
-                "No code changes in worktree yet.",
+                if view.is_running {
+                    "Waiting for agent to edit files..."
+                } else {
+                    "(No file changes yet)"
+                },
                 Style::default().fg(TEXT_MUTED),
             ))]
         } else {
-            view.worktree_patch
+            view.worktree_diff
                 .lines()
-                .map(|line| {
-                    let style = if line.starts_with("diff --git")
-                        || line.starts_with("+++")
-                        || line.starts_with("---")
-                        || line.starts_with("new file:")
-                    {
-                        Style::default()
-                            .fg(ACCENT_CYAN)
-                            .add_modifier(Modifier::BOLD)
-                    } else if line.starts_with("@@") {
-                        Style::default().fg(ACCENT_AMBER)
-                    } else if line.starts_with('+') {
-                        Style::default().fg(ACCENT_GREEN)
-                    } else if line.starts_with('-') {
-                        Style::default().fg(ACCENT_RED)
+                .map(|l| {
+                    let color = if l.starts_with(" M") || l.starts_with("M ") {
+                        ACCENT_AMBER
+                    } else if l.starts_with("??") || l.starts_with("A ") {
+                        ACCENT_GREEN
+                    } else if l.starts_with(" D") || l.starts_with("D ") {
+                        ACCENT_RED
                     } else {
-                        Style::default().fg(TEXT_PRIMARY)
+                        TEXT_SECONDARY
                     };
-                    Line::from(Span::styled(line.to_string(), style))
+                    Line::from(Span::styled(l.to_string(), Style::default().fg(color)))
                 })
                 .collect()
         };
-        (diff_lines, " Code Diff (j/k scroll · d Summary) ")
-    } else if view.live_output.trim().is_empty() {
-        (
-            vec![
-                Line::from(Span::styled(
-                    if view.is_running {
-                        format!(
-                            "{} {} Agent is working on your Goal...",
-                            view.spinner, view.pulse
-                        )
-                    } else {
-                        "Agent report and live output will appear here.".to_string()
-                    },
-                    Style::default().fg(if view.is_running {
+        let files_box = Paragraph::new(files_lines)
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(BORDER_MUTED))
+                    .padding(Padding::horizontal(1))
+                    .title(" Files Changed "),
+            );
+        frame.render_widget(files_box, left_split[1]);
+
+        // Right: Clean Markdown-rendered Agent Report / Live Output OR Syntax-Colored Code Diff
+        let right_width = usize::from(mid[1].width.saturating_sub(4)).max(24);
+        let (stream_lines, right_title): (Vec<Line<'static>>, &str) = if view.show_code_diff {
+            let diff_lines = if view.worktree_patch.trim().is_empty() {
+                vec![Line::from(Span::styled(
+                    "No code changes in worktree yet.",
+                    Style::default().fg(TEXT_MUTED),
+                ))]
+            } else {
+                view.worktree_patch
+                    .lines()
+                    .map(|line| {
+                        let style = if line.starts_with("diff --git")
+                            || line.starts_with("+++")
+                            || line.starts_with("---")
+                            || line.starts_with("new file:")
+                        {
+                            Style::default()
+                                .fg(ACCENT_CYAN)
+                                .add_modifier(Modifier::BOLD)
+                        } else if line.starts_with("@@") {
+                            Style::default().fg(ACCENT_AMBER)
+                        } else if line.starts_with('+') {
+                            Style::default().fg(ACCENT_GREEN)
+                        } else if line.starts_with('-') {
+                            Style::default().fg(ACCENT_RED)
+                        } else {
+                            Style::default().fg(TEXT_PRIMARY)
+                        };
+                        Line::from(Span::styled(line.to_string(), style))
+                    })
+                    .collect()
+            };
+            (diff_lines, " Code Diff (j/k scroll · d Summary) ")
+        } else if view.live_output.trim().is_empty() {
+            (
+                vec![
+                    Line::from(Span::styled(
+                        if view.is_running {
+                            format!(
+                                "{} {} Agent is working on your Goal...",
+                                view.spinner, view.pulse
+                            )
+                        } else {
+                            "Agent report and live output will appear here.".to_string()
+                        },
+                        Style::default().fg(if view.is_running {
+                            ACCENT_CYAN
+                        } else {
+                            TEXT_MUTED
+                        }),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        format!("Goal: {}", view.goal.objective),
+                        Style::default().fg(TEXT_SECONDARY),
+                    )),
+                ],
+                " Agent Output & Summary (j/k scroll · d Code Diff) ",
+            )
+        } else {
+            let cleaned = simplify_file_links(view.live_output);
+            (
+                render_markdown(&cleaned, right_width),
+                " Agent Output & Summary (j/k scroll · d Code Diff) ",
+            )
+        };
+        let stream_box = Paragraph::new(stream_lines)
+            .wrap(Wrap { trim: false })
+            .scroll((view.scroll, 0))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(if view.show_code_diff {
                         ACCENT_CYAN
+                    } else if view.is_running {
+                        BORDER_LIVE
                     } else {
-                        TEXT_MUTED
-                    }),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    format!("Goal: {}", view.goal.objective),
-                    Style::default().fg(TEXT_SECONDARY),
-                )),
-            ],
-            " Agent Output & Summary (j/k scroll · d Code Diff) ",
-        )
-    } else {
-        let cleaned = simplify_file_links(view.live_output);
-        (
-            render_markdown(&cleaned, right_width),
-            " Agent Output & Summary (j/k scroll · d Code Diff) ",
-        )
-    };
-    let stream_box = Paragraph::new(stream_lines)
-        .wrap(Wrap { trim: false })
-        .scroll((view.scroll, 0))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(if view.show_code_diff {
-                    ACCENT_CYAN
-                } else if view.is_running {
-                    BORDER_LIVE
-                } else {
-                    BORDER_MUTED
-                }))
-                .padding(Padding::horizontal(1))
-                .title(right_title),
-        );
-    frame.render_widget(stream_box, mid[1]);
+                        BORDER_MUTED
+                    }))
+                    .padding(Padding::horizontal(1))
+                    .title(right_title),
+            );
+        frame.render_widget(stream_box, mid[1]);
+    }
 
     // 3. Context-Aware Bottom Action Bar (only show relevant actions!)
     let mut actions = Vec::new();

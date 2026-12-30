@@ -36,3 +36,6 @@ Spec: `SPEC.md` (status: proposed)
 | S30 | AC20 R8 | Plan mode | aiboard-tui, aiboard-db, aiboard-runner | high | `cargo test --locked --offline --workspace plan_mode` | [x] |
 | S31 | AC21 R9 | Multi-agent review | aiboard-tui, aiboard-db, aiboard-runner | high | `cargo test --locked --offline --workspace agent_review` | [x] |
 | S32 | AC22 R10 | Project memory and wiki | aiboard-tui, aiboard-db, aiboard-memory | high | `cargo test --locked --offline --workspace wiki_proposal` | [x] |
+| S33 | AC23 | Shared 2-column Diff UI (`diff_view.rs`: File List + Unified/Side-by-Side + line numbers + hunk jump) for Task Diff & Goal Diff | `aiboard-tui` | medium | `cargo test --offline -p aiboard-tui diff_view` | [x] |
+| S34 | AC24 | Tab `6 Files` + lazy Project File Tree (`file_tree.rs`) with git status badges, expand/collapse, `/` filter, and `s`/`b` sidebar focus | `aiboard-tui` | medium | `cargo test --offline -p aiboard-tui file_tree` | [x] |
+| S35 | AC25, AC26 | Hybrid Built-in Code Viewer/Editor (`code_editor.rs`, undo/redo, `Ctrl+S` atomic save, `d` file diff) + `E` external `$EDITOR` handoff | `aiboard-tui` | medium | `cargo fmt --all -- --check && cargo clippy --offline --workspace --all-targets -- -D warnings && cargo test --offline --workspace` | [x] |

@@ -1,6 +1,9 @@
 mod app;
 mod chat;
 mod clipboard;
+mod code_editor;
+mod diff_view;
+mod file_tree;
 mod goal_ui;
 mod jobs;
 mod markdown;
@@ -627,7 +630,7 @@ fn run_tui(project_root: PathBuf, db: Database) -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let run_result = run_event_loop(&mut terminal, &mut app);
+    let run_result = run_event_loop(&mut terminal, &mut app, enhanced_keys);
     let draft_result = app.flush_chat_draft();
 
     disable_raw_mode()?;
@@ -648,7 +651,7 @@ fn run_tui(project_root: PathBuf, db: Database) -> Result<()> {
 }
 
 fn is_repeatable_key(app: &App, code: KeyCode) -> bool {
-    if app.input_mode == InputMode::ChatInput {
+    if matches!(app.input_mode, InputMode::ChatInput | InputMode::FileEdit) {
         return matches!(
             code,
             KeyCode::Left
@@ -704,14 +707,86 @@ fn next_poll_interval(has_live_activity: bool) -> Duration {
     }
 }
 
+fn launch_external_editor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    path: &std::path::Path,
+    enhanced_keys: bool,
+) -> Result<()> {
+    disable_raw_mode()?;
+    if enhanced_keys {
+        let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    }
+    execute!(
+        terminal.backend_mut(),
+        crossterm::event::DisableMouseCapture,
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    )?;
+    terminal.show_cursor()?;
+
+    let editor_cmd = env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad".to_string()
+            } else {
+                "vi".to_string()
+            }
+        });
+    let mut parts = editor_cmd.split_whitespace();
+    let outcome = if let Some(program) = parts.next() {
+        let mut cmd = std::process::Command::new(program);
+        for arg in parts {
+            cmd.arg(arg);
+        }
+        cmd.arg(path);
+        cmd.status()
+            .map(|st| {
+                if st.success() {
+                    format!("Returned from `{program}`")
+                } else {
+                    format!("`{program}` exited with status {st}")
+                }
+            })
+            .unwrap_or_else(|err| format!("Error launching `{program}`: {err}"))
+    } else {
+        "Error: $EDITOR is empty".to_string()
+    };
+
+    enable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        crossterm::event::EnableMouseCapture
+    )?;
+    if enhanced_keys {
+        let _ = execute!(
+            terminal.backend_mut(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+    }
+    terminal.clear()?;
+    app.reload_after_external_editor(path, outcome);
+    Ok(())
+}
+
 fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
+    enhanced_keys: bool,
 ) -> Result<()> {
     let mut dirty = true;
     let mut last_draw = std::time::Instant::now();
 
     while !app.should_quit {
+        if let Some(path) = app.pending_external_editor.take() {
+            launch_external_editor(terminal, app, &path, enhanced_keys)?;
+            dirty = true;
+        }
         let had_live = app.has_live_activity();
         let prev_sig = app.live_change_signature();
         app.tick();

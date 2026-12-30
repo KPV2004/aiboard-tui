@@ -110,6 +110,7 @@ pub enum ActiveTab {
     Proposals,
     Memory,
     Chat,
+    Files,
 }
 
 impl ActiveTab {
@@ -119,17 +120,19 @@ impl ActiveTab {
             Self::RsiMetrics => Self::Proposals,
             Self::Proposals => Self::Memory,
             Self::Memory => Self::Chat,
-            Self::Chat => Self::Board,
+            Self::Chat => Self::Files,
+            Self::Files => Self::Board,
         }
     }
 
     pub const fn prev(self) -> Self {
         match self {
-            Self::Board => Self::Chat,
+            Self::Board => Self::Files,
             Self::RsiMetrics => Self::Board,
             Self::Proposals => Self::RsiMetrics,
             Self::Memory => Self::Proposals,
             Self::Chat => Self::Memory,
+            Self::Files => Self::Chat,
         }
     }
 }
@@ -176,6 +179,8 @@ pub enum InputMode {
     ConfirmDeleteGoal,
     GoalList,
     GoalDecision,
+    FilesFilter,
+    FileEdit,
     CommandPalette,
     ProviderLimits,
     ContextInspector,
@@ -560,6 +565,14 @@ pub struct App {
     pub goal_worktree_diff: String,
     pub goal_worktree_patch: String,
     pub goal_show_code_diff: bool,
+    pub goal_diff_state: crate::diff_view::DiffViewState,
+    pub task_diff_parsed: crate::diff_view::ParsedDiff,
+    pub task_diff_state: crate::diff_view::DiffViewState,
+    pub files_tree: crate::file_tree::ProjectFileTree,
+    pub files_editor: crate::code_editor::CodeEditor,
+    pub files_sidebar_focused: bool,
+    pub files_sidebar_collapsed: bool,
+    pub pending_external_editor: Option<PathBuf>,
     pub goal_started: Option<Instant>,
     pub goal_modal_scroll: u16,
     pub show_goal_details: bool,
@@ -728,6 +741,14 @@ impl App {
             goal_worktree_diff: String::new(),
             goal_worktree_patch: String::new(),
             goal_show_code_diff: false,
+            goal_diff_state: crate::diff_view::DiffViewState::default(),
+            task_diff_parsed: crate::diff_view::ParsedDiff::default(),
+            task_diff_state: crate::diff_view::DiffViewState::default(),
+            files_tree: crate::file_tree::ProjectFileTree::default(),
+            files_editor: crate::code_editor::CodeEditor::default(),
+            files_sidebar_focused: true,
+            files_sidebar_collapsed: false,
+            pending_external_editor: None,
             goal_started: None,
             goal_modal_scroll: 0,
             show_goal_details: false,
@@ -1197,6 +1218,15 @@ impl App {
         }
         if let Some(palette) = &mut self.command_palette {
             palette.paste(pasted);
+            return;
+        }
+        if self.input_mode == InputMode::FileEdit {
+            self.files_editor.insert_str(pasted);
+            return;
+        }
+        if self.input_mode == InputMode::FilesFilter {
+            self.insert_str_at_cursor(pasted);
+            self.files_tree.set_filter(self.input_buffer.clone());
             return;
         }
         if matches!(
@@ -2095,9 +2125,24 @@ impl App {
         self.active_tab = tab;
         self.board_focus = BoardFocus::Board;
         self.jobs_monitor_focused = false;
-        if self.input_mode == InputMode::ChatThreads {
+        if matches!(
+            self.input_mode,
+            InputMode::ChatThreads | InputMode::FilesFilter | InputMode::FileEdit
+        ) {
             self.input_mode = InputMode::Normal;
+            self.files_editor.editing = false;
         }
+        if tab == ActiveTab::Files {
+            let root = self.project_root_for(&self.active_project_id);
+            self.files_tree.refresh(&root);
+        }
+    }
+
+    pub fn reload_after_external_editor(&mut self, path: &Path, message: String) {
+        let root = self.project_root_for(&self.active_project_id);
+        self.files_tree.refresh(&root);
+        let _ = self.files_editor.open_file(&root, path);
+        self.status_message = message;
     }
 
     fn focus_chat_threads_sidebar(&mut self) {
@@ -2329,8 +2374,50 @@ impl App {
                 }
                 return true;
             }
+            InputMode::TaskDiff => {
+                if self.task_diff_state.focus == crate::diff_view::DiffPaneFocus::Files {
+                    if is_up {
+                        self.task_diff_state.select_prev_file();
+                    } else {
+                        self.task_diff_state
+                            .select_next_file(self.task_diff_parsed.files.len());
+                    }
+                } else if is_up {
+                    self.task_diff_state.scroll = self
+                        .task_diff_state
+                        .scroll
+                        .saturating_sub(usize::from(step));
+                } else {
+                    self.task_diff_state.scroll = self
+                        .task_diff_state
+                        .scroll
+                        .saturating_add(usize::from(step));
+                }
+                return true;
+            }
             InputMode::GoalDecision => {
-                if is_up {
+                if self.goal_show_code_diff {
+                    if self.goal_diff_state.focus == crate::diff_view::DiffPaneFocus::Files {
+                        let count = crate::diff_view::ParsedDiff::parse(&self.goal_worktree_patch)
+                            .files
+                            .len();
+                        if is_up {
+                            self.goal_diff_state.select_prev_file();
+                        } else {
+                            self.goal_diff_state.select_next_file(count);
+                        }
+                    } else if is_up {
+                        self.goal_diff_state.scroll = self
+                            .goal_diff_state
+                            .scroll
+                            .saturating_sub(usize::from(step));
+                    } else {
+                        self.goal_diff_state.scroll = self
+                            .goal_diff_state
+                            .scroll
+                            .saturating_add(usize::from(step));
+                    }
+                } else if is_up {
                     self.goal_modal_scroll = self.goal_modal_scroll.saturating_sub(step);
                 } else {
                     self.goal_modal_scroll = self.goal_modal_scroll.saturating_add(step);
@@ -2425,6 +2512,42 @@ impl App {
                     self.selected_memory_idx = self.selected_memory_idx.saturating_sub(1);
                 } else if self.selected_memory_idx + 1 < self.memory_hubs.len() {
                     self.selected_memory_idx += 1;
+                }
+                true
+            }
+            ActiveTab::Files => {
+                if self.files_sidebar_focused && !self.files_sidebar_collapsed {
+                    if is_up {
+                        self.files_tree.select_prev();
+                    } else {
+                        self.files_tree.select_next();
+                    }
+                } else if self.files_editor.show_diff {
+                    if is_up {
+                        self.files_editor.file_diff_state.scroll = self
+                            .files_editor
+                            .file_diff_state
+                            .scroll
+                            .saturating_sub(usize::from(step));
+                    } else {
+                        self.files_editor.file_diff_state.scroll = self
+                            .files_editor
+                            .file_diff_state
+                            .scroll
+                            .saturating_add(usize::from(step));
+                    }
+                } else if is_up {
+                    self.files_editor.scroll_row = self
+                        .files_editor
+                        .scroll_row
+                        .saturating_sub(usize::from(step));
+                } else {
+                    let max_r = self.files_editor.lines.len().saturating_sub(1);
+                    self.files_editor.scroll_row = self
+                        .files_editor
+                        .scroll_row
+                        .saturating_add(usize::from(step))
+                        .min(max_r);
                 }
                 true
             }
@@ -2709,6 +2832,14 @@ impl App {
                 self.handle_goal_decision_key(key);
                 return;
             }
+            InputMode::FilesFilter => {
+                self.handle_files_filter_key(key);
+                return;
+            }
+            InputMode::FileEdit => {
+                self.handle_file_edit_key(key);
+                return;
+            }
             InputMode::Normal => {}
             InputMode::Wiki => return,
             InputMode::CommandPalette | InputMode::ProviderLimits | InputMode::ContextInspector => {
@@ -2725,6 +2856,7 @@ impl App {
             KeyCode::Char('3') => self.switch_tab(ActiveTab::Proposals),
             KeyCode::Char('4') => self.switch_tab(ActiveTab::Memory),
             KeyCode::Char('5') => self.switch_tab(ActiveTab::Chat),
+            KeyCode::Char('6') => self.switch_tab(ActiveTab::Files),
             KeyCode::Char('c') => {
                 self.switch_tab(ActiveTab::Chat);
                 self.enter_chat_input();
@@ -2748,6 +2880,7 @@ impl App {
                 ActiveTab::Proposals => self.handle_proposals_key(key),
                 ActiveTab::Chat => self.handle_chat_tab_key(key),
                 ActiveTab::Memory => self.handle_memory_tab_key(key),
+                ActiveTab::Files => self.handle_files_tab_key(key),
                 ActiveTab::RsiMetrics => {}
             },
         }
@@ -3016,6 +3149,9 @@ impl App {
                     self.task_review_lines = ranges;
                     self.task_review_summary = summary;
                     self.task_review_scroll = 0;
+                    self.task_diff_parsed =
+                        crate::diff_view::ParsedDiff::parse(&self.task_review_diff);
+                    self.task_diff_state.reset();
                     self.input_mode = InputMode::TaskDiff;
                 }
             }
@@ -3102,16 +3238,43 @@ impl App {
                 self.clear_input();
                 self.input_mode = InputMode::TaskRevision;
             }
+            KeyCode::Char('s') => self.task_diff_state.toggle_mode(),
+            KeyCode::Tab => self.task_diff_state.toggle_focus(),
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.task_diff_state.focus = crate::diff_view::DiffPaneFocus::Files;
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.task_diff_state.focus = crate::diff_view::DiffPaneFocus::Patch;
+            }
+            KeyCode::Char(']') => self.task_diff_state.jump_next_hunk(&self.task_diff_parsed),
+            KeyCode::Char('[') => self.task_diff_state.jump_prev_hunk(&self.task_diff_parsed),
             KeyCode::Down | KeyCode::Char('j') => {
-                self.task_review_scroll = self.task_review_scroll.saturating_add(1).min(max_scroll)
+                if self.task_diff_state.focus == crate::diff_view::DiffPaneFocus::Files {
+                    self.task_diff_state
+                        .select_next_file(self.task_diff_parsed.files.len());
+                } else {
+                    self.task_diff_state.scroll = self.task_diff_state.scroll.saturating_add(1);
+                    self.task_review_scroll =
+                        self.task_review_scroll.saturating_add(1).min(max_scroll);
+                }
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.task_review_scroll = self.task_review_scroll.saturating_sub(1)
+                if self.task_diff_state.focus == crate::diff_view::DiffPaneFocus::Files {
+                    self.task_diff_state.select_prev_file();
+                } else {
+                    self.task_diff_state.scroll = self.task_diff_state.scroll.saturating_sub(1);
+                    self.task_review_scroll = self.task_review_scroll.saturating_sub(1);
+                }
             }
             KeyCode::PageDown => {
-                self.task_review_scroll = self.task_review_scroll.saturating_add(10).min(max_scroll)
+                self.task_diff_state.scroll = self.task_diff_state.scroll.saturating_add(10);
+                self.task_review_scroll =
+                    self.task_review_scroll.saturating_add(10).min(max_scroll);
             }
-            KeyCode::PageUp => self.task_review_scroll = self.task_review_scroll.saturating_sub(10),
+            KeyCode::PageUp => {
+                self.task_diff_state.scroll = self.task_diff_state.scroll.saturating_sub(10);
+                self.task_review_scroll = self.task_review_scroll.saturating_sub(10);
+            }
             _ => {}
         }
     }
@@ -4486,7 +4649,28 @@ impl App {
                     self.show_goal_details = true;
                 }
                 self.goal_modal_scroll = 0;
+                self.goal_diff_state.reset();
                 self.refresh_goal_worktree_diff();
+            }
+            KeyCode::Char('s') if self.goal_show_code_diff => {
+                self.goal_diff_state.toggle_mode();
+            }
+            KeyCode::Tab if self.goal_show_code_diff => {
+                self.goal_diff_state.toggle_focus();
+            }
+            KeyCode::Char('h') | KeyCode::Left if self.goal_show_code_diff => {
+                self.goal_diff_state.focus = crate::diff_view::DiffPaneFocus::Files;
+            }
+            KeyCode::Char('l') | KeyCode::Right if self.goal_show_code_diff => {
+                self.goal_diff_state.focus = crate::diff_view::DiffPaneFocus::Patch;
+            }
+            KeyCode::Char(']') if self.goal_show_code_diff => {
+                let parsed = crate::diff_view::ParsedDiff::parse(&self.goal_worktree_patch);
+                self.goal_diff_state.jump_next_hunk(&parsed);
+            }
+            KeyCode::Char('[') if self.goal_show_code_diff => {
+                let parsed = crate::diff_view::ParsedDiff::parse(&self.goal_worktree_patch);
+                self.goal_diff_state.jump_prev_hunk(&parsed);
             }
             KeyCode::Char('v') if key.modifiers.is_empty() && pinned.status.can_approve() => {
                 self.show_goal_details = !self.show_goal_details;
@@ -4578,16 +4762,43 @@ impl App {
                 }
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                self.goal_modal_scroll = self.goal_modal_scroll.saturating_add(1);
+                if self.goal_show_code_diff {
+                    if self.goal_diff_state.focus == crate::diff_view::DiffPaneFocus::Files {
+                        let count = crate::diff_view::ParsedDiff::parse(&self.goal_worktree_patch)
+                            .files
+                            .len();
+                        self.goal_diff_state.select_next_file(count);
+                    } else {
+                        self.goal_diff_state.scroll = self.goal_diff_state.scroll.saturating_add(1);
+                    }
+                } else {
+                    self.goal_modal_scroll = self.goal_modal_scroll.saturating_add(1);
+                }
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.goal_modal_scroll = self.goal_modal_scroll.saturating_sub(1);
+                if self.goal_show_code_diff {
+                    if self.goal_diff_state.focus == crate::diff_view::DiffPaneFocus::Files {
+                        self.goal_diff_state.select_prev_file();
+                    } else {
+                        self.goal_diff_state.scroll = self.goal_diff_state.scroll.saturating_sub(1);
+                    }
+                } else {
+                    self.goal_modal_scroll = self.goal_modal_scroll.saturating_sub(1);
+                }
             }
             KeyCode::PageDown => {
-                self.goal_modal_scroll = self.goal_modal_scroll.saturating_add(10);
+                if self.goal_show_code_diff {
+                    self.goal_diff_state.scroll = self.goal_diff_state.scroll.saturating_add(10);
+                } else {
+                    self.goal_modal_scroll = self.goal_modal_scroll.saturating_add(10);
+                }
             }
             KeyCode::PageUp => {
-                self.goal_modal_scroll = self.goal_modal_scroll.saturating_sub(10);
+                if self.goal_show_code_diff {
+                    self.goal_diff_state.scroll = self.goal_diff_state.scroll.saturating_sub(10);
+                } else {
+                    self.goal_modal_scroll = self.goal_modal_scroll.saturating_sub(10);
+                }
             }
             KeyCode::Char('p')
                 if !pinned.status.can_approve()
@@ -4855,6 +5066,7 @@ impl App {
             KeyCode::Char('3') => self.switch_tab(ActiveTab::Proposals),
             KeyCode::Char('4') => self.switch_tab(ActiveTab::Memory),
             KeyCode::Char('5') => self.switch_tab(ActiveTab::Chat),
+            KeyCode::Char('6') => self.switch_tab(ActiveTab::Files),
             KeyCode::Tab => self.switch_tab(self.active_tab.next()),
             KeyCode::BackTab => self.switch_tab(self.active_tab.prev()),
             KeyCode::Char('P') => self.open_new_project_modal(),
@@ -6960,6 +7172,262 @@ impl App {
                 isolated: true,
             })));
         });
+    }
+
+    fn handle_files_filter_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.files_tree.set_filter(String::new());
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Cleared file filter".to_string();
+            }
+            KeyCode::Enter => {
+                self.input_mode = InputMode::Normal;
+                self.files_sidebar_focused = true;
+            }
+            _ => {
+                self.edit_input_key(key);
+                self.files_tree.set_filter(self.input_buffer.clone());
+            }
+        }
+    }
+
+    fn handle_file_edit_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            let root = self.project_root_for(&self.active_project_id);
+            match self.files_editor.save(&root) {
+                Ok(msg) => {
+                    self.files_tree.refresh(&root);
+                    self.status_message = msg;
+                }
+                Err(err) => {
+                    self.status_message = format!("Error: {err}");
+                }
+            }
+            return;
+        }
+        if key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if self.files_editor.undo() {
+                self.status_message = "Undo".to_string();
+            }
+            return;
+        }
+        if key.code == KeyCode::Char('y') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if self.files_editor.redo() {
+                self.status_message = "Redo".to_string();
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.files_editor.editing = false;
+                self.input_mode = InputMode::Normal;
+                self.status_message = if self.files_editor.dirty {
+                    "Exited edit mode (unsaved changes — press i to resume or Ctrl+S in edit mode)"
+                        .to_string()
+                } else {
+                    "Exited edit mode".to_string()
+                };
+            }
+            KeyCode::Enter => self.files_editor.insert_newline(),
+            KeyCode::Tab => self.files_editor.insert_str("    "),
+            KeyCode::Backspace => self.files_editor.backspace(),
+            KeyCode::Delete => self.files_editor.delete_forward(),
+            KeyCode::Up => self.files_editor.move_up(),
+            KeyCode::Down => self.files_editor.move_down(),
+            KeyCode::Left => self.files_editor.move_left(),
+            KeyCode::Right => self.files_editor.move_right(),
+            KeyCode::Home => self.files_editor.move_home(),
+            KeyCode::End => self.files_editor.move_end(),
+            KeyCode::PageUp => {
+                for _ in 0..10 {
+                    self.files_editor.move_up();
+                }
+            }
+            KeyCode::PageDown => {
+                for _ in 0..10 {
+                    self.files_editor.move_down();
+                }
+            }
+            KeyCode::Char(ch)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.files_editor.insert_char(ch);
+            }
+            _ => {}
+        }
+        self.files_editor.ensure_cursor_visible(20);
+    }
+
+    fn handle_files_tab_key(&mut self, key: KeyEvent) {
+        let root = self.project_root_for(&self.active_project_id);
+        if self.files_tree.root != root {
+            self.files_tree.refresh(&root);
+        }
+
+        if key.code == KeyCode::Char('b') {
+            self.files_sidebar_collapsed = !self.files_sidebar_collapsed;
+            if self.files_sidebar_collapsed {
+                self.files_sidebar_focused = false;
+            }
+            return;
+        }
+        if key.code == KeyCode::Char('s') {
+            if self.files_editor.show_diff && !self.files_sidebar_focused {
+                self.files_editor.file_diff_state.toggle_mode();
+                return;
+            }
+            if self.files_sidebar_collapsed {
+                self.files_sidebar_collapsed = false;
+                self.files_sidebar_focused = true;
+            } else {
+                self.files_sidebar_focused = !self.files_sidebar_focused;
+            }
+            return;
+        }
+        if key.code == KeyCode::Char('r') && !self.files_editor.editing {
+            self.files_tree.refresh(&root);
+            if let Some(p) = self.files_editor.file_path.clone()
+                && !self.files_editor.dirty
+            {
+                let _ = self.files_editor.open_file(&root, &p);
+            }
+            self.status_message = "Refreshed project files".to_string();
+            return;
+        }
+        if key.code == KeyCode::Char('E') {
+            if self.files_editor.dirty {
+                self.status_message =
+                    "Save unsaved edits first (press i then Ctrl+S) before opening external $EDITOR"
+                        .to_string();
+                return;
+            }
+            let target = if self.files_sidebar_focused {
+                self.files_tree
+                    .selected_file_path()
+                    .or_else(|| self.files_editor.file_path.clone())
+            } else {
+                self.files_editor
+                    .file_path
+                    .clone()
+                    .or_else(|| self.files_tree.selected_file_path())
+            };
+            if let Some(path) = target {
+                self.pending_external_editor = Some(path);
+            } else {
+                self.status_message = "Select a file first to open in $EDITOR".to_string();
+            }
+            return;
+        }
+
+        if self.files_sidebar_focused && !self.files_sidebar_collapsed {
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => self.files_tree.select_next(),
+                KeyCode::Char('k') | KeyCode::Up => self.files_tree.select_prev(),
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some(abs) = self.files_tree.activate_selected() {
+                        match self.files_editor.open_file(&root, &abs) {
+                            Ok(()) => {
+                                self.files_sidebar_focused = false;
+                                self.status_message = format!(
+                                    "Opened `{}` (i edit · d diff · E $EDITOR · s tree)",
+                                    self.files_editor.rel_path
+                                );
+                            }
+                            Err(err) => self.status_message = format!("Error: {err}"),
+                        }
+                    }
+                }
+                KeyCode::Left | KeyCode::Char('h') => self.files_tree.collapse_or_parent(),
+                KeyCode::Esc => self.files_sidebar_focused = false,
+                KeyCode::Char('/') => {
+                    let current = self.files_tree.filter.clone();
+                    self.set_input(current);
+                    self.input_mode = InputMode::FilesFilter;
+                    self.status_message = "Filter project files (Enter apply · Esc clear)".into();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('i') => {
+                if self.files_editor.can_edit() {
+                    self.files_editor.show_diff = false;
+                    self.files_editor.editing = true;
+                    self.input_mode = InputMode::FileEdit;
+                    self.status_message =
+                        "Editing file (Ctrl+S save · Ctrl+Z/Y undo/redo · Esc exit)".to_string();
+                } else {
+                    self.status_message = self
+                        .files_editor
+                        .read_only_notice
+                        .clone()
+                        .unwrap_or_else(|| "Select a file from the tree first (press s)".into());
+                }
+            }
+            KeyCode::Char('d') => {
+                if self.files_editor.file_path.is_some() {
+                    self.files_editor.show_diff = !self.files_editor.show_diff;
+                    if self.files_editor.show_diff {
+                        self.files_editor.refresh_file_diff(&root);
+                    }
+                }
+            }
+            KeyCode::Char(']') if self.files_editor.show_diff => {
+                let parsed = self.files_editor.file_diff_parsed.clone();
+                self.files_editor.file_diff_state.jump_next_hunk(&parsed);
+            }
+            KeyCode::Char('[') if self.files_editor.show_diff => {
+                let parsed = self.files_editor.file_diff_parsed.clone();
+                self.files_editor.file_diff_state.jump_prev_hunk(&parsed);
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                if !self.files_sidebar_collapsed {
+                    self.files_sidebar_focused = true;
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.files_editor.show_diff {
+                    self.files_editor.file_diff_state.scroll =
+                        self.files_editor.file_diff_state.scroll.saturating_add(1);
+                } else {
+                    let max_r = self.files_editor.lines.len().saturating_sub(1);
+                    self.files_editor.scroll_row =
+                        self.files_editor.scroll_row.saturating_add(1).min(max_r);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if self.files_editor.show_diff {
+                    self.files_editor.file_diff_state.scroll =
+                        self.files_editor.file_diff_state.scroll.saturating_sub(1);
+                } else {
+                    self.files_editor.scroll_row = self.files_editor.scroll_row.saturating_sub(1);
+                }
+            }
+            KeyCode::PageDown => {
+                if self.files_editor.show_diff {
+                    self.files_editor.file_diff_state.scroll =
+                        self.files_editor.file_diff_state.scroll.saturating_add(12);
+                } else {
+                    let max_r = self.files_editor.lines.len().saturating_sub(1);
+                    self.files_editor.scroll_row =
+                        self.files_editor.scroll_row.saturating_add(12).min(max_r);
+                }
+            }
+            KeyCode::PageUp => {
+                if self.files_editor.show_diff {
+                    self.files_editor.file_diff_state.scroll =
+                        self.files_editor.file_diff_state.scroll.saturating_sub(12);
+                } else {
+                    self.files_editor.scroll_row = self.files_editor.scroll_row.saturating_sub(12);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn handle_memory_tab_key(&mut self, key: KeyEvent) {

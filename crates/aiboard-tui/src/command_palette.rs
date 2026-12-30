@@ -101,6 +101,11 @@ impl CommandPalette {
                 "goals list pick switch",
                 Target::BoardCommand('L'),
             ),
+            (
+                "Files & Code Editor (6)",
+                "files tree editor code browse",
+                Target::Tab(ActiveTab::Files),
+            ),
             ("Keyboard Shortcuts", "help", Target::Help),
         ];
         let mut entries: Vec<_> = commands
