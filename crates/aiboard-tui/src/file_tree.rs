@@ -6,6 +6,96 @@ use std::process::{Command, Stdio};
 const MAX_VISIBLE_ENTRIES: usize = 1_500;
 const MAX_FILTER_DEPTH: usize = 6;
 const MAX_FILTER_RESULTS: usize = 400;
+const MAX_GREP_FILE_BYTES: u64 = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrepMatch {
+    pub rel_path: String,
+    pub line_no: usize,
+    pub snippet: String,
+}
+
+/// Pure-Rust bounded project-wide case-insensitive text search (skips `.git`, `.aiboard`,
+/// `target`, `node_modules`, binaries, >512 KB files, and symlinks escaping `root`).
+pub fn grep_project(root: &Path, query: &str, max_results: usize) -> Vec<GrepMatch> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() || max_results == 0 {
+        return Vec::new();
+    }
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    grep_dir(
+        &canon_root,
+        &canon_root,
+        0,
+        &needle,
+        max_results,
+        &mut results,
+    );
+    results
+}
+
+fn grep_dir(
+    canon_root: &Path,
+    dir: &Path,
+    depth: usize,
+    needle: &str,
+    max_results: usize,
+    out: &mut Vec<GrepMatch>,
+) {
+    if depth > MAX_FILTER_DEPTH || out.len() >= max_results {
+        return;
+    }
+    for (path, _name, is_dir) in read_sorted_children(canon_root, dir) {
+        if out.len() >= max_results {
+            break;
+        }
+        if is_dir {
+            if fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            grep_dir(canon_root, &path, depth + 1, needle, max_results, out);
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > MAX_GREP_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let Ok(rel) = path.strip_prefix(canon_root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        for (idx, line) in text.lines().enumerate() {
+            if out.len() >= max_results {
+                break;
+            }
+            if line.to_ascii_lowercase().contains(needle) {
+                let snippet: String = line.trim().chars().take(100).collect();
+                out.push(GrepMatch {
+                    rel_path: rel_str.clone(),
+                    line_no: idx + 1,
+                    snippet,
+                });
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeEntry {

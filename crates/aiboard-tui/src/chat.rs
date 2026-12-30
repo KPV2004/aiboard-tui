@@ -11,6 +11,34 @@ use aiboard_memory::GraphMemory;
 use aiboard_rsi::retro::run_retrospective_for_project;
 use anyhow::Result;
 
+pub fn detect_default_verify_cmd(project_root: &Path) -> &'static str {
+    if project_root.join("Cargo.toml").is_file() {
+        return "cargo test --offline --workspace";
+    }
+    if project_root.join("package.json").is_file() {
+        if project_root.join("pnpm-lock.yaml").is_file() {
+            return "pnpm test";
+        }
+        if project_root.join("bun.lock").is_file() || project_root.join("bun.lockb").is_file() {
+            return "bun test";
+        }
+        if project_root.join("yarn.lock").is_file() {
+            return "yarn test";
+        }
+        return "npm test";
+    }
+    if project_root.join("pyproject.toml").is_file()
+        || project_root.join("pytest.ini").is_file()
+        || project_root.join("setup.cfg").is_file()
+    {
+        return "pytest";
+    }
+    if project_root.join("go.mod").is_file() {
+        return "go test ./...";
+    }
+    "true"
+}
+
 pub enum ChatDispatch {
     Handled {
         reply: String,
@@ -485,7 +513,7 @@ pub fn dispatch_chat_input_filtered(
         let title = parts.first().copied().unwrap_or("");
         if title.is_empty() {
             return Ok(ChatDispatch::Handled {
-                reply: "Usage: `/goal <title> | <verify_cmd>` (verify_cmd defaults to `cargo test --offline --workspace`)"
+                reply: "Usage: `/goal <title> | <verify_cmd>` (verify_cmd auto-detects from project files)"
                     .to_string(),
                 switched_project_id: None,
             });
@@ -494,7 +522,7 @@ pub fn dispatch_chat_input_filtered(
             .get(1)
             .copied()
             .filter(|s| !s.is_empty())
-            .unwrap_or("cargo test --offline --workspace");
+            .unwrap_or_else(|| detect_default_verify_cmd(project_root));
         let default_agent = db
             .get_project_default_agent(active_project_id)
             .unwrap_or_else(|_| "agy".to_string());
@@ -935,7 +963,7 @@ pub fn execute_agent_actions(
                     .get(1)
                     .copied()
                     .filter(|s| !s.is_empty() && !is_template_placeholder(s))
-                    .unwrap_or("cargo test --offline --workspace");
+                    .unwrap_or_else(|| detect_default_verify_cmd(project_root));
                 let default_agent = db
                     .get_project_default_agent(active_project_id)
                     .unwrap_or_else(|_| "agy".to_string());
@@ -1434,5 +1462,45 @@ And here is a real task:\n\
         assert_eq!(jobs.subagents[0].label, "audit");
         // Unknown agent name falls back to default_agent instead of spawning invalid CLI
         assert_eq!(jobs.subagents[0].agent, "agy");
+    }
+
+    #[test]
+    fn detect_default_verify_cmd_matches_project_types() {
+        let rust_dir = TempDir::new().expect("rust");
+        std::fs::write(rust_dir.path().join("Cargo.toml"), "[package]\n").expect("write");
+        assert_eq!(
+            detect_default_verify_cmd(rust_dir.path()),
+            "cargo test --offline --workspace"
+        );
+
+        let pnpm_dir = TempDir::new().expect("pnpm");
+        std::fs::write(pnpm_dir.path().join("package.json"), "{}").expect("write");
+        std::fs::write(pnpm_dir.path().join("pnpm-lock.yaml"), "").expect("write");
+        assert_eq!(detect_default_verify_cmd(pnpm_dir.path()), "pnpm test");
+
+        let bun_dir = TempDir::new().expect("bun");
+        std::fs::write(bun_dir.path().join("package.json"), "{}").expect("write");
+        std::fs::write(bun_dir.path().join("bun.lock"), "").expect("write");
+        assert_eq!(detect_default_verify_cmd(bun_dir.path()), "bun test");
+
+        let yarn_dir = TempDir::new().expect("yarn");
+        std::fs::write(yarn_dir.path().join("package.json"), "{}").expect("write");
+        std::fs::write(yarn_dir.path().join("yarn.lock"), "").expect("write");
+        assert_eq!(detect_default_verify_cmd(yarn_dir.path()), "yarn test");
+
+        let npm_dir = TempDir::new().expect("npm");
+        std::fs::write(npm_dir.path().join("package.json"), "{}").expect("write");
+        assert_eq!(detect_default_verify_cmd(npm_dir.path()), "npm test");
+
+        let py_dir = TempDir::new().expect("py");
+        std::fs::write(py_dir.path().join("pyproject.toml"), "").expect("write");
+        assert_eq!(detect_default_verify_cmd(py_dir.path()), "pytest");
+
+        let go_dir = TempDir::new().expect("go");
+        std::fs::write(go_dir.path().join("go.mod"), "module demo\n").expect("write");
+        assert_eq!(detect_default_verify_cmd(go_dir.path()), "go test ./...");
+
+        let docs_dir = TempDir::new().expect("docs");
+        assert_eq!(detect_default_verify_cmd(docs_dir.path()), "true");
     }
 }

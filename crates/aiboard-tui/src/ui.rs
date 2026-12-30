@@ -244,13 +244,15 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
                 crate::goal_ui::draw_goal_inspector_modal(frame, &view, area);
             }
         }
+        InputMode::FilesGrep => draw_files_grep_modal(frame, app),
         InputMode::Normal
         | InputMode::ChatInput
         | InputMode::ChatThreads
         | InputMode::ViewOutput
         | InputMode::ViewLiveOutput
         | InputMode::FilesFilter
-        | InputMode::FileEdit => {}
+        | InputMode::FileEdit
+        | InputMode::FileFind => {}
     }
 }
 
@@ -2037,6 +2039,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ],
         ActiveTab::Files if app.input_mode == InputMode::FileEdit => &[
             ("Ctrl+S", "Save"),
+            ("Ctrl+F", "Find"),
             ("Ctrl+Z/Y", "Undo/Redo"),
             ("Tab", "Indent"),
             ("Esc", "Exit Edit"),
@@ -2044,18 +2047,19 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ActiveTab::Files if app.files_sidebar_focused => &[
             ("↑↓/jk", "Select"),
             ("Enter/→", "Open/Expand"),
-            ("←/h", "Collapse"),
             ("/", "Filter"),
+            ("G", "Grep"),
+            ("@/T", "Chat/Task"),
             ("E", "$EDITOR"),
-            ("b", "Hide Tree"),
         ],
         ActiveTab::Files => &[
             ("i", "Edit"),
+            ("Ctrl+F", "Find"),
+            ("G", "Grep"),
+            ("@/T", "Chat/Task"),
             ("d", "Git Diff"),
             ("E", "$EDITOR"),
             ("s/b", "Tree"),
-            ("r", "Refresh"),
-            ("?", "Help"),
         ],
     };
 
@@ -2630,14 +2634,28 @@ fn draw_files_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
 
     let ed = &app.files_editor;
-    let editor_focused = !app.files_sidebar_focused || app.input_mode == InputMode::FileEdit;
+    let editor_focused = !app.files_sidebar_focused
+        || matches!(app.input_mode, InputMode::FileEdit | InputMode::FileFind);
     let dirty_mark = if ed.dirty { " ● modified" } else { "" };
-    let mode_tag = if ed.editing { "EDIT" } else { "VIEW" };
+    let mode_tag = if app.input_mode == InputMode::FileFind {
+        "FIND"
+    } else if ed.editing {
+        "EDIT"
+    } else {
+        "VIEW"
+    };
+    let find_suffix = if app.input_mode == InputMode::FileFind {
+        format!(" · /{}▌", app.input_buffer)
+    } else if !ed.search_query.is_empty() {
+        format!(" · /{} (n/N)", ed.search_query)
+    } else {
+        String::new()
+    };
     let title = if ed.rel_path.is_empty() {
         " Code Viewer / Editor · select a file from tree ".to_string()
     } else {
         format!(
-            " {} [{mode_tag}]{dirty_mark} · Ln {}, Col {} ",
+            " {} [{mode_tag}]{dirty_mark} · Ln {}, Col {}{find_suffix} ",
             ed.rel_path,
             ed.cursor_row + 1,
             ed.cursor_col + 1
@@ -2703,9 +2721,11 @@ fn draw_files_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
                         spans.push(Span::styled(after, Style::default().fg(TEXT_PRIMARY)));
                     }
                 } else {
-                    spans.push(Span::styled(
-                        text.clone(),
-                        Style::default().fg(TEXT_PRIMARY),
+                    let ext = ed.file_extension();
+                    spans.extend(crate::code_editor::highlight_code_line(
+                        ext,
+                        text,
+                        &ed.search_query,
                     ));
                 }
                 Line::from(spans)
@@ -2713,6 +2733,93 @@ fn draw_files_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .collect()
     };
     frame.render_widget(Paragraph::new(lines).block(block), editor_area);
+}
+
+fn draw_files_grep_modal(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(82, 76, frame.area());
+    frame.render_widget(Clear, area);
+    let block = theme::modal_block(
+        format!(
+            " Project Search (G) · {} match(es) ",
+            app.files_grep_results.len()
+        ),
+        ACCENT_CYAN,
+    )
+    .title_bottom(" ↑↓ Select · Enter Jump to File:Line · Esc Close ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1)])
+        .split(inner);
+
+    let input_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT_CYAN))
+        .title(" Query ");
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(&app.input_buffer, Style::default().fg(TEXT_PRIMARY)),
+            Span::styled("▌", Style::default().fg(ACCENT_CYAN)),
+        ]))
+        .block(input_block),
+        sections[0],
+    );
+
+    let list_h = usize::from(sections[1].height).max(1);
+    let scroll = app.files_grep_selected.saturating_sub(list_h / 2);
+    let rows: Vec<Line<'static>> = if app.input_buffer.trim().is_empty() {
+        vec![Line::from(Span::styled(
+            "Type text to search across project files (skips .git, target, node_modules, binaries).",
+            Style::default().fg(TEXT_MUTED),
+        ))]
+    } else if app.files_grep_results.is_empty() {
+        vec![Line::from(Span::styled(
+            format!("No matches for `{}`.", app.input_buffer),
+            Style::default().fg(TEXT_MUTED),
+        ))]
+    } else {
+        app.files_grep_results
+            .get(scroll..)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .take(list_h)
+            .map(|(offset, hit)| {
+                let idx = scroll + offset;
+                let selected = idx == app.files_grep_selected;
+                let bg = if selected {
+                    SURFACE_MODAL
+                } else {
+                    Color::Reset
+                };
+                Line::from(vec![
+                    Span::styled(
+                        if selected { "▸ " } else { "  " },
+                        Style::default().fg(ACCENT_CYAN).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{}:{}  ", hit.rel_path, hit.line_no),
+                        Style::default()
+                            .fg(if selected {
+                                ACCENT_CYAN
+                            } else {
+                                ACCENT_PRIMARY
+                            })
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        hit.snippet.clone(),
+                        Style::default().fg(TEXT_PRIMARY).bg(bg),
+                    ),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(rows), sections[1]);
 }
 
 fn draw_task_review_diff(frame: &mut Frame<'_>, app: &App) {
@@ -4746,5 +4853,75 @@ mod tests {
 
         app.chat_rx = None;
         assert!(!app.has_live_activity());
+    }
+
+    #[test]
+    fn files_tab_find_grep_syntax_and_handoff() {
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join("src")).expect("mkdir");
+        std::fs::write(
+            tmp.path().join("src/lib.rs"),
+            "pub fn alpha() -> i32 {\n    let target = 42;\n    target\n}\n",
+        )
+        .expect("write lib");
+        std::fs::write(
+            tmp.path().join("src/other.rs"),
+            "// comment\npub fn needle_fn() -> bool {\n    true\n}\n",
+        )
+        .expect("write other");
+
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        app.handle_key(KeyEvent::from(KeyCode::Char('6')));
+        assert_eq!(app.active_tab, ActiveTab::Files);
+
+        // Project-wide grep (`G`) -> type "needle_fn" -> Enter jumps directly to src/other.rs:2
+        app.handle_key(KeyEvent::from(KeyCode::Char('G')));
+        assert_eq!(app.input_mode, InputMode::FilesGrep);
+        app.handle_paste("needle_fn");
+        assert_eq!(app.files_grep_results.len(), 1);
+        assert_eq!(app.files_grep_results[0].rel_path, "src/other.rs");
+        assert_eq!(app.files_grep_results[0].line_no, 2);
+        let grep_rendered = render_to_string(&app, 100, 30);
+        assert!(grep_rendered.contains("src/other.rs:2"));
+
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.files_editor.rel_path, "src/other.rs");
+        assert_eq!(app.files_editor.cursor_row, 1);
+
+        // In-file find (`Ctrl+F`) -> search "true" -> Enter jumps to line 3
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert_eq!(app.input_mode, InputMode::FileFind);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::from(KeyCode::Backspace));
+        app.handle_paste("true");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.files_editor.cursor_row, 2);
+
+        // Render with syntax highlighting & search indicator
+        let file_rendered = render_to_string(&app, 100, 30);
+        assert!(file_rendered.contains("src/other.rs"));
+        assert!(file_rendered.contains("/true"));
+
+        // Handoff to Chat (`@`): attaches file, inserts @rel_path:line into draft, opens ChatInput
+        app.handle_key(KeyEvent::from(KeyCode::Char('@')));
+        assert_eq!(app.active_tab, ActiveTab::Chat);
+        assert_eq!(app.input_mode, InputMode::ChatInput);
+        assert!(app.chat_attachments.contains(&"src/other.rs".to_string()));
+        assert!(app.input_buffer.contains("@src/other.rs:3"));
+
+        // Switch back to Files and handoff to New Task (`T`)
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        app.handle_key(KeyEvent::from(KeyCode::Char('6')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('T')));
+        assert_eq!(app.active_tab, ActiveTab::Board);
+        assert_eq!(app.input_mode, InputMode::NewTaskTitle);
+        assert!(app.input_buffer.contains("src/other.rs:3"));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.tasks.len(), 1);
+        assert_eq!(app.tasks[0].attachments, vec!["src/other.rs".to_string()]);
     }
 }

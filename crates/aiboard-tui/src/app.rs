@@ -181,6 +181,8 @@ pub enum InputMode {
     GoalDecision,
     FilesFilter,
     FileEdit,
+    FileFind,
+    FilesGrep,
     CommandPalette,
     ProviderLimits,
     ContextInspector,
@@ -572,6 +574,9 @@ pub struct App {
     pub files_editor: crate::code_editor::CodeEditor,
     pub files_sidebar_focused: bool,
     pub files_sidebar_collapsed: bool,
+    pub files_grep_results: Vec<crate::file_tree::GrepMatch>,
+    pub files_grep_selected: usize,
+    pub pending_handoff_attachment: Option<String>,
     pub pending_external_editor: Option<PathBuf>,
     pub goal_started: Option<Instant>,
     pub goal_modal_scroll: u16,
@@ -748,6 +753,9 @@ impl App {
             files_editor: crate::code_editor::CodeEditor::default(),
             files_sidebar_focused: true,
             files_sidebar_collapsed: false,
+            files_grep_results: Vec::new(),
+            files_grep_selected: 0,
+            pending_handoff_attachment: None,
             pending_external_editor: None,
             goal_started: None,
             goal_modal_scroll: 0,
@@ -1227,6 +1235,19 @@ impl App {
         if self.input_mode == InputMode::FilesFilter {
             self.insert_str_at_cursor(pasted);
             self.files_tree.set_filter(self.input_buffer.clone());
+            return;
+        }
+        if self.input_mode == InputMode::FileFind {
+            self.insert_str_at_cursor(pasted);
+            self.files_editor.search_query = self.input_buffer.clone();
+            return;
+        }
+        if self.input_mode == InputMode::FilesGrep {
+            self.insert_str_at_cursor(pasted);
+            let root = self.project_root_for(&self.active_project_id);
+            self.files_grep_results =
+                crate::file_tree::grep_project(&root, &self.input_buffer, 200);
+            self.files_grep_selected = 0;
             return;
         }
         if matches!(
@@ -2127,7 +2148,11 @@ impl App {
         self.jobs_monitor_focused = false;
         if matches!(
             self.input_mode,
-            InputMode::ChatThreads | InputMode::FilesFilter | InputMode::FileEdit
+            InputMode::ChatThreads
+                | InputMode::FilesFilter
+                | InputMode::FileEdit
+                | InputMode::FileFind
+                | InputMode::FilesGrep
         ) {
             self.input_mode = InputMode::Normal;
             self.files_editor.editing = false;
@@ -2371,6 +2396,14 @@ impl App {
                     self.selected_goal_idx = self.selected_goal_idx.saturating_sub(1);
                 } else if self.selected_goal_idx + 1 < self.goals.len() {
                     self.selected_goal_idx += 1;
+                }
+                return true;
+            }
+            InputMode::FilesGrep => {
+                if is_up {
+                    self.files_grep_selected = self.files_grep_selected.saturating_sub(1);
+                } else if self.files_grep_selected + 1 < self.files_grep_results.len() {
+                    self.files_grep_selected += 1;
                 }
                 return true;
             }
@@ -2840,6 +2873,14 @@ impl App {
                 self.handle_file_edit_key(key);
                 return;
             }
+            InputMode::FileFind => {
+                self.handle_file_find_key(key);
+                return;
+            }
+            InputMode::FilesGrep => {
+                self.handle_files_grep_key(key);
+                return;
+            }
             InputMode::Normal => {}
             InputMode::Wiki => return,
             InputMode::CommandPalette | InputMode::ProviderLimits | InputMode::ContextInspector => {
@@ -2890,11 +2931,13 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.clear_input();
+                self.pending_handoff_attachment = None;
                 self.input_mode = InputMode::Normal;
                 self.status_message = "Cancelled new task".to_string();
             }
             KeyCode::Enter => {
                 let title = self.input_buffer.trim().to_string();
+                let handoff_file = self.pending_handoff_attachment.take();
                 self.clear_input();
                 self.input_mode = InputMode::Normal;
                 if !title.is_empty() {
@@ -2905,6 +2948,9 @@ impl App {
                     let mut task = Task::new(title, "", def_agent, "implementer");
                     task.model = def_model;
                     task.project_id = self.active_project_id.clone();
+                    if let Some(rel_path) = handoff_file {
+                        task.attachments.push(rel_path);
+                    }
                     match self.db.insert_task(&task) {
                         Ok(()) => {
                             self.status_message = format!("Created task `{}`", task.title);
@@ -4314,7 +4360,9 @@ impl App {
                     return;
                 }
                 self.pending_goal_title = title;
-                self.set_input("cargo test --offline --workspace".to_string());
+                let root = self.project_root_for(&self.active_project_id);
+                let detected = crate::chat::detect_default_verify_cmd(&root).to_string();
+                self.set_input(detected);
                 self.input_mode = InputMode::NewGoalVerifyCmd;
                 self.status_message = "New Goal-Driven RSI — Step 2/2: Verify command".to_string();
             }
@@ -4387,12 +4435,13 @@ impl App {
                     return;
                 }
                 self.pending_goal_title = title;
+                let root = self.project_root_for(&self.active_project_id);
                 let existing_verify = self
                     .editing_goal_id
                     .as_deref()
                     .and_then(|id| self.goals.iter().find(|g| g.id == id))
                     .map(|g| g.verify_cmd.clone())
-                    .unwrap_or_else(|| "cargo test --offline --workspace".to_string());
+                    .unwrap_or_else(|| crate::chat::detect_default_verify_cmd(&root).to_string());
                 self.set_input(existing_verify);
                 self.input_mode = InputMode::EditGoalVerifyCmd;
                 self.status_message = "Edit Goal — Step 2/2: Verify command".to_string();
@@ -7219,6 +7268,14 @@ impl App {
             }
             return;
         }
+        if key.code == KeyCode::Char('f') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.files_editor.editing = false;
+            let q = self.files_editor.search_query.clone();
+            self.set_input(q);
+            self.input_mode = InputMode::FileFind;
+            self.status_message = "Find in file (Enter next match · Esc clear)".to_string();
+            return;
+        }
         match key.code {
             KeyCode::Esc => {
                 self.files_editor.editing = false;
@@ -7261,10 +7318,178 @@ impl App {
         self.files_editor.ensure_cursor_visible(20);
     }
 
+    fn handle_file_find_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.files_editor.search_query.clear();
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Cleared in-file search".to_string();
+            }
+            KeyCode::Enter => {
+                self.files_editor.search_query = self.input_buffer.clone();
+                self.input_mode = InputMode::Normal;
+                if self.files_editor.search_query.trim().is_empty() {
+                    self.files_editor.search_query.clear();
+                    self.status_message = "Cleared in-file search".to_string();
+                } else if self.files_editor.find_next(true).is_some() {
+                    self.status_message = format!(
+                        "Match at Ln {}, Col {} (n/N next/prev)",
+                        self.files_editor.cursor_row + 1,
+                        self.files_editor.cursor_col + 1
+                    );
+                } else {
+                    self.status_message = format!(
+                        "No match for `{}` in {}",
+                        self.files_editor.search_query, self.files_editor.rel_path
+                    );
+                }
+            }
+            _ => {
+                self.edit_input_key(key);
+                self.files_editor.search_query = self.input_buffer.clone();
+            }
+        }
+    }
+
+    fn handle_files_grep_key(&mut self, key: KeyEvent) {
+        let root = self.project_root_for(&self.active_project_id);
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.input_mode = InputMode::Normal;
+                self.status_message = "Closed project search".to_string();
+            }
+            KeyCode::Down => {
+                if self.files_grep_selected + 1 < self.files_grep_results.len() {
+                    self.files_grep_selected += 1;
+                }
+            }
+            KeyCode::Up => {
+                self.files_grep_selected = self.files_grep_selected.saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                if let Some(hit) = self
+                    .files_grep_results
+                    .get(self.files_grep_selected)
+                    .cloned()
+                {
+                    let abs = root.join(&hit.rel_path);
+                    match self.files_editor.open_file(&root, &abs) {
+                        Ok(()) => {
+                            self.files_editor.search_query = self.input_buffer.clone();
+                            self.files_editor.jump_to_line(hit.line_no);
+                            self.files_sidebar_focused = false;
+                            self.input_mode = InputMode::Normal;
+                            self.status_message =
+                                format!("Jumped to {}:{}", hit.rel_path, hit.line_no);
+                        }
+                        Err(err) => {
+                            self.input_mode = InputMode::Normal;
+                            self.status_message = format!("Error: {err}");
+                        }
+                    }
+                } else {
+                    self.input_mode = InputMode::Normal;
+                }
+            }
+            _ => {
+                let prev = self.input_buffer.clone();
+                self.edit_input_key(key);
+                if self.input_buffer != prev {
+                    self.files_grep_results =
+                        crate::file_tree::grep_project(&root, &self.input_buffer, 200);
+                    self.files_grep_selected = 0;
+                }
+            }
+        }
+    }
+
+    fn selected_or_open_file_handoff(&self, root: &Path) -> Option<(String, usize)> {
+        if !self.files_sidebar_focused && !self.files_editor.rel_path.is_empty() {
+            let line = if self.files_editor.editing || self.files_editor.cursor_row > 0 {
+                self.files_editor.cursor_row + 1
+            } else {
+                self.files_editor.scroll_row + 1
+            };
+            return Some((self.files_editor.rel_path.clone(), line));
+        }
+        if let Some(abs) = self.files_tree.selected_file_path() {
+            let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            let rel = abs
+                .strip_prefix(&canon_root)
+                .or_else(|_| abs.strip_prefix(root))
+                .unwrap_or(&abs)
+                .to_string_lossy()
+                .replace('\\', "/");
+            return Some((rel, 1));
+        }
+        if !self.files_editor.rel_path.is_empty() {
+            return Some((
+                self.files_editor.rel_path.clone(),
+                self.files_editor.scroll_row + 1,
+            ));
+        }
+        None
+    }
+
     fn handle_files_tab_key(&mut self, key: KeyEvent) {
         let root = self.project_root_for(&self.active_project_id);
         if self.files_tree.root != root {
             self.files_tree.refresh(&root);
+        }
+
+        if key.code == KeyCode::Char('f') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if self.files_editor.file_path.is_some() {
+                let q = self.files_editor.search_query.clone();
+                self.set_input(q);
+                self.files_sidebar_focused = false;
+                self.files_editor.show_diff = false;
+                self.input_mode = InputMode::FileFind;
+                self.status_message = "Find in file (Enter next match · Esc clear)".to_string();
+            } else {
+                self.status_message = "Open a file first to search in it".to_string();
+            }
+            return;
+        }
+        if key.code == KeyCode::Char('G') {
+            self.clear_input();
+            self.files_grep_results.clear();
+            self.files_grep_selected = 0;
+            self.input_mode = InputMode::FilesGrep;
+            self.status_message =
+                "Project-wide search (type query · ↑↓ select · Enter jump · Esc close)".to_string();
+            return;
+        }
+        if key.code == KeyCode::Char('@') {
+            if let Some((rel, line)) = self.selected_or_open_file_handoff(&root) {
+                extend_attachments(&mut self.chat_attachments, std::slice::from_ref(&rel));
+                if !self.chat_draft.is_empty() && !self.chat_draft.ends_with(' ') {
+                    self.chat_draft.push(' ');
+                }
+                self.chat_draft.push_str(&format!("@{rel}:{line} "));
+                self.chat_draft_cursor = self.chat_draft.chars().count();
+                self.switch_tab(ActiveTab::Chat);
+                self.enter_chat_input();
+                self.status_message =
+                    format!("Attached `{rel}` and referenced @{rel}:{line} in Chat");
+            } else {
+                self.status_message = "Select or open a file first to send to Chat".to_string();
+            }
+            return;
+        }
+        if key.code == KeyCode::Char('T') {
+            if let Some((rel, line)) = self.selected_or_open_file_handoff(&root) {
+                self.pending_handoff_attachment = Some(rel.clone());
+                self.switch_tab(ActiveTab::Board);
+                self.set_input(format!("Review {rel}:{line}: "));
+                self.input_mode = InputMode::NewTaskTitle;
+                self.status_message =
+                    format!("New Task pre-linked to `{rel}:{line}` (Enter create · Esc cancel)");
+            } else {
+                self.status_message = "Select or open a file first to create a Task".to_string();
+            }
+            return;
         }
 
         if key.code == KeyCode::Char('b') {
@@ -7384,6 +7609,30 @@ impl App {
             KeyCode::Char('[') if self.files_editor.show_diff => {
                 let parsed = self.files_editor.file_diff_parsed.clone();
                 self.files_editor.file_diff_state.jump_prev_hunk(&parsed);
+            }
+            KeyCode::Char('n') if !self.files_editor.show_diff => {
+                if self.files_editor.find_next(true).is_some() {
+                    self.status_message = format!(
+                        "Match at Ln {}, Col {}",
+                        self.files_editor.cursor_row + 1,
+                        self.files_editor.cursor_col + 1
+                    );
+                } else if !self.files_editor.search_query.is_empty() {
+                    self.status_message =
+                        format!("No match for `{}`", self.files_editor.search_query);
+                }
+            }
+            KeyCode::Char('N') if !self.files_editor.show_diff => {
+                if self.files_editor.find_next(false).is_some() {
+                    self.status_message = format!(
+                        "Match at Ln {}, Col {}",
+                        self.files_editor.cursor_row + 1,
+                        self.files_editor.cursor_col + 1
+                    );
+                } else if !self.files_editor.search_query.is_empty() {
+                    self.status_message =
+                        format!("No match for `{}`", self.files_editor.search_query);
+                }
             }
             KeyCode::Char('h') | KeyCode::Left => {
                 if !self.files_sidebar_collapsed {

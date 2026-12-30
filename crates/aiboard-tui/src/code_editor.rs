@@ -3,9 +3,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Span;
 use tempfile::NamedTempFile;
 
 use crate::diff_view::{DiffViewState, ParsedDiff};
+use crate::theme::{
+    ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_MAGENTA, SURFACE_MODAL, TEXT_MUTED,
+    TEXT_PRIMARY,
+};
 
 const MAX_EDITABLE_BYTES: u64 = 512 * 1024;
 const MAX_UNDO_HISTORY: usize = 100;
@@ -29,6 +35,7 @@ pub struct CodeEditor {
     pub editing: bool,
     pub show_diff: bool,
     pub read_only_notice: Option<String>,
+    pub search_query: String,
     pub file_diff_parsed: ParsedDiff,
     pub file_diff_state: DiffViewState,
     undo_stack: Vec<EditorSnapshot>,
@@ -320,6 +327,46 @@ impl CodeEditor {
         }
     }
 
+    pub fn jump_to_line(&mut self, one_based_line: usize) {
+        if self.lines.is_empty() {
+            return;
+        }
+        let target = one_based_line
+            .saturating_sub(1)
+            .min(self.lines.len().saturating_sub(1));
+        self.cursor_row = target;
+        self.cursor_col = 0;
+        self.scroll_row = target.saturating_sub(4);
+    }
+
+    pub fn find_next(&mut self, forward: bool) -> Option<(usize, usize)> {
+        let needle = self.search_query.trim().to_ascii_lowercase();
+        if needle.is_empty() || self.lines.is_empty() {
+            return None;
+        }
+        let total = self.lines.len();
+        for step in 0..total {
+            let row = if forward {
+                (self.cursor_row + 1 + step) % total
+            } else {
+                (self.cursor_row + total - 1 - step) % total
+            };
+            let lower = self.lines[row].to_ascii_lowercase();
+            if let Some(byte_pos) = lower.find(&needle) {
+                let char_col = lower[..byte_pos].chars().count();
+                self.cursor_row = row;
+                self.cursor_col = char_col;
+                self.ensure_cursor_visible(20);
+                return Some((row, char_col));
+            }
+        }
+        None
+    }
+
+    pub fn file_extension(&self) -> &str {
+        self.rel_path.rsplit_once('.').map_or("", |(_, ext)| ext)
+    }
+
     pub fn save(&mut self, project_root: &Path) -> Result<String, String> {
         let Some(target) = self.file_path.clone() else {
             return Err("No file open".to_string());
@@ -389,6 +436,248 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
     s.char_indices()
         .nth(char_idx)
         .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
+/// Lightweight pure-Rust syntax highlighter + search match highlighter for `6 Files`.
+pub fn highlight_code_line(ext: &str, line: &str, search_query: &str) -> Vec<Span<'static>> {
+    let query = search_query.trim();
+    if !query.is_empty() {
+        let lower_line = line.to_ascii_lowercase();
+        let lower_q = query.to_ascii_lowercase();
+        if lower_line.contains(&lower_q) {
+            return highlight_search_matches(line, &lower_line, &lower_q);
+        }
+    }
+
+    let trimmed = line.trim_start();
+    let ext_low = ext.to_ascii_lowercase();
+    if matches!(ext_low.as_str(), "md" | "markdown") {
+        if trimmed.starts_with('#') {
+            return vec![Span::styled(
+                line.to_string(),
+                Style::default()
+                    .fg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD),
+            )];
+        }
+        return vec![Span::styled(
+            line.to_string(),
+            Style::default().fg(TEXT_PRIMARY),
+        )];
+    }
+    if ext_low == "toml" && trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return vec![Span::styled(
+            line.to_string(),
+            Style::default()
+                .fg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        )];
+    }
+    let hash_comment = matches!(
+        ext_low.as_str(),
+        "py" | "sh" | "bash" | "zsh" | "toml" | "yml" | "yaml"
+    );
+    if (hash_comment && trimmed.starts_with('#')) || trimmed.starts_with("//") {
+        return vec![Span::styled(
+            line.to_string(),
+            Style::default().fg(TEXT_MUTED),
+        )];
+    }
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        // Inline `//` comment
+        if ch == '/' && chars.get(i + 1) == Some(&'/') {
+            let rest: String = chars[i..].iter().collect();
+            spans.push(Span::styled(rest, Style::default().fg(TEXT_MUTED)));
+            break;
+        }
+        // Inline `#` comment for shell/python/toml/yaml
+        if hash_comment && ch == '#' {
+            let rest: String = chars[i..].iter().collect();
+            spans.push(Span::styled(rest, Style::default().fg(TEXT_MUTED)));
+            break;
+        }
+        // String literal (in Rust, single quotes only match closed char literals so `'a`/`'static` lifetimes stay intact)
+        if ch == '"' || (ch == '\'' && ext_low != "rs") {
+            let quote = ch;
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let lit: String = chars[start..i].iter().collect();
+            spans.push(Span::styled(lit, Style::default().fg(ACCENT_GREEN)));
+            continue;
+        }
+        if ch == '\'' && ext_low == "rs" {
+            let char_lit_end = if chars.get(i + 1) == Some(&'\\') && chars.get(i + 3) == Some(&'\'')
+            {
+                Some(i + 4)
+            } else if chars.get(i + 2) == Some(&'\'') {
+                Some(i + 3)
+            } else {
+                None
+            };
+            if let Some(end) = char_lit_end {
+                let lit: String = chars[i..end].iter().collect();
+                spans.push(Span::styled(lit, Style::default().fg(ACCENT_GREEN)));
+                i = end;
+                continue;
+            }
+        }
+        // Number literal
+        if ch.is_ascii_digit() && (i == 0 || !chars[i - 1].is_alphanumeric() && chars[i - 1] != '_')
+        {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '.')
+            {
+                i += 1;
+            }
+            let num: String = chars[start..i].iter().collect();
+            spans.push(Span::styled(num, Style::default().fg(ACCENT_AMBER)));
+            continue;
+        }
+        // Identifier / keyword
+        if ch.is_alphabetic() || ch == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if is_code_keyword(&word) {
+                spans.push(Span::styled(
+                    word,
+                    Style::default()
+                        .fg(ACCENT_MAGENTA)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::styled(word, Style::default().fg(TEXT_PRIMARY)));
+            }
+            continue;
+        }
+        // Plain punctuation/whitespace run
+        let start = i;
+        i += 1;
+        while i < chars.len()
+            && !chars[i].is_alphanumeric()
+            && chars[i] != '_'
+            && chars[i] != '"'
+            && chars[i] != '\''
+            && chars[i] != '/'
+            && !(hash_comment && chars[i] == '#')
+        {
+            i += 1;
+        }
+        let plain: String = chars[start..i].iter().collect();
+        spans.push(Span::styled(plain, Style::default().fg(TEXT_PRIMARY)));
+    }
+    if spans.is_empty() {
+        spans.push(Span::raw(""));
+    }
+    spans
+}
+
+fn highlight_search_matches(line: &str, lower_line: &str, lower_q: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    while cursor < lower_line.len() {
+        if let Some(rel) = lower_line[cursor..].find(lower_q) {
+            let start = cursor + rel;
+            let end = start + lower_q.len();
+            if start > cursor && line.is_char_boundary(cursor) && line.is_char_boundary(start) {
+                spans.push(Span::styled(
+                    line[cursor..start].to_string(),
+                    Style::default().fg(TEXT_PRIMARY),
+                ));
+            }
+            if line.is_char_boundary(start) && line.is_char_boundary(end) {
+                spans.push(Span::styled(
+                    line[start..end].to_string(),
+                    Style::default()
+                        .fg(SURFACE_MODAL)
+                        .bg(ACCENT_AMBER)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            cursor = end;
+        } else {
+            if line.is_char_boundary(cursor) {
+                spans.push(Span::styled(
+                    line[cursor..].to_string(),
+                    Style::default().fg(TEXT_PRIMARY),
+                ));
+            }
+            break;
+        }
+    }
+    spans
+}
+
+fn is_code_keyword(w: &str) -> bool {
+    matches!(
+        w,
+        "fn" | "pub"
+            | "let"
+            | "mut"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "match"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "loop"
+            | "return"
+            | "break"
+            | "continue"
+            | "async"
+            | "await"
+            | "use"
+            | "mod"
+            | "const"
+            | "static"
+            | "type"
+            | "where"
+            | "self"
+            | "Self"
+            | "true"
+            | "false"
+            | "Some"
+            | "None"
+            | "Ok"
+            | "Err"
+            | "function"
+            | "export"
+            | "import"
+            | "from"
+            | "class"
+            | "interface"
+            | "def"
+            | "elif"
+            | "except"
+            | "try"
+            | "with"
+            | "as"
+            | "in"
+            | "func"
+            | "package"
+    )
 }
 
 #[cfg(test)]
