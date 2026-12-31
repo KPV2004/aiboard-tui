@@ -41,22 +41,22 @@ Agent availability depends on the binaries on your `PATH` (`agy`, `claude`, `cod
 
 | Key | Action |
 | --- | --- |
-| `1`–`5` | Open Board, Metrics, Proposals, Memory, or Chat |
-| `n` / `e` / `d` | Create, edit, or delete a task |
+| `1`–`6` | Open Board, Metrics, Proposals, Memory, Chat, or **Files** |
+| `n` / `e` / `d` | Create (`Tab` for Details), edit, or delete a task (confirmed) |
 | `r` / `x` | Run the selected task or cancel the active run |
 | `Enter` / `o` | Focus the task log in Board. `v` toggles raw output and Esc returns to the cards |
 | `a` | Approve a Review card from Board or its saved output |
-| `Ctrl+P` | Search commands, projects, tasks, and Chat threads |
+| `Ctrl+P` | Search commands, **Open Plan**, projects, tasks, and Chat threads |
 | `Ctrl+U` | Check the selected provider's account limits |
 | `Ctrl+D` / `Q` | Edit prerequisites or toggle the isolated run queue for the selected task |
-| `G` / `L` / `V` / `p` | Create a Goal, open Goals List, open Goal Inspector, or pause/resume |
+| `G` / `L` / `V` / `p` | Create a Goal (`Save goal` / `Save & start`), open Goals List, open Goal Inspector, or pause/resume |
 | `A` / `m` / `S` | Choose the agent, model, or skill (persisted per project) |
-| `s` / `b` | Focus or collapse the Sidebar (shared in Board & Chat) |
+| `s` / `b` | Focus or collapse the Sidebar (shared in Board, Chat, & Files) |
 | `Tab` / `Shift+Tab` | Switch tabs forward / backward (works from sidebars too) |
 | `f` | Attach files from Board or Chat |
-| `?` | Show keyboard shortcuts |
+| `?` | Open scrollable Help & Keyboard Shortcuts (`↑↓`/`PgUp`/`PgDn`/`g`) |
 
-Live Task and Chat views show elapsed time and when output last arrived. A quiet run has produced no text output for at least 30 seconds. Live task output appears under the cards. Press `Enter` to focus it for scrolling, `v` to see raw output, or `x` to stop the task.
+Kanban columns automatically scroll to keep the selected card in view (showing `↑N · ↓M` overflow counts) with accurate mouse-click hit-testing. Live Task and Chat views show elapsed time and when output last arrived. A quiet run has produced no text output for at least 30 seconds. Live task output appears under the cards. Press `Enter` to focus it for scrolling, `v` to see raw output, or `x` to stop the task.
 
 In a saved task transcript, press `H` to choose a run and `D` to inspect that attempt's saved diff. From the diff, press `r` to save revision feedback and return the card to Backlog. Press `a` on a Review card or its latest passed attempt to approve it. A direct run can capture a diff when the Git project was clean at launch.
 
@@ -70,9 +70,10 @@ Queue eligible Git tasks with `Q` to run up to two isolated workers at a time. T
 
 Press `G` on **Board** (or type `/goal <objective> | <verify_cmd>` in **Chat**) to create a bounded autonomous Goal, or press `L` to open the **Goals List** when managing multiple Goals:
 
+- **Smart verify command auto-detect & Save-only option:** Automatically detects default verify commands (`cargo test --offline --workspace`, `pnpm`/`bun`/`yarn`/`npm test`, `pytest`, `go test ./...`, or `true` for non-code/research folders). Press `Tab` in the Goal form to choose **`[Save goal]`** (default — saves without spawning) or **`[Save & start]`**.
 - **Git & non-git workspaces:** Runs inside an isolated git worktree (`.aiboard/worktrees/<goal_id>`) for Git repos, or directly inside non-git folders (such as research/docs projects) using directory SHA-256 fingerprinting.
 - **Guardrails:** Protects `CONSTRAINTS.md`, `.aiboard/harness/`, and immutable eval suites with post-run integrity checks.
-- **Goal Live Inspector (`V`) & Code Diff (`d`):** Shows full wrapped Goal details, check history, changed files, and a syntax-colored unified Code Diff (`d`). Manage Goals directly from Inspector or Goals List (`l` list, `n` new, `e` edit, `D` delete, `A` switch agent, `T` spawn & run Board task, `[`/`]` switch Goals).
+- **Goal Live Inspector (`V`) & 2-Column Code Diff (`d`):** Shows full wrapped Goal details, check history, changed files, and a shared 2-column Diff viewer (`s` toggles Unified / Side-by-Side, `h`/`l` switches file list vs patch, `[/]` jumps hunks). Manage Goals directly from Inspector or Goals List (`l` list, `n` new, `e` edit, `D` delete, `A` switch agent, `T` spawn & run Board task, `[`/`]` switch Goals).
 - **Interactive error recovery:** Classifies provider/CLI errors (`429` quota, `503` capacity, `401` auth, invalid model, network) and immediately pops up an interactive recovery modal with **Switch model**, **Switch agent**, **Retry**, **Pause**, or custom **Other** input.
 - **Approve & Auto-Merge (`a`):** Commits and merges verified worktree changes back into your main checkout, cleans up the worktree, and starts the next pending Goal automatically.
 - **Headless CLI:** Available via `aiboard goal <create|list|status|start|pause|resume|approve|reject|cancel|audit>`.
@@ -83,6 +84,7 @@ Press `G` on **Board** (or type `/goal <objective> | <verify_cmd>` in **Chat**) 
 
 Press `c` to open **Chat** and start typing:
 
+- **Slash-command (`/`) & File-mention (`@`) autocomplete:** Type `/` at the start of the composer to browse slash commands (`/plan`, `/task`, `/goal`, `/term`, `/subagent`, `/routing`, `/remember`, etc.), or type `@` anywhere to fuzzy-search project files and auto-attach them with `Tab`/`Enter`.
 - **Live token streaming & smooth scroll:** `agy` and `claude` stream token-by-token via `stream-json` directly into Chat and Task Output. Scroll smoothly with trackpad/mouse wheel, `j`/`k`/`↑`/`↓` (with key repeat), or `PageUp`/`PageDown`.
 - **Chat Threads sidebar:** Press `s` (or `T`) to focus the Threads sidebar, `n` to create a named thread, `Enter` to switch, `Esc`/`→` to return, and `b` to collapse. Each thread preserves its own transcript, draft, and context.
 - **Multiline composer:** `Enter` sends; `Shift+Enter`, `Alt+Enter`, `Ctrl+Enter`, `Ctrl+J`, or `\` + `Enter` inserts a new line (Kitty keyboard protocol enabled for native macOS shortcuts). Multiline paste keeps its line breaks.
@@ -141,11 +143,17 @@ Routing is off by default. In Chat, enter `/routing add codex <model>` or `/rout
 
 Before a regular Chat or Task dispatch, a fresh balance below 10% in either window can select the first configured destination with enough reported quota. Unknown or stale balances do not trigger switching. The footer shows the destination before launch. Active processes and project defaults stay unchanged. Planning and independent review require Codex.
 
-### Plan a change in Chat
+### Plan a change in Chat (Visual Plan Editor)
 
-1. Select Codex and enter `/plan add a settings page`. The planning call runs read-only. Other providers are refused for generation.
-2. Use `/plan show` to inspect the current thread’s saved revision. To supply or replace the plan, use `/plan edit [{"title":"Settings API"},{"title":"Settings page","depends_on":[0]}]`. Dependency indexes start at zero.
-3. Enter `/plan approve 1` with the displayed revision number. Editing invalidates approval. Use `/plan execute` to create Backlog cards once, then `r` or `Q` to run them separately. Ordinary messages remain Chat messages.
+1. Press `o` in **Chat** to toggle **Plan** mode, or press `p` (or `Open Plan` in `Ctrl+P`) to open the **Visual Plan Editor** directly without writing JSON.
+2. When generating a plan with a non-Codex provider (`agy` / `claude`), PilotBoard prompts you to either **switch to Codex (read-only sandbox)**, **continue with your active provider** (prompt-only read-only with warning; `[ACTION:...]` directives remain ignored), or **author manually in the Visual Plan Editor**.
+3. Add (`a`), duplicate (`c`), reorder (`K`/`J` — dependencies follow steps by stable ID), delete (`d`, blocked if referenced), and edit each step's title, description, and `"Wait for"` checklist (`Enter`).
+4. Press `r` to review counts (`Ready` / `Waiting`), approve (`a`), create tasks atomically in Backlog (`Enter`/`c` — no agent starts yet), and open them on Board (`Enter`/`o`). Revision fencing protects against concurrent edits with a Conflict Compare view. Legacy `/plan` slash commands remain supported.
+
+## Browse & Edit Files (`6 Files`) & Memory (`4 Memory`)
+
+- **Project File Tree & Hybrid Code Editor (`6`):** Lazy bounded project tree with git status badges (`M`/`A`/`?`/`D`), `/` filename filter, pure-Rust syntax highlighting, `Ctrl+F` in-file search (`n`/`N`), `G` project-wide grep jump-to-line, `i` built-in editor (`Ctrl+S` atomic save, `Ctrl+Z`/`Y` undo/redo), `d` per-file git diff, and `E` external `$EDITOR` handoff. Press `@` to attach and reference `file:line` in Chat, or `T` to create a linked Task.
+- **Graph Memory (`4`):** Search (`/`), filter by kind (`f`), jump to source Task (`g`), write a project-local Wiki note (`w`, atomic & symlink-safe), or promote (`a`) / delete (`d`) with explicit confirmation modals (`Esc` cancels with zero writes).
 
 Multi-agent review requires a Git project. The planner and independent reviewer use read-only Codex calls. Implementation runs in a separate Git worktree. Review stops after at most two revisions, cancellation, failure or timeout. Inspect the saved log and patch before pressing `a` to integrate a passing attempt. Review does not approve its own changes.
 

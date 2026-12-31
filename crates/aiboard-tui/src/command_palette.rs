@@ -13,6 +13,7 @@ use crate::theme::{self, ACCENT_CYAN, SURFACE_CARD_ACTIVE, TEXT_MUTED, TEXT_PRIM
 #[derive(Clone)]
 enum Target {
     Tab(ActiveTab),
+    OpenPlan,
     Attention,
     ProviderLimits,
     Help,
@@ -68,6 +69,11 @@ impl CommandPalette {
         let commands = [
             ("Open Board", "kanban", Target::Tab(ActiveTab::Board)),
             ("Open Chat", "conversation", Target::Tab(ActiveTab::Chat)),
+            (
+                "Open Plan",
+                "plan editor steps tasks draft review",
+                Target::OpenPlan,
+            ),
             (
                 "Open Metrics",
                 "rsi stats",
@@ -258,6 +264,10 @@ impl App {
     ) -> anyhow::Result<()> {
         match target {
             Target::Tab(tab) => self.switch_tab(tab),
+            Target::OpenPlan => {
+                self.switch_tab(ActiveTab::Chat);
+                self.open_plan_editor();
+            }
             Target::Attention => self.open_attention(),
             Target::ProviderLimits => self.open_provider_limits(previous_mode),
             Target::Help => self.input_mode = InputMode::Help,

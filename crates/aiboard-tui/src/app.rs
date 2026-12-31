@@ -166,6 +166,9 @@ pub enum InputMode {
     Attention,
     AskUserOtherInput,
     ViewMemoryDetail,
+    MemorySearch,
+    ConfirmDeleteMemory,
+    ConfirmPromoteMemory,
     AttachFileInput,
     NewProposalCategory,
     NewProposalTitle,
@@ -183,6 +186,8 @@ pub enum InputMode {
     FileEdit,
     FileFind,
     FilesGrep,
+    PlanEditor,
+    PlanStepEdit,
     CommandPalette,
     ProviderLimits,
     ContextInspector,
@@ -277,6 +282,13 @@ pub enum AskUserKind {
         project_id: String,
         thread_id: Option<String>,
         command: String,
+    },
+    PlanProviderChoice {
+        project_id: String,
+        thread_id: Option<String>,
+        request: String,
+        #[serde(default)]
+        attachments: Vec<String>,
     },
 }
 
@@ -532,6 +544,8 @@ pub struct App {
     pub input_cursor: usize,
     pub input_select_all: bool,
     editing_task: Option<Task>,
+    editing_task_is_new: bool,
+    pub new_goal_start_immediately: bool,
     pub pending_project_name: String,
     pub projects: Vec<Project>,
     pub active_project_id: String,
@@ -600,10 +614,19 @@ pub struct App {
     pub memory_lessons: Vec<MemoryNode>,
     pub selected_memory_idx: usize,
     pub memory_detail_scroll: u16,
+    pub memory_filter: String,
+    pub memory_kind_filter: Option<MemoryNodeKind>,
+    pub memory_confirm_return: InputMode,
+    pub help_scroll: u16,
+    pub help_return_mode: InputMode,
     pub chat_messages: Vec<ChatMessage>,
     pub chat_streaming: String,
     pub timeline_open: bool,
     pub show_raw_chat: bool,
+    pub chat_plan_mode: bool,
+    allow_unsandboxed_plan_once: bool,
+    pub plan_editor: Option<crate::plan_editor::PlanEditorState>,
+    pub thread_plan_badges: HashMap<Option<String>, String>,
     pub(crate) chat_run_project: Option<String>,
     chat_run_is_plan: bool,
     chat_notice_id: String,
@@ -628,6 +651,11 @@ pub struct App {
     pub ui_hit_map: RefCell<UiHitMap>,
     pub chat_draft: String,
     pub chat_draft_cursor: usize,
+    pub chat_suggest: Option<crate::chat_suggest::ActiveSuggest>,
+    pub chat_suggest_selected: usize,
+    pub chat_suggest_dismissed: bool,
+    chat_file_cache_root: Option<PathBuf>,
+    chat_file_cache: Vec<String>,
     pub chat_attachments: Vec<String>,
     pub attach_for_chat: bool,
     pub chat_agent: String,
@@ -711,6 +739,8 @@ impl App {
             input_cursor: 0,
             input_select_all: false,
             editing_task: None,
+            editing_task_is_new: false,
+            new_goal_start_immediately: false,
             pending_project_name: String::new(),
             projects: Vec::new(),
             active_project_id: DEFAULT_PROJECT_ID.to_string(),
@@ -779,10 +809,19 @@ impl App {
             memory_lessons: Vec::new(),
             selected_memory_idx: 0,
             memory_detail_scroll: 0,
+            memory_filter: String::new(),
+            memory_kind_filter: None,
+            memory_confirm_return: InputMode::Normal,
+            help_scroll: 0,
+            help_return_mode: InputMode::Normal,
             chat_messages: Vec::new(),
             chat_streaming: String::new(),
             timeline_open: false,
             show_raw_chat: false,
+            chat_plan_mode: false,
+            allow_unsandboxed_plan_once: false,
+            plan_editor: None,
+            thread_plan_badges: HashMap::new(),
             chat_run_project: None,
             chat_run_is_plan: false,
             chat_notice_id: new_id("chat"),
@@ -807,6 +846,11 @@ impl App {
             ui_hit_map: RefCell::default(),
             chat_draft: String::new(),
             chat_draft_cursor: 0,
+            chat_suggest: None,
+            chat_suggest_selected: 0,
+            chat_suggest_dismissed: false,
+            chat_file_cache_root: None,
+            chat_file_cache: Vec::new(),
             chat_attachments: Vec::new(),
             attach_for_chat: false,
             chat_agent: "claude".to_string(),
@@ -1237,6 +1281,12 @@ impl App {
             self.files_tree.set_filter(self.input_buffer.clone());
             return;
         }
+        if self.input_mode == InputMode::MemorySearch {
+            self.insert_str_at_cursor(pasted);
+            self.memory_filter = self.input_buffer.clone();
+            self.selected_memory_idx = 0;
+            return;
+        }
         if self.input_mode == InputMode::FileFind {
             self.insert_str_at_cursor(pasted);
             self.files_editor.search_query = self.input_buffer.clone();
@@ -1258,6 +1308,7 @@ impl App {
                 | InputMode::NewGoalVerifyCmd
                 | InputMode::EditGoalTitle
                 | InputMode::EditGoalVerifyCmd
+                | InputMode::PlanStepEdit
         ) {
             self.insert_str_at_cursor(pasted);
             return;
@@ -1569,6 +1620,16 @@ impl App {
             .take(20)
             .collect();
         self.chat_threads = self.db.list_chat_threads(&self.active_project_id)?;
+        self.thread_plan_badges.clear();
+        if let Ok(drafts) = self
+            .db
+            .list_plan_drafts_for_project(&self.active_project_id)
+        {
+            for draft in drafts {
+                let badge = crate::plan_editor::plan_badge_for_draft(&draft);
+                self.thread_plan_badges.insert(draft.thread_id, badge);
+            }
+        }
         self.refresh_chat_thread_search()?;
         self.chat_thread_index = self
             .chat_thread_index
@@ -1656,8 +1717,44 @@ impl App {
             .copied()
     }
 
+    pub fn filtered_memory_hubs(&self) -> Vec<&MemoryHub> {
+        let query = self.memory_filter.trim().to_ascii_lowercase();
+        self.memory_hubs
+            .iter()
+            .filter(|hub| {
+                if let Some(kind) = self.memory_kind_filter
+                    && hub.node.kind != kind
+                {
+                    return false;
+                }
+                if !query.is_empty()
+                    && !hub.node.key.to_ascii_lowercase().contains(&query)
+                    && !hub.node.label.to_ascii_lowercase().contains(&query)
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    }
+
     pub fn selected_memory_hub(&self) -> Option<&MemoryHub> {
-        self.memory_hubs.get(self.selected_memory_idx)
+        self.filtered_memory_hubs()
+            .get(self.selected_memory_idx)
+            .copied()
+    }
+
+    pub fn memory_provenance_label(&self, hub: &MemoryHub) -> String {
+        if let Some(rest) = hub.node.key.strip_prefix("task:") {
+            return format!("Source: Task {rest}");
+        }
+        if let Some(edge) = self.memory_edges.iter().find(|e| {
+            (e.from_node_id == hub.node.id || e.to_node_id == hub.node.id)
+                && !e.evidence_ref.trim().is_empty()
+        }) {
+            return format!("Source: {}", edge.evidence_ref);
+        }
+        "Legacy node (no provenance)".to_string()
     }
 
     pub fn format_selected_memory_detail(&self) -> String {
@@ -2391,6 +2488,14 @@ impl App {
                 }
                 return true;
             }
+            InputMode::Help => {
+                if is_up {
+                    self.help_scroll = self.help_scroll.saturating_sub(step);
+                } else {
+                    self.help_scroll = self.help_scroll.saturating_add(step);
+                }
+                return true;
+            }
             InputMode::GoalList => {
                 if is_up {
                     self.selected_goal_idx = self.selected_goal_idx.saturating_sub(1);
@@ -2778,11 +2883,26 @@ impl App {
                 return;
             }
             InputMode::Help => {
-                if matches!(
-                    key.code,
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter
-                ) {
-                    self.input_mode = InputMode::Normal;
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {
+                        self.input_mode = self.help_return_mode;
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.help_scroll = self.help_scroll.saturating_add(1);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.help_scroll = self.help_scroll.saturating_sub(1);
+                    }
+                    KeyCode::PageDown => {
+                        self.help_scroll = self.help_scroll.saturating_add(8);
+                    }
+                    KeyCode::PageUp => {
+                        self.help_scroll = self.help_scroll.saturating_sub(8);
+                    }
+                    KeyCode::Char('g') | KeyCode::Home => {
+                        self.help_scroll = 0;
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -2811,6 +2931,57 @@ impl App {
             }
             InputMode::ViewMemoryDetail => {
                 self.handle_view_memory_detail_key(key);
+                return;
+            }
+            InputMode::MemorySearch => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.clear_input();
+                        self.memory_filter.clear();
+                        self.selected_memory_idx = 0;
+                        self.input_mode = InputMode::Normal;
+                        self.status_message = "Cleared memory search".into();
+                    }
+                    KeyCode::Enter => {
+                        self.memory_filter = self.input_buffer.clone();
+                        self.selected_memory_idx = 0;
+                        self.input_mode = InputMode::Normal;
+                    }
+                    _ => {
+                        self.edit_input_key(key);
+                        self.memory_filter = self.input_buffer.clone();
+                        self.selected_memory_idx = 0;
+                    }
+                }
+                return;
+            }
+            InputMode::ConfirmDeleteMemory => {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        self.input_mode = InputMode::Normal;
+                        self.delete_selected_memory_node();
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        self.input_mode = self.memory_confirm_return;
+                        self.status_message = "Cancelled memory deletion".to_string();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            InputMode::ConfirmPromoteMemory => {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        self.input_mode = InputMode::Normal;
+                        self.approve_selected_memory_node();
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        self.input_mode = self.memory_confirm_return;
+                        self.status_message =
+                            "Cancelled memory promotion (no files written)".to_string();
+                    }
+                    _ => {}
+                }
                 return;
             }
             InputMode::AttachFileInput => {
@@ -2881,6 +3052,14 @@ impl App {
                 self.handle_files_grep_key(key);
                 return;
             }
+            InputMode::PlanEditor => {
+                self.handle_plan_editor_key(key);
+                return;
+            }
+            InputMode::PlanStepEdit => {
+                self.handle_plan_step_edit_key(key);
+                return;
+            }
             InputMode::Normal => {}
             InputMode::Wiki => return,
             InputMode::CommandPalette | InputMode::ProviderLimits | InputMode::ContextInspector => {
@@ -2891,7 +3070,11 @@ impl App {
         match key.code {
             KeyCode::Char('!') => self.open_attention(),
             KeyCode::Char('q') => self.should_quit = true,
-            KeyCode::Char('?') => self.input_mode = InputMode::Help,
+            KeyCode::Char('?') => {
+                self.help_return_mode = self.input_mode;
+                self.help_scroll = 0;
+                self.input_mode = InputMode::Help;
+            }
             KeyCode::Char('1') => self.switch_tab(ActiveTab::Board),
             KeyCode::Char('2') => self.switch_tab(ActiveTab::RsiMetrics),
             KeyCode::Char('3') => self.switch_tab(ActiveTab::Proposals),
@@ -2934,6 +3117,30 @@ impl App {
                 self.pending_handoff_attachment = None;
                 self.input_mode = InputMode::Normal;
                 self.status_message = "Cancelled new task".to_string();
+            }
+            KeyCode::Tab => {
+                let title = self.input_buffer.trim().to_string();
+                if title.is_empty() {
+                    self.status_message = "Type a task title before opening Details".into();
+                    return;
+                }
+                let handoff_file = self.pending_handoff_attachment.take();
+                let (def_agent, def_model) = self
+                    .db
+                    .get_project_defaults(&self.active_project_id)
+                    .unwrap_or_else(|_| (self.chat_agent.clone(), self.chat_model.clone()));
+                let mut task = Task::new(title, "", def_agent, "implementer");
+                task.model = def_model;
+                task.project_id = self.active_project_id.clone();
+                if let Some(rel_path) = handoff_file {
+                    task.attachments.push(rel_path);
+                }
+                self.editing_task = Some(task);
+                self.editing_task_is_new = true;
+                self.clear_input();
+                self.input_mode = InputMode::EditTaskDescription;
+                self.status_message =
+                    "New Task Details — enter brief/description · Enter save · Esc cancel".into();
             }
             KeyCode::Enter => {
                 let title = self.input_buffer.trim().to_string();
@@ -3146,15 +3353,26 @@ impl App {
                 return;
             }
             KeyCode::Enter => {
-                match self
-                    .db
-                    .update_task_text(&task.id, &task.title, &self.input_buffer)
-                {
-                    Ok(true) => self.status_message = format!("Saved `{}`", task.title),
-                    Ok(false) => self.status_message = "Task no longer available".into(),
-                    Err(err) => {
-                        self.status_message = format!("Save failed: {err}");
-                        return;
+                if self.editing_task_is_new {
+                    task.description = self.input_buffer.clone();
+                    match self.db.insert_task(task) {
+                        Ok(()) => self.status_message = format!("Created task `{}`", task.title),
+                        Err(err) => {
+                            self.status_message = format!("Create failed: {err}");
+                            return;
+                        }
+                    }
+                } else {
+                    match self
+                        .db
+                        .update_task_text(&task.id, &task.title, &self.input_buffer)
+                    {
+                        Ok(true) => self.status_message = format!("Saved `{}`", task.title),
+                        Ok(false) => self.status_message = "Task no longer available".into(),
+                        Err(err) => {
+                            self.status_message = format!("Save failed: {err}");
+                            return;
+                        }
                     }
                 }
                 self.reload_or_report();
@@ -3165,6 +3383,7 @@ impl App {
             }
         }
         self.editing_task = None;
+        self.editing_task_is_new = false;
         self.clear_input();
         self.input_mode = InputMode::Normal;
     }
@@ -4360,6 +4579,7 @@ impl App {
                     return;
                 }
                 self.pending_goal_title = title;
+                self.new_goal_start_immediately = false;
                 let root = self.project_root_for(&self.active_project_id);
                 let detected = crate::chat::detect_default_verify_cmd(&root).to_string();
                 self.set_input(detected);
@@ -4380,6 +4600,15 @@ impl App {
                 self.input_mode = InputMode::NewGoalTitle;
                 self.status_message = "Back to Goal title".to_string();
             }
+            KeyCode::Tab => {
+                self.new_goal_start_immediately = !self.new_goal_start_immediately;
+                self.status_message = if self.new_goal_start_immediately {
+                    "Action: [Save & start] (Tab to switch to Save goal only)".into()
+                } else {
+                    "Action: [Save goal] — will not start yet (Tab to switch to Save & start)"
+                        .into()
+                };
+            }
             KeyCode::Enter => {
                 let verify_cmd = self.input_buffer.trim().to_string();
                 if verify_cmd.is_empty() {
@@ -4398,12 +4627,21 @@ impl App {
                     default_agent,
                     default_model,
                 );
+                let start_now = self.new_goal_start_immediately;
                 match self.db.insert_goal(&goal) {
                     Ok(()) => {
-                        self.status_message =
-                            format!("Created Goal `{}` ({})", goal.title, goal.id);
                         self.reload_or_report();
-                        self.spawn_goal_loop(goal.id);
+                        if start_now {
+                            self.status_message =
+                                format!("Created & started Goal `{}` ({})", goal.title, goal.id);
+                            self.spawn_goal_loop(goal.id);
+                        } else {
+                            self.selected_goal_id = Some(goal.id.clone());
+                            self.status_message = format!(
+                                "Saved Goal `{}` ({}) — press L/V to inspect or start when ready",
+                                goal.title, goal.id
+                            );
+                        }
                     }
                     Err(err) => {
                         self.status_message = format!("Error: Failed to create Goal — {err}");
@@ -4411,6 +4649,7 @@ impl App {
                 }
                 self.clear_input();
                 self.pending_goal_title.clear();
+                self.new_goal_start_immediately = false;
                 self.input_mode = InputMode::Normal;
             }
             _ => {
@@ -4435,6 +4674,7 @@ impl App {
                     return;
                 }
                 self.pending_goal_title = title;
+                self.new_goal_start_immediately = false;
                 let root = self.project_root_for(&self.active_project_id);
                 let existing_verify = self
                     .editing_goal_id
@@ -5109,7 +5349,11 @@ impl App {
         match key.code {
             KeyCode::Char('!') => self.open_attention(),
             KeyCode::Char('q') => self.should_quit = true,
-            KeyCode::Char('?') => self.input_mode = InputMode::Help,
+            KeyCode::Char('?') => {
+                self.help_return_mode = self.input_mode;
+                self.help_scroll = 0;
+                self.input_mode = InputMode::Help;
+            }
             KeyCode::Char('1') => self.switch_tab(ActiveTab::Board),
             KeyCode::Char('2') => self.switch_tab(ActiveTab::RsiMetrics),
             KeyCode::Char('3') => self.switch_tab(ActiveTab::Proposals),
@@ -5311,7 +5555,67 @@ impl App {
         let len = self.input_buffer.chars().count();
         self.input_cursor = self.chat_draft_cursor.min(len);
         self.input_mode = InputMode::ChatInput;
+        self.chat_suggest_dismissed = false;
+        self.refresh_chat_suggestions();
         self.status_message = "Editing message".to_string();
+    }
+
+    fn ensure_chat_file_cache(&mut self) {
+        let root = self.project_root_for(&self.active_project_id);
+        if self.chat_file_cache_root.as_ref() != Some(&root) {
+            self.chat_file_cache = crate::chat_suggest::collect_project_files(&root);
+            self.chat_file_cache_root = Some(root);
+        }
+    }
+
+    fn refresh_chat_suggestions(&mut self) {
+        if self.input_mode != InputMode::ChatInput || self.chat_suggest_dismissed {
+            self.chat_suggest = None;
+            self.chat_suggest_selected = 0;
+            return;
+        }
+        if self.input_buffer.contains('@') {
+            self.ensure_chat_file_cache();
+        }
+        let next = crate::chat_suggest::compute_suggestions(
+            &self.input_buffer,
+            self.input_cursor,
+            &self.chat_file_cache,
+        );
+        if let Some(ref s) = next {
+            self.chat_suggest_selected = self
+                .chat_suggest_selected
+                .min(s.items.len().saturating_sub(1));
+        } else {
+            self.chat_suggest_selected = 0;
+        }
+        self.chat_suggest = next;
+    }
+
+    fn accept_chat_suggestion(&mut self) -> bool {
+        let Some(active) = self.chat_suggest.clone() else {
+            return false;
+        };
+        let Some((new_text, new_cursor, attached)) = crate::chat_suggest::apply_suggestion(
+            &self.input_buffer,
+            &active,
+            self.chat_suggest_selected,
+        ) else {
+            return false;
+        };
+        self.input_buffer = new_text;
+        self.input_cursor = new_cursor;
+        self.chat_draft = self.input_buffer.clone();
+        self.chat_draft_cursor = self.input_cursor;
+        self.mark_chat_draft_dirty();
+        if let Some(rel_path) = attached {
+            extend_attachments(&mut self.chat_attachments, std::slice::from_ref(&rel_path));
+            self.status_message = format!("Attached `{rel_path}`");
+        }
+        self.chat_suggest = None;
+        self.chat_suggest_selected = 0;
+        self.chat_suggest_dismissed = false;
+        true
     }
 
     fn handle_chat_tab_key(&mut self, key: KeyEvent) {
@@ -5325,6 +5629,20 @@ impl App {
         }
         if key.code == KeyCode::Char('v') && key.modifiers.is_empty() {
             self.show_raw_chat = !self.show_raw_chat;
+            return;
+        }
+        if key.code == KeyCode::Char('p') && key.modifiers.is_empty() {
+            self.open_plan_editor();
+            return;
+        }
+        if key.code == KeyCode::Char('o') && key.modifiers.is_empty() {
+            self.chat_plan_mode = !self.chat_plan_mode;
+            self.status_message = if self.chat_plan_mode {
+                "Plan mode enabled — messages draft plans (press p to open visual Plan Editor)"
+                    .into()
+            } else {
+                "Chat mode enabled".into()
+            };
             return;
         }
 
@@ -5503,8 +5821,51 @@ impl App {
     }
 
     fn handle_chat_input_key(&mut self, key: KeyEvent) {
+        if let Some(active) = self.chat_suggest.as_ref() {
+            match key.code {
+                KeyCode::Up => {
+                    self.chat_suggest_selected = self.chat_suggest_selected.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Down => {
+                    if self.chat_suggest_selected + 1 < active.items.len() {
+                        self.chat_suggest_selected += 1;
+                    }
+                    return;
+                }
+                KeyCode::Tab => {
+                    self.accept_chat_suggestion();
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.chat_suggest = None;
+                    self.chat_suggest_dismissed = true;
+                    return;
+                }
+                KeyCode::Enter
+                    if !key.modifiers.intersects(
+                        KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
+                    ) =>
+                {
+                    let should_complete = match active.kind {
+                        crate::chat_suggest::SuggestKind::File => true,
+                        crate::chat_suggest::SuggestKind::Command => active
+                            .items
+                            .get(self.chat_suggest_selected)
+                            .is_some_and(|item| item.value != self.input_buffer.trim()),
+                    };
+                    if should_complete {
+                        self.accept_chat_suggestion();
+                        return;
+                    }
+                    self.chat_suggest = None;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Tab => {
+                self.chat_suggest = None;
                 self.input_mode = InputMode::Normal;
                 self.jobs_monitor_focused = false;
                 if !self.chat_draft.is_empty() {
@@ -5518,12 +5879,18 @@ impl App {
                 ) =>
             {
                 self.insert_str_at_cursor("\n");
+                self.chat_suggest_dismissed = false;
+                self.refresh_chat_suggestions();
             }
             KeyCode::Char('\n') => {
                 self.insert_str_at_cursor("\n");
+                self.chat_suggest_dismissed = false;
+                self.refresh_chat_suggestions();
             }
             KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.insert_str_at_cursor("\n");
+                self.chat_suggest_dismissed = false;
+                self.refresh_chat_suggestions();
             }
             KeyCode::Enter => {
                 // Universal fallback (like Claude Code): trailing `\` + Enter inserts a newline
@@ -5534,6 +5901,8 @@ impl App {
                         self.input_buffer.drain(prev_start..prev_end);
                         self.input_cursor -= 1;
                         self.insert_str_at_cursor("\n");
+                        self.chat_suggest_dismissed = false;
+                        self.refresh_chat_suggestions();
                         return;
                     }
                 }
@@ -5545,18 +5914,22 @@ impl App {
                     self.status_message = "Chat is still responding. Draft kept.".into();
                     return;
                 }
+                self.chat_suggest = None;
                 self.submit_chat_message(&text);
             }
             KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
                 self.move_chat_caret(key);
                 self.chat_draft_cursor = self.input_cursor;
                 self.mark_chat_draft_dirty();
+                self.refresh_chat_suggestions();
             }
             _ => {
                 if self.edit_input_key(key) {
                     self.chat_draft = self.input_buffer.clone();
                     self.chat_draft_cursor = self.input_cursor;
                     self.mark_chat_draft_dirty();
+                    self.chat_suggest_dismissed = false;
+                    self.refresh_chat_suggestions();
                 }
             }
         }
@@ -5631,14 +6004,20 @@ impl App {
             self.context_inspector.excluded.clear();
             self.context_chat_request = None;
         }
-        let plan_request = text.strip_prefix("/plan ").filter(|request| {
+        let plan_request = if let Some(req) = text.strip_prefix("/plan ").filter(|request| {
             !matches!(
                 request.trim(),
                 "" | "help" | "chat" | "show" | "approve" | "execute"
             ) && !request.trim_start().starts_with("save ")
                 && !request.trim_start().starts_with("edit ")
                 && !request.trim_start().starts_with("approve ")
-        });
+        }) {
+            Some(req)
+        } else if self.chat_plan_mode && !text.starts_with('/') {
+            Some(text)
+        } else {
+            None
+        };
         let chat_dispatch = if let Some(request) = plan_request {
             Ok(ChatDispatch::DelegateToAgent {
                 prompt: format!(
@@ -5836,17 +6215,38 @@ impl App {
                         "orchestrator"
                     }
                     .into(),
-                    command: if plan_request.is_some() {
+                    command: if let Some(request) = plan_request {
+                        let allow_unsandboxed =
+                            std::mem::take(&mut self.allow_unsandboxed_plan_once);
                         match AgentCommandSpec::for_plan(&agent, &model, &prompt) {
                             Ok(command) => command,
+                            Err(_) if allow_unsandboxed => {
+                                AgentCommandSpec::for_agent_with_model(&agent, &model, &prompt)
+                            }
                             Err(error) => {
-                                self.status_message = format!("Plan refused: {error}");
-                                let _ = self.db.insert_chat_message_for_thread(
-                                    &project_id,
-                                    thread_id.as_deref(),
-                                    ChatRole::System,
-                                    &format!("Plan refused: {error}"),
-                                );
+                                self.input_mode = InputMode::Normal;
+                                self.status_message =
+                                    format!("Plan provider choice needed: {error}");
+                                self.open_ask_user(AskUserPrompt {
+                                    title: " Plan Provider & Sandbox Choice ".into(),
+                                    question: format!(
+                                        "Active provider `{agent}` does not enforce a CLI read-only sandbox ({error}). Choose how to proceed with your request:"
+                                    ),
+                                    options: vec![
+                                        "Switch to Codex (read-only sandbox) and generate plan"
+                                            .into(),
+                                        format!(
+                                            "Continue with {agent} (warning: no CLI read-only sandbox)"
+                                        ),
+                                        "Author plan manually in Visual Plan Editor".into(),
+                                    ],
+                                    kind: AskUserKind::PlanProviderChoice {
+                                        project_id: project_id.clone(),
+                                        thread_id: thread_id.clone(),
+                                        request: request.trim().to_string(),
+                                        attachments: attachments.clone(),
+                                    },
+                                });
                                 return;
                             }
                         }
@@ -6227,6 +6627,11 @@ impl App {
                 project_id: id,
                 thread_id,
                 ..
+            }
+            | AskUserKind::PlanProviderChoice {
+                project_id: id,
+                thread_id,
+                ..
             } => {
                 project_id = id.clone();
                 let thread = thread_id
@@ -6235,10 +6640,10 @@ impl App {
                 let label = thread
                     .as_ref()
                     .map_or("Main", |thread| thread.title.as_str());
-                let kind = if matches!(prompt.kind, AskUserKind::ClarifyChat { .. }) {
-                    "Chat"
-                } else {
-                    "Terminal confirmation"
+                let kind = match prompt.kind {
+                    AskUserKind::ClarifyChat { .. } => "Chat",
+                    AskUserKind::PlanProviderChoice { .. } => "Plan",
+                    _ => "Terminal confirmation",
                 };
                 source = format!("{kind} / {label}");
             }
@@ -6278,7 +6683,8 @@ impl App {
                         && goal.project_id == queued.project_id
                 }),
             AskUserKind::ClarifyChat { thread_id, .. }
-            | AskUserKind::ConfirmTerminalCmd { thread_id, .. } => match thread_id {
+            | AskUserKind::ConfirmTerminalCmd { thread_id, .. }
+            | AskUserKind::PlanProviderChoice { thread_id, .. } => match thread_id {
                 Some(id) => self
                     .db
                     .get_chat_thread(&queued.project_id, id)
@@ -6556,7 +6962,8 @@ impl App {
             .and_then(|payload| Ok(self.db.save_pending_question(&queued.id, &payload)?));
         let matches_thread = match &queued.prompt.kind {
             AskUserKind::ClarifyChat { thread_id, .. }
-            | AskUserKind::ConfirmTerminalCmd { thread_id, .. } => {
+            | AskUserKind::ConfirmTerminalCmd { thread_id, .. }
+            | AskUserKind::PlanProviderChoice { thread_id, .. } => {
                 thread_id == &self.active_chat_thread
             }
             _ => true,
@@ -6673,7 +7080,9 @@ impl App {
             | AskUserKind::ClarifyGoal { .. }
             | AskUserKind::RecoverGoal { .. } => self.is_goal_running(),
             AskUserKind::ClarifyChat { .. } => self.is_chat_running(),
-            AskUserKind::ConfirmTerminalCmd { .. } => false,
+            AskUserKind::ConfirmTerminalCmd { .. } | AskUserKind::PlanProviderChoice { .. } => {
+                false
+            }
         };
         if busy {
             if self.input_mode == InputMode::AskUserOtherInput {
@@ -6934,6 +7343,531 @@ impl App {
                 } else {
                     self.status_message = format!("Cancelled terminal command `{command}`");
                 }
+            }
+            AskUserKind::PlanProviderChoice {
+                project_id,
+                thread_id,
+                request,
+                attachments,
+            } => {
+                let lower = answer.trim().to_ascii_lowercase();
+                if lower.contains("codex") {
+                    self.chat_agent = "codex".to_string();
+                    self.chat_model.clear();
+                    let _ = self.db.set_project_defaults(&project_id, "codex", "");
+                    self.status_message = "Switched to Codex (read-only) for planning...".into();
+                    let plan_cmd = format!("/plan {request}");
+                    self.submit_project_chat_message(
+                        project_id,
+                        thread_id,
+                        &plan_cmd,
+                        Some(attachments),
+                    );
+                } else if lower.starts_with("continue with") {
+                    let agent_name = self.chat_agent.clone();
+                    let _ = self.db.insert_chat_message_for_thread(
+                        &project_id,
+                        thread_id.as_deref(),
+                        ChatRole::System,
+                        &format!(
+                            "Warning: generating plan with `{agent_name}` without CLI-level read-only sandbox (prompt-only read-only; action directives are ignored)."
+                        ),
+                    );
+                    self.allow_unsandboxed_plan_once = true;
+                    self.status_message = format!(
+                        "Generating plan with {agent_name} (prompt-only read-only, no CLI sandbox)..."
+                    );
+                    let plan_cmd = format!("/plan {request}");
+                    self.submit_project_chat_message(
+                        project_id,
+                        thread_id,
+                        &plan_cmd,
+                        Some(attachments),
+                    );
+                } else {
+                    self.switch_tab(ActiveTab::Chat);
+                    self.open_plan_editor();
+                    if let Some(ed) = self.plan_editor.as_mut()
+                        && ed.steps.is_empty()
+                    {
+                        let idx = ed.add_step();
+                        ed.steps[idx].title = request.chars().take(80).collect();
+                    }
+                    self.status_message =
+                        "Opened Visual Plan Editor (preserved your request)".into();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn open_plan_editor(&mut self) {
+        let project_id = self.active_project_id.clone();
+        let thread_id = self.active_chat_thread.clone();
+        let draft = self
+            .db
+            .get_plan_draft(&project_id, thread_id.as_deref())
+            .ok()
+            .flatten();
+        let mut ed = crate::plan_editor::PlanEditorState::from_draft(
+            project_id.clone(),
+            thread_id.clone(),
+            draft.as_ref(),
+        );
+        if let Some(rev) = ed.executed_revision
+            && let Ok(ids) = self
+                .db
+                .list_plan_task_ids(&project_id, thread_id.as_deref(), rev)
+        {
+            ed.created_task_ids = ids;
+        }
+        self.plan_editor = Some(ed);
+        self.input_mode = InputMode::PlanEditor;
+        self.status_message =
+            "Visual Plan Editor (↑↓ select · Enter edit · a add · r review · Esc back)".into();
+    }
+
+    fn save_plan_editor_fenced(&mut self, force: bool) -> bool {
+        let Some(ed) = self.plan_editor.as_mut() else {
+            return false;
+        };
+        let json = match ed.to_plan_tasks_json() {
+            Ok(j) => j,
+            Err(err) => {
+                self.status_message = format!("Error: {err}");
+                return false;
+            }
+        };
+        let res = if force {
+            self.db
+                .save_plan_revision(&ed.project_id, ed.thread_id.as_deref(), &json)
+        } else {
+            self.db.save_plan_revision_fenced(
+                &ed.project_id,
+                ed.thread_id.as_deref(),
+                ed.opened_revision,
+                &json,
+            )
+        };
+        match res {
+            Ok(saved) => {
+                ed.opened_revision = Some(saved.revision);
+                ed.approved_revision = saved.approved_revision;
+                ed.executed_revision = saved.executed_revision;
+                ed.dirty = false;
+                ed.raw_body = saved.body;
+                self.status_message = format!("Saved plan revision {}", saved.revision);
+                self.reload_or_report();
+                true
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("plan conflict") {
+                    if let Ok(Some(remote)) = self
+                        .db
+                        .get_plan_draft(&ed.project_id, ed.thread_id.as_deref())
+                    {
+                        ed.conflict_remote_rev = Some(remote.revision);
+                        ed.conflict_remote_body = Some(remote.body);
+                    }
+                    ed.view = crate::plan_editor::PlanView::Conflict;
+                    self.status_message =
+                        "Plan conflict: newer revision exists in DB (R reload · S save as new)"
+                            .into();
+                } else {
+                    self.status_message = format!("Error saving plan: {msg}");
+                }
+                false
+            }
+        }
+    }
+
+    fn handle_plan_editor_key(&mut self, key: KeyEvent) {
+        let Some(view) = self.plan_editor.as_ref().map(|e| e.view) else {
+            self.input_mode = InputMode::Normal;
+            return;
+        };
+        match view {
+            crate::plan_editor::PlanView::List => match key.code {
+                KeyCode::Esc => {
+                    self.plan_editor = None;
+                    self.input_mode = InputMode::Normal;
+                    self.status_message = "Returned to Chat (draft preserved)".into();
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if let Some(ed) = self.plan_editor.as_mut()
+                        && ed.selected + 1 < ed.steps.len()
+                    {
+                        ed.selected += 1;
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if let Some(ed) = self.plan_editor.as_mut() {
+                        ed.selected = ed.selected.saturating_sub(1);
+                    }
+                }
+                KeyCode::Char('a') | KeyCode::Char('n') => {
+                    if let Some(ed) = self.plan_editor.as_mut() {
+                        ed.add_step();
+                        self.open_plan_step_editor();
+                    }
+                }
+                KeyCode::Char('c') => {
+                    if let Some(ed) = self.plan_editor.as_mut()
+                        && ed.duplicate_selected().is_some()
+                    {
+                        self.status_message = "Duplicated step".into();
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Delete => {
+                    if let Some(ed) = self.plan_editor.as_mut() {
+                        match ed.delete_selected() {
+                            Ok(()) => self.status_message = "Deleted step".into(),
+                            Err(err) => self.status_message = format!("Error: {err}"),
+                        }
+                    }
+                }
+                KeyCode::Char('K') => {
+                    if let Some(ed) = self.plan_editor.as_mut()
+                        && ed.move_up()
+                    {
+                        self.status_message = "Moved step up (dependencies preserved)".into();
+                    }
+                }
+                KeyCode::Char('J') => {
+                    if let Some(ed) = self.plan_editor.as_mut()
+                        && ed.move_down()
+                    {
+                        self.status_message = "Moved step down (dependencies preserved)".into();
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char('e') => {
+                    if self
+                        .plan_editor
+                        .as_ref()
+                        .is_some_and(|ed| !ed.steps.is_empty())
+                    {
+                        self.open_plan_step_editor();
+                    }
+                }
+                KeyCode::Char('s') => {
+                    let _ = self.save_plan_editor_fenced(false);
+                }
+                KeyCode::Char('r') | KeyCode::Char('v') => {
+                    let need_save = self
+                        .plan_editor
+                        .as_ref()
+                        .is_some_and(|ed| ed.dirty || ed.opened_revision.is_none());
+                    if (!need_save || self.save_plan_editor_fenced(false))
+                        && let Some(ed) = self.plan_editor.as_mut()
+                    {
+                        ed.view = crate::plan_editor::PlanView::Review;
+                    }
+                }
+                _ => {}
+            },
+            crate::plan_editor::PlanView::Review => match key.code {
+                KeyCode::Esc => {
+                    if let Some(ed) = self.plan_editor.as_mut() {
+                        if ed.opened_revision.is_some()
+                            && ed.executed_revision == ed.opened_revision
+                        {
+                            self.plan_editor = None;
+                            self.input_mode = InputMode::Normal;
+                        } else {
+                            ed.view = crate::plan_editor::PlanView::List;
+                        }
+                    }
+                }
+                KeyCode::Char('a') => {
+                    let Some(ed) = self.plan_editor.as_mut() else {
+                        return;
+                    };
+                    let Some(rev) = ed.opened_revision else {
+                        self.status_message = "Save the plan before approving".into();
+                        return;
+                    };
+                    match self.db.approve_plan_revision(
+                        &ed.project_id,
+                        ed.thread_id.as_deref(),
+                        rev,
+                    ) {
+                        Ok(()) => {
+                            ed.approved_revision = Some(rev);
+                            self.status_message = format!(
+                                "Approved plan revision {rev}. Press Enter/c to create tasks in Backlog."
+                            );
+                            self.reload_or_report();
+                        }
+                        Err(err) => {
+                            if let Ok(Some(remote)) = self
+                                .db
+                                .get_plan_draft(&ed.project_id, ed.thread_id.as_deref())
+                                && remote.revision != rev
+                            {
+                                ed.conflict_remote_rev = Some(remote.revision);
+                                ed.conflict_remote_body = Some(remote.body);
+                                ed.view = crate::plan_editor::PlanView::Conflict;
+                                self.status_message =
+                                    "Plan conflict: newer revision exists in DB (R reload · S save as new)"
+                                        .into();
+                            } else {
+                                self.status_message = format!("Error: {err}");
+                            }
+                        }
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char('c') | KeyCode::Char('o') => {
+                    let Some(ed) = self.plan_editor.as_mut() else {
+                        return;
+                    };
+                    let is_created =
+                        ed.opened_revision.is_some() && ed.executed_revision == ed.opened_revision;
+                    if is_created {
+                        let pid = ed.project_id.clone();
+                        let first_task_id = ed.created_task_ids.first().cloned();
+                        self.plan_editor = None;
+                        self.input_mode = InputMode::Normal;
+                        if pid != self.active_project_id {
+                            self.switch_project_context(pid);
+                        }
+                        self.switch_tab(ActiveTab::Board);
+                        if let Some(tid) = first_task_id {
+                            self.select_task_by_id(&tid);
+                        }
+                        self.status_message = "Opened created tasks on Board (Backlog)".into();
+                        return;
+                    }
+                    let Some(rev) = ed.opened_revision else {
+                        return;
+                    };
+                    if ed.approved_revision != Some(rev) || ed.dirty {
+                        self.status_message = "Press [a] to approve the current plan first".into();
+                        return;
+                    }
+                    match self.db.convert_approved_plan(
+                        &ed.project_id,
+                        ed.thread_id.as_deref(),
+                        rev,
+                    ) {
+                        Ok(ids) => {
+                            ed.executed_revision = Some(rev);
+                            ed.created_task_ids = ids.clone();
+                            self.status_message = format!(
+                                "Created {} task(s) in Backlog (no agent started). Press Enter/o to open Board.",
+                                ids.len()
+                            );
+                            self.reload_or_report();
+                        }
+                        Err(err) => {
+                            if let Ok(Some(remote)) = self
+                                .db
+                                .get_plan_draft(&ed.project_id, ed.thread_id.as_deref())
+                                && remote.revision != rev
+                            {
+                                ed.conflict_remote_rev = Some(remote.revision);
+                                ed.conflict_remote_body = Some(remote.body);
+                                ed.view = crate::plan_editor::PlanView::Conflict;
+                                self.status_message =
+                                    "Plan conflict: newer revision exists in DB (R reload · S save as new)"
+                                        .into();
+                            } else {
+                                self.status_message = format!("Error creating tasks: {err}");
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            crate::plan_editor::PlanView::RawMalformed => match key.code {
+                KeyCode::Esc => {
+                    self.plan_editor = None;
+                    self.input_mode = InputMode::Normal;
+                }
+                KeyCode::Char('e') => {
+                    if let Some(ed) = self.plan_editor.as_mut() {
+                        ed.view = crate::plan_editor::PlanView::List;
+                        ed.parse_error = None;
+                        if ed.steps.is_empty() {
+                            ed.add_step();
+                        }
+                    }
+                }
+                KeyCode::Char('r') => {
+                    if let Some(ed) = self.plan_editor.take() {
+                        self.input_mode = InputMode::Normal;
+                        let reformat_req = format!(
+                            "/plan Reformat this draft into a valid JSON task array:\n{}",
+                            ed.raw_body.chars().take(1200).collect::<String>()
+                        );
+                        self.submit_project_chat_message(
+                            ed.project_id,
+                            ed.thread_id,
+                            &reformat_req,
+                            Some(Vec::new()),
+                        );
+                    }
+                }
+                _ => {}
+            },
+            crate::plan_editor::PlanView::Conflict => match key.code {
+                KeyCode::Esc => {
+                    if let Some(ed) = self.plan_editor.as_mut() {
+                        ed.view = crate::plan_editor::PlanView::List;
+                    }
+                }
+                KeyCode::Char('R') | KeyCode::Char('r') => {
+                    self.open_plan_editor();
+                    self.status_message = "Reloaded latest plan revision from DB".into();
+                }
+                KeyCode::Char('S') | KeyCode::Char('s') => {
+                    let saved = self.save_plan_editor_fenced(true);
+                    if saved && let Some(ed) = self.plan_editor.as_mut() {
+                        ed.view = crate::plan_editor::PlanView::List;
+                    }
+                }
+                _ => {}
+            },
+            crate::plan_editor::PlanView::StepDetail => {
+                self.input_mode = InputMode::PlanStepEdit;
+            }
+        }
+    }
+
+    fn open_plan_step_editor(&mut self) {
+        let Some(ed) = self.plan_editor.as_mut() else {
+            return;
+        };
+        if let Some(step) = ed.steps.get(ed.selected).cloned() {
+            ed.step_edit_snapshot =
+                Some((ed.selected, step.clone(), ed.dirty, ed.approved_revision));
+            ed.view = crate::plan_editor::PlanView::StepDetail;
+            ed.editing_field = crate::plan_editor::StepEditField::Title;
+            ed.dep_cursor = 0;
+            self.set_input(step.title);
+            self.input_mode = InputMode::PlanStepEdit;
+        }
+    }
+
+    fn commit_active_plan_step_field(&mut self) {
+        let Some(ed) = self.plan_editor.as_mut() else {
+            return;
+        };
+        if let Some(step) = ed.steps.get_mut(ed.selected) {
+            match ed.editing_field {
+                crate::plan_editor::StepEditField::Title => {
+                    if step.title != self.input_buffer {
+                        step.title = self.input_buffer.clone();
+                        ed.dirty = true;
+                        ed.approved_revision = None;
+                    }
+                }
+                crate::plan_editor::StepEditField::Description => {
+                    if step.description != self.input_buffer {
+                        step.description = self.input_buffer.clone();
+                        ed.dirty = true;
+                        ed.approved_revision = None;
+                    }
+                }
+                crate::plan_editor::StepEditField::WaitFor => {}
+            }
+        }
+    }
+
+    fn handle_plan_step_edit_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                if let Some(ed) = self.plan_editor.as_mut() {
+                    if let Some((idx, prev_step, prev_dirty, prev_approved)) =
+                        ed.step_edit_snapshot.take()
+                        && let Some(slot) = ed.steps.get_mut(idx)
+                    {
+                        *slot = prev_step;
+                        ed.dirty = prev_dirty;
+                        ed.approved_revision = prev_approved;
+                    }
+                    ed.view = crate::plan_editor::PlanView::List;
+                }
+                self.input_mode = InputMode::PlanEditor;
+                self.status_message = "Cancelled step edit".into();
+            }
+            KeyCode::Tab => {
+                self.commit_active_plan_step_field();
+                if let Some(ed) = self.plan_editor.as_mut() {
+                    ed.editing_field = ed.editing_field.next();
+                    let next_text = ed.steps.get(ed.selected).map(|s| match ed.editing_field {
+                        crate::plan_editor::StepEditField::Title => s.title.clone(),
+                        crate::plan_editor::StepEditField::Description => s.description.clone(),
+                        crate::plan_editor::StepEditField::WaitFor => String::new(),
+                    });
+                    if let Some(t) = next_text {
+                        self.set_input(t);
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                self.commit_active_plan_step_field();
+                self.clear_input();
+                if let Some(ed) = self.plan_editor.as_mut() {
+                    ed.step_edit_snapshot = None;
+                    ed.view = crate::plan_editor::PlanView::List;
+                }
+                self.input_mode = InputMode::PlanEditor;
+                self.status_message = "Updated step (press s to save draft or r to review)".into();
+            }
+            _ => {
+                let field = self.plan_editor.as_ref().map(|e| e.editing_field);
+                if field == Some(crate::plan_editor::StepEditField::WaitFor) {
+                    if let Some(ed) = self.plan_editor.as_mut() {
+                        let cands = ed.candidate_prereqs(ed.selected);
+                        match key.code {
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                if ed.dep_cursor + 1 < cands.len() {
+                                    ed.dep_cursor += 1;
+                                }
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                ed.dep_cursor = ed.dep_cursor.saturating_sub(1);
+                            }
+                            KeyCode::Char(' ') => {
+                                if let Some((_, prereq_id, _, _)) = cands.get(ed.dep_cursor) {
+                                    let idx = ed.selected;
+                                    match ed.toggle_wait_for(idx, *prereq_id) {
+                                        Ok(()) => {
+                                            self.status_message = "Updated prerequisite".into();
+                                        }
+                                        Err(err) => {
+                                            self.status_message = format!("Error: {err}");
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    self.edit_input_key(key);
+                }
+            }
+        }
+    }
+
+    fn select_task_by_id(&mut self, task_id: &str) {
+        for (col_idx, status) in [
+            TaskStatus::Backlog,
+            TaskStatus::InProgress,
+            TaskStatus::Review,
+            TaskStatus::Done,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let col_tasks: Vec<&Task> = self.tasks.iter().filter(|t| t.status == *status).collect();
+            if let Some(row_idx) = col_tasks.iter().position(|t| t.id == task_id) {
+                self.selected_col = col_idx;
+                self.selected_row = row_idx;
+                self.refresh_selected_task_output();
+                return;
             }
         }
     }
@@ -7680,25 +8614,178 @@ impl App {
     }
 
     fn handle_memory_tab_key(&mut self, key: KeyEvent) {
+        let count = self.filtered_memory_hubs().len();
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
-                if self.selected_memory_idx + 1 < self.memory_hubs.len() {
+                if self.selected_memory_idx + 1 < count {
                     self.selected_memory_idx += 1;
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.selected_memory_idx = self.selected_memory_idx.saturating_sub(1);
             }
+            KeyCode::Char('/') => {
+                let q = self.memory_filter.clone();
+                self.set_input(q);
+                self.input_mode = InputMode::MemorySearch;
+                self.status_message = "Search memory nodes (Enter apply · Esc clear)".into();
+            }
+            KeyCode::Char('f') => {
+                self.memory_kind_filter = match self.memory_kind_filter {
+                    None => Some(MemoryNodeKind::Lesson),
+                    Some(MemoryNodeKind::Lesson) => Some(MemoryNodeKind::Task),
+                    Some(MemoryNodeKind::Task) => Some(MemoryNodeKind::ErrorSig),
+                    Some(MemoryNodeKind::ErrorSig) => Some(MemoryNodeKind::FailureTag),
+                    Some(_) => None,
+                };
+                self.selected_memory_idx = 0;
+                let label = self.memory_kind_filter.map(|k| k.as_str()).unwrap_or("all");
+                self.status_message = format!("Memory kind filter: {label}");
+            }
+            KeyCode::Char('g') => {
+                if let Some(hub) = self.selected_memory_hub().cloned() {
+                    if let Some(task_id) = hub.node.key.strip_prefix("task:") {
+                        self.switch_tab(ActiveTab::Board);
+                        self.select_task_by_id(task_id);
+                        self.status_message = format!("Jumped to source task `{task_id}`");
+                    } else {
+                        self.status_message =
+                            "Selected memory node has no linked source Task".into();
+                    }
+                }
+            }
+            KeyCode::Char('w') => self.save_selected_memory_to_project_wiki(),
             KeyCode::Enter | KeyCode::Char('o') => {
                 if self.selected_memory_hub().is_some() {
                     self.memory_detail_scroll = 0;
                     self.input_mode = InputMode::ViewMemoryDetail;
                 }
             }
-            KeyCode::Char('a') => self.approve_selected_memory_node(),
-            KeyCode::Char('d') | KeyCode::Delete => self.delete_selected_memory_node(),
+            KeyCode::Char('a') => self.request_confirm_promote_memory(InputMode::Normal),
+            KeyCode::Char('d') | KeyCode::Delete => {
+                self.request_confirm_delete_memory(InputMode::Normal);
+            }
             _ => {}
         }
+    }
+
+    fn save_selected_memory_to_project_wiki(&mut self) {
+        let Some(hub) = self.selected_memory_hub().cloned() else {
+            self.status_message = "No memory node selected".to_string();
+            return;
+        };
+        let root = self.project_root_for(&self.active_project_id);
+        let Ok(canon_root) = fs::canonicalize(&root) else {
+            self.status_message = "Error: project root directory is unavailable".into();
+            return;
+        };
+        let aiboard_dir = canon_root.join(".aiboard");
+        if let Ok(meta) = fs::symlink_metadata(&aiboard_dir)
+            && !meta.file_type().is_dir()
+        {
+            self.status_message = "Error: refused symlink or non-directory .aiboard".into();
+            return;
+        }
+        let wiki_dir = aiboard_dir.join("wiki");
+        if let Ok(meta) = fs::symlink_metadata(&wiki_dir)
+            && !meta.file_type().is_dir()
+        {
+            self.status_message = "Error: refused symlink or non-directory .aiboard/wiki".into();
+            return;
+        }
+        if let Err(err) = fs::create_dir_all(&wiki_dir) {
+            self.status_message = format!("Error creating project wiki dir: {err}");
+            return;
+        }
+        let Ok(canon_wiki) = fs::canonicalize(&wiki_dir) else {
+            self.status_message = "Error: cannot resolve .aiboard/wiki".into();
+            return;
+        };
+        if !canon_wiki.starts_with(&canon_root) {
+            self.status_message = "Error: .aiboard/wiki escapes project root".into();
+            return;
+        }
+        let raw_slug: String = hub
+            .node
+            .key
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .take(40)
+            .collect();
+        let slug = raw_slug.trim_matches('-');
+        let safe_slug = if slug.is_empty() { "note" } else { slug };
+        let short_id: String = hub
+            .node
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .rev()
+            .take(6)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let file_name = if short_id.is_empty() {
+            format!("memory-{safe_slug}.md")
+        } else {
+            format!("memory-{safe_slug}-{short_id}.md")
+        };
+        let file_path = canon_wiki.join(&file_name);
+        if let Ok(meta) = fs::symlink_metadata(&file_path)
+            && meta.file_type().is_symlink()
+        {
+            self.status_message = "Error: refused to overwrite symlink in .aiboard/wiki".into();
+            return;
+        }
+        let prov = self.memory_provenance_label(&hub);
+        let content = format!(
+            "# {}\n\n- Kind: `{}`\n- {}\n\n{}\n",
+            hub.node.key,
+            hub.node.kind.as_str(),
+            prov,
+            hub.node.label
+        );
+        let write_res = tempfile::NamedTempFile::new_in(&canon_wiki).and_then(|mut tmp| {
+            use std::io::Write;
+            tmp.write_all(content.as_bytes())?;
+            tmp.flush()?;
+            tmp.persist(&file_path).map_err(|e| e.error)
+        });
+        match write_res {
+            Ok(_) => {
+                self.status_message = format!(
+                    "Saved project Wiki note `.aiboard/wiki/{file_name}` (harness rules untouched)"
+                );
+            }
+            Err(err) => self.status_message = format!("Error writing project Wiki note: {err}"),
+        }
+    }
+
+    fn request_confirm_delete_memory(&mut self, return_mode: InputMode) {
+        if self.selected_memory_hub().is_none() {
+            self.status_message = "No memory node selected".to_string();
+            return;
+        }
+        self.memory_confirm_return = return_mode;
+        self.input_mode = InputMode::ConfirmDeleteMemory;
+        self.status_message = "Confirm delete memory node (y/Enter confirm · n/Esc cancel)".into();
+    }
+
+    fn request_confirm_promote_memory(&mut self, return_mode: InputMode) {
+        if self.selected_memory_hub().is_none() {
+            self.status_message = "No memory node selected".to_string();
+            return;
+        }
+        self.memory_confirm_return = return_mode;
+        self.input_mode = InputMode::ConfirmPromoteMemory;
+        self.status_message =
+            "Confirm promote memory to harness skill (y/Enter confirm · n/Esc cancel)".into();
     }
 
     fn handle_view_memory_detail_key(&mut self, key: KeyEvent) {
@@ -7720,12 +8807,10 @@ impl App {
             }
             KeyCode::Char('g') => self.memory_detail_scroll = 0,
             KeyCode::Char('a') => {
-                self.input_mode = InputMode::Normal;
-                self.approve_selected_memory_node();
+                self.request_confirm_promote_memory(InputMode::ViewMemoryDetail);
             }
             KeyCode::Char('d') | KeyCode::Delete => {
-                self.input_mode = InputMode::Normal;
-                self.delete_selected_memory_node();
+                self.request_confirm_delete_memory(InputMode::ViewMemoryDetail);
             }
             _ => {}
         }

@@ -95,7 +95,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             frame,
             app,
             " New Task Title ",
-            "Enter to create · Esc to cancel",
+            "Enter quick-create · Tab add Details (brief/attachments) · Esc cancel",
             ACCENT_PRIMARY,
         ),
         InputMode::EditTaskTitle | InputMode::EditTaskDescription => draw_task_editor(frame, app),
@@ -124,7 +124,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             "Confirm or edit directory path · Enter to create · Esc to cancel",
             ACCENT_GREEN,
         ),
-        InputMode::Help => draw_help_modal(frame),
+        InputMode::Help => draw_help_modal(frame, app),
         InputMode::AskUserChoice => draw_ask_user_modal(frame, app),
         InputMode::AskUserOtherInput => draw_text_input_modal(
             frame,
@@ -134,6 +134,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             ACCENT_AMBER,
         ),
         InputMode::ViewMemoryDetail => draw_memory_detail_modal(frame, app),
+        InputMode::MemorySearch => {}
+        InputMode::ConfirmDeleteMemory => draw_confirm_delete_memory_modal(frame, app),
+        InputMode::ConfirmPromoteMemory => draw_confirm_promote_memory_modal(frame, app),
         InputMode::AttachFileInput => draw_text_input_modal(
             frame,
             app,
@@ -181,13 +184,24 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             "Goal title (e.g. 'Fix auth middleware tests') · Enter next · Esc cancel",
             ACCENT_MAGENTA,
         ),
-        InputMode::NewGoalVerifyCmd => draw_text_input_modal(
-            frame,
-            app,
-            " New Goal-Driven RSI — Step 2/2: Verify Command ",
-            "Deterministic verify command (e.g. cargo test --workspace) · Enter launch · Esc back",
-            ACCENT_MAGENTA,
-        ),
+        InputMode::NewGoalVerifyCmd => {
+            let mode_label = if app.new_goal_start_immediately {
+                "Action: [Save & start] (Tab switch to Save only)"
+            } else {
+                "Action: [Save goal] — does not start yet (Tab switch to Save & start)"
+            };
+            let hint = format!(
+                "{mode_label} · Agent: {} · Enter confirm · Esc back",
+                app.chat_agent
+            );
+            draw_text_input_modal(
+                frame,
+                app,
+                " New Goal — Verify Command & Action ",
+                &hint,
+                ACCENT_MAGENTA,
+            );
+        }
         InputMode::EditGoalTitle => draw_text_input_modal(
             frame,
             app,
@@ -245,6 +259,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             }
         }
         InputMode::FilesGrep => draw_files_grep_modal(frame, app),
+        InputMode::PlanEditor | InputMode::PlanStepEdit => {
+            crate::plan_ui::draw_plan_editor_modal(frame, app);
+        }
         InputMode::Normal
         | InputMode::ChatInput
         | InputMode::ChatThreads
@@ -437,6 +454,22 @@ fn draw_board_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         let col_tasks = app.tasks_in_col(idx);
         let is_active_col = app.board_focus == BoardFocus::Board && idx == app.selected_col;
         let (dot, accent) = col_accents[idx];
+        let inner_h_usize = usize::from(cols[idx].height.saturating_sub(2));
+        let visible_cards = (inner_h_usize / 2).max(1);
+        let max_start = col_tasks.len().saturating_sub(visible_cards);
+        let start_row = if is_active_col {
+            app.selected_row
+                .saturating_add(1)
+                .saturating_sub(visible_cards)
+                .min(max_start)
+        } else {
+            0
+        };
+        let visible_slice = col_tasks
+            .get(start_row..)
+            .unwrap_or_default()
+            .get(..visible_cards.min(col_tasks.len().saturating_sub(start_row)))
+            .unwrap_or_default();
 
         let items: Vec<ListItem<'_>> = if col_tasks.is_empty() {
             vec![ListItem::new(Line::from(Span::styled(
@@ -444,10 +477,11 @@ fn draw_board_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 Style::default().fg(TEXT_MUTED),
             )))]
         } else {
-            col_tasks
+            visible_slice
                 .iter()
                 .enumerate()
-                .map(|(row_idx, task)| {
+                .map(|(offset, task)| {
+                    let row_idx = start_row + offset;
                     let is_selected = is_active_col && row_idx == app.selected_row;
                     let row_bg = if is_selected {
                         SURFACE_CARD_ACTIVE
@@ -520,30 +554,46 @@ fn draw_board_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         } else {
             BORDER_MUTED
         };
-        let list = List::new(items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(border_color))
-                .padding(Padding::horizontal(1))
-                .title(Line::from(vec![
-                    Span::styled(format!(" {dot} "), Style::default().fg(accent)),
-                    Span::styled(
-                        status.label(),
-                        Style::default()
-                            .fg(if is_active_col {
-                                TEXT_PRIMARY
-                            } else {
-                                TEXT_SECONDARY
-                            })
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!(" ({}) ", col_tasks.len()),
-                        Style::default().fg(TEXT_MUTED),
-                    ),
-                ])),
-        );
+        let above = start_row;
+        let below = col_tasks
+            .len()
+            .saturating_sub(start_row + visible_slice.len());
+        let mut col_block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border_color))
+            .padding(Padding::horizontal(1))
+            .title(Line::from(vec![
+                Span::styled(format!(" {dot} "), Style::default().fg(accent)),
+                Span::styled(
+                    status.label(),
+                    Style::default()
+                        .fg(if is_active_col {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_SECONDARY
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" ({}) ", col_tasks.len()),
+                    Style::default().fg(TEXT_MUTED),
+                ),
+            ]));
+        if above > 0 || below > 0 {
+            let mut parts = Vec::new();
+            if above > 0 {
+                parts.push(format!("↑{above}"));
+            }
+            if below > 0 {
+                parts.push(format!("↓{below}"));
+            }
+            col_block = col_block.title_bottom(Line::from(Span::styled(
+                format!(" {} ", parts.join(" · ")),
+                Style::default().fg(TEXT_MUTED),
+            )));
+        }
+        let list = List::new(items).block(col_block);
         {
             let mut hit_map = app.ui_hit_map.borrow_mut();
             hit_map.board_columns[idx] = Some(cols[idx]);
@@ -551,8 +601,9 @@ fn draw_board_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
             let inner_y = cols[idx].y.saturating_add(1);
             let inner_w = cols[idx].width.saturating_sub(2);
             let inner_h = cols[idx].height.saturating_sub(2);
-            for row_idx in 0..col_tasks.len() {
-                let card_y = inner_y.saturating_add(u16::try_from(row_idx * 2).unwrap_or(u16::MAX));
+            for offset in 0..visible_slice.len() {
+                let row_idx = start_row + offset;
+                let card_y = inner_y.saturating_add(u16::try_from(offset * 2).unwrap_or(u16::MAX));
                 if card_y >= inner_y.saturating_add(inner_h) {
                     break;
                 }
@@ -1365,18 +1416,29 @@ fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn draw_memory_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let split = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-        .split(area);
+    let filtered = app.filtered_memory_hubs();
+    let wide = area.width >= 88;
+    let (list_area, detail_area) = if wide {
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+            .split(area);
+        (split[0], Some(split[1]))
+    } else {
+        (area, None)
+    };
 
-    let hub_items: Vec<ListItem<'_>> = if app.memory_hubs.is_empty() {
+    let hub_items: Vec<ListItem<'_>> = if filtered.is_empty() {
         vec![ListItem::new(Span::styled(
-            "No graph memory nodes yet. Run tasks or use `/remember` in Chat.",
+            if app.memory_hubs.is_empty() {
+                "No graph memory nodes yet. Run tasks or use `/remember` in Chat."
+            } else {
+                "No memory nodes match the current search/kind filter."
+            },
             Style::default().fg(TEXT_MUTED),
         ))]
     } else {
-        app.memory_hubs
+        filtered
             .iter()
             .enumerate()
             .map(|(idx, hub)| {
@@ -1387,6 +1449,7 @@ fn draw_memory_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     Color::Reset
                 };
                 let preview: String = hub.node.label.chars().take(48).collect();
+                let provenance = app.memory_provenance_label(hub);
                 ListItem::new(vec![
                     Line::from(vec![
                         Span::styled(
@@ -1410,10 +1473,7 @@ fn draw_memory_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
                         ),
                     ]),
                     Line::from(Span::styled(
-                        format!(
-                            "  deg={} · score={:.1} · key={}",
-                            hub.degree, hub.weighted_score, hub.node.key
-                        ),
+                        format!("  {provenance}"),
                         Style::default().fg(TEXT_MUTED).bg(bg),
                     )),
                 ])
@@ -1421,26 +1481,38 @@ fn draw_memory_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .collect()
     };
 
-    let hubs_list = List::new(hub_items).block(theme::panel_block(
+    let kind_label = app.memory_kind_filter.map(|k| k.as_str()).unwrap_or("all");
+    let list_title = if app.input_mode == InputMode::MemorySearch {
+        format!(" Memory · /{}▌ · kind:{kind_label} ", app.input_buffer)
+    } else if !app.memory_filter.is_empty() {
         format!(
-            " Graph Memory Hubs · {} nodes · {} edges ",
-            app.memory_node_count, app.memory_edge_count
-        ),
-        true,
-    ));
-    frame.render_widget(hubs_list, split[0]);
+            " Memory ({}/{}) · /{} · kind:{kind_label} ",
+            filtered.len(),
+            app.memory_hubs.len(),
+            app.memory_filter
+        )
+    } else {
+        format!(
+            " Graph Memory Hubs ({}) · kind:{kind_label} (/ search · f filter) ",
+            filtered.len()
+        )
+    };
+    let hubs_list = List::new(hub_items).block(theme::panel_block(list_title, true));
+    frame.render_widget(hubs_list, list_area);
 
-    let detail_md = app.format_selected_memory_detail();
-    let inner_width = usize::from(split[1].width.saturating_sub(4)).max(24);
-    let rendered = render_markdown(&detail_md, inner_width);
-    let detail_panel =
-        Paragraph::new(rendered)
-            .wrap(Wrap { trim: false })
-            .block(theme::panel_block(
-                " Memory Detail Inspector (Enter/o Full · a Approve & Promote · d Delete) ",
-                false,
-            ));
-    frame.render_widget(detail_panel, split[1]);
+    if let Some(d_area) = detail_area {
+        let detail_md = app.format_selected_memory_detail();
+        let inner_width = usize::from(d_area.width.saturating_sub(4)).max(24);
+        let rendered = render_markdown(&detail_md, inner_width);
+        let detail_panel =
+            Paragraph::new(rendered)
+                .wrap(Wrap { trim: false })
+                .block(theme::panel_block(
+                    " Memory Detail Inspector (Enter · w Wiki · a Promote · d Del) ",
+                    false,
+                ));
+        frame.render_widget(detail_panel, d_area);
+    }
 }
 
 fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -1507,24 +1579,18 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let (mut lines, mut total_visual) = if app.chat_messages.is_empty()
         && !app.is_active_project_chat_running()
     {
-        let mut welcome = vec![
+        let welcome = vec![
             Line::from(Span::styled(
-                "Welcome to Project Control Chat!",
+                "Project Control Chat",
                 Style::default()
                     .fg(ACCENT_CYAN)
                     .add_modifier(Modifier::BOLD),
             )),
-            Line::from(""),
+            Line::from(Span::styled(
+                "Ask normally to plan or create tasks · [o] Toggle Chat/Plan · [p] Open Plan Editor · [?] Full Help",
+                Style::default().fg(TEXT_MUTED),
+            )),
         ];
-        welcome.extend(render_markdown(
-            "- `/task <title>` หรือ `สร้าง task <title>` — สร้างการ์ดงานใหม่\n\
-             - `/goal <title> | <verify_cmd>` · `/goals` — สร้าง/ดู Goal-Driven RSI Mode\n\
-             - `/term <cmd>` · `/subagent <agent> <prompt>` · `/jobs` · `/kill <id>` — รัน Terminal & Sub-Agent พร้อม Live Monitor (`M`)\n\
-             - `/remember <lesson>` หรือ `จำไว้ว่า <lesson>` — บันทึกบทเรียนลง Graph Memory\n\
-             - `/memory query <topic>` · `/memory hubs` · `/project <name>` · `/retro` · `/status` · `/help`\n\
-             - หรือพิมพ์คุยภาษาคนทั่วไปให้ AI ช่วยวางแผน แตก sub-agent หรือสร้าง task/goal อัตโนมัติ",
-            inner_width,
-        ));
         let visual = visual_line_count(&welcome, inner_width);
         (welcome, visual)
     } else {
@@ -1690,10 +1756,11 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         draw_jobs_monitor_panel(frame, app, m_area);
     }
 
+    let mode_badge = if app.chat_plan_mode { "Plan" } else { "Chat" };
     let label = if !typing && !app.chat_draft.is_empty() {
-        " Draft "
+        format!(" Draft · {mode_badge} (o switch · p Plan Editor) ")
     } else {
-        " Message "
+        format!(" Message · {mode_badge} (o switch · p Plan Editor) ")
     };
     let mut input_block = Block::default()
         .borders(Borders::ALL)
@@ -1719,6 +1786,97 @@ fn draw_chat_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let end = (first_input_row + visible_rows).min(input_lines.len());
     let input_box = Paragraph::new(input_lines[first_input_row..end].to_vec()).block(input_block);
     frame.render_widget(input_box, vertical[1]);
+
+    if typing && let Some(active) = app.chat_suggest.as_ref() {
+        draw_chat_suggest_popup(
+            frame,
+            active,
+            app.chat_suggest_selected,
+            vertical[0],
+            vertical[1],
+        );
+    }
+}
+
+fn draw_chat_suggest_popup(
+    frame: &mut Frame<'_>,
+    active: &crate::chat_suggest::ActiveSuggest,
+    selected: usize,
+    transcript_area: Rect,
+    input_area: Rect,
+) {
+    let row_count = u16::try_from(active.items.len()).unwrap_or(8).clamp(1, 8);
+    let height = row_count.saturating_add(2).min(transcript_area.height);
+    if height < 3 {
+        return;
+    }
+    let width = input_area.width.min(76);
+    let y = input_area.y.saturating_sub(height);
+    let popup_area = Rect::new(input_area.x, y, width, height);
+    frame.render_widget(Clear, popup_area);
+
+    let title = match active.kind {
+        crate::chat_suggest::SuggestKind::Command => " Commands (/) · ↑↓ · Tab/Enter ",
+        crate::chat_suggest::SuggestKind::File => " Files (@) · ↑↓ · Tab/Enter to attach ",
+    };
+    let lines: Vec<Line<'static>> = active
+        .items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let is_sel = idx == selected;
+            let bg = if is_sel {
+                SURFACE_CARD_ACTIVE
+            } else {
+                Color::Reset
+            };
+            let prefix = if is_sel { "▸ " } else { "  " };
+            match item.kind {
+                crate::chat_suggest::SuggestKind::Command => Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(ACCENT_CYAN).bg(bg)),
+                    Span::styled(
+                        format!("{:<12} ", item.value),
+                        Style::default()
+                            .fg(if is_sel { ACCENT_CYAN } else { ACCENT_PRIMARY })
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        item.detail.clone(),
+                        Style::default().fg(TEXT_SECONDARY).bg(bg),
+                    ),
+                ]),
+                crate::chat_suggest::SuggestKind::File => Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(ACCENT_CYAN).bg(bg)),
+                    Span::styled("📎 ", Style::default().fg(ACCENT_AMBER).bg(bg)),
+                    Span::styled(
+                        item.value.clone(),
+                        Style::default()
+                            .fg(if is_sel { ACCENT_CYAN } else { TEXT_PRIMARY })
+                            .bg(bg)
+                            .add_modifier(if is_sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                ]),
+            }
+        })
+        .collect();
+    let popup_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT_CYAN))
+        .padding(Padding::horizontal(1))
+        .title(title)
+        .title_style(
+            Style::default()
+                .fg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        );
+    let popup = Paragraph::new(lines).block(popup_block);
+    frame.render_widget(popup, popup_area);
 }
 
 fn wrap_chat_input(
@@ -1944,161 +2102,33 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ])
     };
 
-    let hints: &[(&str, &str)] = match app.active_tab {
-        ActiveTab::Board if app.board_focus == BoardFocus::Sidebar => &[
-            ("↑↓/jk", "Select"),
-            ("Enter", "Open"),
-            ("n", "New project"),
-            ("s/Esc/→", "Board"),
-            ("b", "Hide sidebar"),
-            ("Tab", "Tabs"),
-        ],
-        ActiveTab::Board if app.can_approve_task() => &[
-            ("a", "Approve → Done"),
-            ("e", "Edit"),
-            ("Enter/o", "Output"),
-            ("r", "Run"),
-            ("G", "Goal"),
-            ("?", "Help"),
-        ],
-        ActiveTab::Board => &[
-            ("n", "New"),
-            ("e", "Edit"),
-            ("d", "Del"),
-            ("r", "Run"),
-            ("Enter/o", "Output"),
-            ("G", "Goal"),
-            ("c", "Chat"),
-            ("A/m/S/f", "Agent/Model/Skill/File"),
-            ("s/b", "Sidebar"),
-            ("?", "Help"),
-        ],
-        ActiveTab::Proposals => &[
-            ("n", "New Proposal"),
-            ("R", "Retro"),
-            ("f", "Filter"),
-            ("e", "Eval A/B"),
-            ("a", "Approve"),
-            ("d", "Reject"),
-            ("g", "Golden"),
-            ("u", "Rollback"),
-            ("J/K", "Scroll"),
-        ],
-        ActiveTab::Chat if app.input_mode == InputMode::ChatInput => &[
-            ("Enter", "Send"),
-            ("Shift+Enter/Ctrl+J", "New line"),
-            ("Ctrl+K", "Context"),
-            ("Tab/Esc", "Keep draft"),
-        ],
-        ActiveTab::Chat if app.input_mode == InputMode::ChatThreads => &[
-            ("↑↓/jk", "Select"),
-            ("Enter", "Open"),
-            ("n", "New"),
-            ("e/p/a", "Rename/Pin/Archive"),
-            ("/", "Search"),
-            ("z", "Archived"),
-            ("Esc", "Chat"),
-        ],
-        ActiveTab::Chat => &[
-            ("i/Enter", "Type"),
-            ("s/b", "Sidebar"),
-            ("[/]", "History"),
-            (
-                "v",
-                if app.show_raw_chat {
-                    "Clean view"
-                } else {
-                    "Raw output"
-                },
-            ),
-            ("t", "Timeline"),
-            ("M", "Jobs Monitor"),
-            ("h/l", "Focus"),
-            ("j/k/G", "Scroll"),
-            ("Ctrl+V", "Paste"),
-            ("f", "Attach"),
-            ("A/m", "Agent/Model"),
-            ("x", "Cancel/Kill"),
-            ("?", "Help"),
-        ],
-        ActiveTab::Memory => &[
-            ("j/k", "Select Node"),
-            ("Enter/o", "Full Detail"),
-            ("a", "Approve & Promote"),
-            ("d", "Delete"),
-            ("u", "Rollback"),
-            ("?", "Help"),
-        ],
-        ActiveTab::RsiMetrics => &[
-            ("1-6", "Switch Tab"),
-            ("c", "Chat"),
-            ("R", "Retro"),
-            ("u", "Rollback"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ],
-        ActiveTab::Files if app.input_mode == InputMode::FileEdit => &[
-            ("Ctrl+S", "Save"),
-            ("Ctrl+F", "Find"),
-            ("Ctrl+Z/Y", "Undo/Redo"),
-            ("Tab", "Indent"),
-            ("Esc", "Exit Edit"),
-        ],
-        ActiveTab::Files if app.files_sidebar_focused => &[
-            ("↑↓/jk", "Select"),
-            ("Enter/→", "Open/Expand"),
-            ("/", "Filter"),
-            ("G", "Grep"),
-            ("@/T", "Chat/Task"),
-            ("E", "$EDITOR"),
-        ],
-        ActiveTab::Files => &[
-            ("i", "Edit"),
-            ("Ctrl+F", "Find"),
-            ("G", "Grep"),
-            ("@/T", "Chat/Task"),
-            ("d", "Git Diff"),
-            ("E", "$EDITOR"),
-            ("s/b", "Tree"),
-        ],
-    };
+    let hints = crate::key_registry::footer_hints(app);
 
     let mut hint_spans = vec![Span::raw(" ")];
-    if matches!(
-        app.input_mode,
-        InputMode::Normal | InputMode::ChatInput | InputMode::ChatThreads
-    ) {
-        hint_spans.push(Span::styled(
-            "[Ctrl+P] Palette · ",
-            Style::default().fg(ACCENT_CYAN),
-        ));
-    }
     let count = app.attention_question_count();
-    if count > 0 {
+    let max_hints = if count > 0 {
         hint_spans.push(Span::styled(
             format!("[Ctrl+G] Attention {count} · "),
-            Style::default().fg(ACCENT_AMBER),
+            Style::default()
+                .fg(ACCENT_AMBER)
+                .add_modifier(Modifier::BOLD),
         ));
-    } else if matches!(app.active_tab, ActiveTab::Board | ActiveTab::Chat)
-        && app.input_mode == InputMode::Normal
-    {
-        hint_spans.push(Span::styled(
-            "[!] Attention · ",
-            Style::default().fg(TEXT_MUTED),
-        ));
-    }
-    for (idx, (key, desc)) in hints.iter().enumerate() {
+        3
+    } else {
+        4
+    };
+    for (idx, hint) in hints.iter().take(max_hints).enumerate() {
         if idx > 0 {
             hint_spans.push(Span::styled(" · ", Style::default().fg(TEXT_MUTED)));
         }
         hint_spans.push(Span::styled(
-            format!("[{key}]"),
+            format!("[{}]", hint.key),
             Style::default()
                 .fg(ACCENT_CYAN)
                 .add_modifier(Modifier::BOLD),
         ));
         hint_spans.push(Span::styled(
-            format!(" {desc}"),
+            format!(" {}", hint.label),
             Style::default().fg(TEXT_MUTED),
         ));
     }
@@ -2241,7 +2271,7 @@ fn draw_confirm_delete_goal_modal(frame: &mut Frame<'_>, app: &App) {
 }
 
 fn draw_confirm_delete_modal(frame: &mut Frame<'_>, app: &App) {
-    let area = centered_rect(56, 22, frame.area());
+    let area = crate::key_registry::content_modal_rect(frame.area(), 4, 58);
     frame.render_widget(Clear, area);
     let title = app
         .selected_task()
@@ -2260,8 +2290,84 @@ fn draw_confirm_delete_modal(frame: &mut Frame<'_>, app: &App) {
             Style::default().fg(TEXT_MUTED),
         )),
     ];
-    let modal =
-        Paragraph::new(content).block(theme::modal_block(" Confirm Delete Task ", ACCENT_RED));
+    let modal = Paragraph::new(content)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" Confirm Delete Task ", ACCENT_RED));
+    frame.render_widget(modal, area);
+}
+
+fn draw_confirm_delete_memory_modal(frame: &mut Frame<'_>, app: &App) {
+    let area = crate::key_registry::content_modal_rect(frame.area(), 5, 62);
+    frame.render_widget(Clear, area);
+    let (key, label) = app
+        .selected_memory_hub()
+        .map(|h| (h.node.key.as_str(), h.node.label.as_str()))
+        .unwrap_or(("(none)", ""));
+    let content = vec![
+        Line::from(Span::styled(
+            format!("Delete memory `{key}`?"),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            label.chars().take(56).collect::<String>(),
+            Style::default().fg(TEXT_SECONDARY),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "[y / Enter] Delete   [n / Esc] Cancel",
+            Style::default().fg(ACCENT_RED).add_modifier(Modifier::BOLD),
+        )),
+    ];
+    let modal = Paragraph::new(content)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" Confirm Delete Memory ", BORDER_DANGER));
+    frame.render_widget(modal, area);
+}
+
+fn draw_confirm_promote_memory_modal(frame: &mut Frame<'_>, app: &App) {
+    let area = crate::key_registry::content_modal_rect(frame.area(), 8, 70);
+    frame.render_widget(Clear, area);
+    let (key, kind, label) = app
+        .selected_memory_hub()
+        .map(|h| {
+            (
+                h.node.key.as_str(),
+                h.node.kind.as_str(),
+                h.node.label.as_str(),
+            )
+        })
+        .unwrap_or(("(none)", "lesson", ""));
+    let content = vec![
+        Line::from(Span::styled(
+            format!("Promote memory `{key}` to harness skill?"),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "Scope: .aiboard/harness/skills/memory-lessons.md (creates & promotes RSI proposal)",
+            Style::default().fg(ACCENT_AMBER),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "+ - [{kind}] {}",
+                label.chars().take(60).collect::<String>()
+            ),
+            Style::default().fg(ACCENT_GREEN),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "[y / Enter] Promote   [n / Esc] Cancel (no file changes)",
+            Style::default()
+                .fg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+    let modal = Paragraph::new(content)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" Confirm Promote Memory ", ACCENT_AMBER));
     frame.render_widget(modal, area);
 }
 
@@ -2526,7 +2632,12 @@ fn draw_chat_threads(frame: &mut Frame<'_>, app: &App, area: Rect) {
             } else {
                 ""
             };
-            Line::styled(format!("{marker} {tag}{running}{title}"), style)
+            let plan_badge = app
+                .thread_plan_badges
+                .get(&thread.map(|t| t.id.clone()))
+                .map(|b| format!(" [{b}]"))
+                .unwrap_or_default();
+            Line::styled(format!("{marker} {tag}{running}{title}{plan_badge}"), style)
         })
         .collect();
     frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -3286,75 +3397,42 @@ fn draw_context_inspector(frame: &mut Frame<'_>, app: &App) {
     }
 }
 
-fn draw_help_modal(frame: &mut Frame<'_>) {
-    let area = centered_rect(64, 62, frame.area());
+fn draw_help_modal(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(76, 78, frame.area());
     frame.render_widget(Clear, area);
 
-    let rows = [
-        ("Ctrl+P", "Search commands, projects, tasks, and threads"),
-        ("Ctrl+U", "Open limits for the selected provider"),
-        ("Ctrl+K / t", "Inspect next request / Activity timeline"),
-        ("Ctrl+R / W", "Multi-agent review / Wiki from Done"),
-        ("/plan /routing", "Plan tasks / Set provider order in Chat"),
-        (
-            "1 / 2 / 3 / 4 / Tab",
-            "Switch Tabs (Board / Metrics / Proposals / Memory)",
-        ),
-        ("h / j / k / l", "Navigate Kanban columns & cards"),
-        ("a / e", "Board: Approve Review → Done / Edit task"),
-        ("[ / ]", "Move selected task left / right across columns"),
-        ("n / d", "Create new task / Delete selected task"),
-        (
-            "G / p / V",
-            "Goal-Driven RSI: New Goal / Pause / Review & Sign-Off",
-        ),
-        (
-            "A / m / S / f / Ctrl+V",
-            "Agent / Model / Skill / Attach File / Paste Image or File",
-        ),
-        ("r / x / Ctrl+C", "Run Agent CLI / Cancel active run"),
-        ("Enter / o", "Read task output in Board"),
-        (
-            "Tab / Shift+Tab",
-            "Next / Previous tab (also works from sidebars)",
-        ),
-        (
-            "s / b",
-            "Focus Sidebar (Board & Chat) / Collapse or restore Sidebar",
-        ),
-        ("P / T", "New Project / Focus Chat Threads shortcut"),
-        ("R", "Run RSI Retrospective Engine (detect >= 2 failures)"),
-        (
-            "e / a / d",
-            "Proposals: Run Shadow A/B Eval / Approve / Reject",
-        ),
-        ("u", "One-key Harness Rollback to previous git version"),
-        ("! / Ctrl+G", "Open questions and pending approvals"),
-        ("Q / Ctrl+D", "Queue or unqueue task / Edit prerequisites"),
-        ("? / q", "Toggle Help / Quit"),
-    ];
-
-    let lines: Vec<Line<'_>> = rows
-        .into_iter()
-        .map(|(k, desc)| {
-            Line::from(vec![
+    let sections = crate::key_registry::help_sections(app);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (idx, section) in sections.into_iter().enumerate() {
+        if idx > 0 {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            section.title,
+            Style::default()
+                .fg(ACCENT_AMBER)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for item in section.items {
+            lines.push(Line::from(vec![
                 Span::styled(
-                    format!("{k:<22}"),
+                    format!("  {:<22}", item.key),
                     Style::default()
                         .fg(ACCENT_CYAN)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(desc, Style::default().fg(TEXT_PRIMARY)),
-            ])
-        })
-        .collect();
+                Span::styled(item.label, Style::default().fg(TEXT_PRIMARY)),
+            ]));
+        }
+    }
 
     let help = Paragraph::new(lines)
+        .scroll((app.help_scroll, 0))
         .wrap(Wrap { trim: false })
-        .block(theme::modal_block(
-            " Keyboard Shortcuts (Esc or ? to close) ",
-            ACCENT_PRIMARY,
-        ));
+        .block(
+            theme::modal_block(" Help & Keyboard Shortcuts ", ACCENT_PRIMARY)
+                .title_bottom(" ↑↓/jk Scroll · PgUp/Dn Page · g Top · Esc/? Close "),
+        );
     frame.render_widget(help, area);
 }
 
@@ -4923,5 +5001,306 @@ mod tests {
         assert_eq!(app.input_mode, InputMode::Normal);
         assert_eq!(app.tasks.len(), 1);
         assert_eq!(app.tasks[0].attachments, vec!["src/other.rs".to_string()]);
+    }
+
+    #[test]
+    fn s39_footer_hints_help_scroll_thai_input_and_memory_confirm() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        db.upsert_memory_node(
+            aiboard_core::DEFAULT_PROJECT_ID,
+            aiboard_core::MemoryNodeKind::Lesson,
+            "lesson:retry-policy",
+            "Always backoff before retrying payments",
+            1.0,
+        )
+        .expect("memory node");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+
+        // 80x24 and 120x40 render cleanly with primary hints visible
+        let small = render_to_string(&app, 80, 24);
+        let wide = render_to_string(&app, 120, 40);
+        assert!(small.contains("[n] New") && small.contains("[?] More"));
+        assert!(wide.contains("[n] New") && wide.contains("[?] More"));
+
+        // Scrollable Help (`?`) -> j scrolls -> Esc returns to Normal
+        app.handle_key(KeyEvent::from(KeyCode::Char('?')));
+        assert_eq!(app.input_mode, InputMode::Help);
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(app.help_scroll, 1);
+        let help_view = render_to_string(&app, 80, 24);
+        assert!(help_view.contains("Help & Keyboard Shortcuts"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.input_mode, InputMode::Normal);
+
+        // Thai typing & multi-line paste in ChatInput do not trigger shortcuts
+        app.handle_key(KeyEvent::from(KeyCode::Char('5')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::ChatInput);
+        for ch in "ทดสอบภาษาไทย qdas".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_paste("\nบรรทัดสอง");
+        assert!(!app.should_quit);
+        assert_eq!(app.input_buffer, "ทดสอบภาษาไทย qdas\nบรรทัดสอง");
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.input_mode, InputMode::Normal);
+
+        // S45 safety pulled into S39: single `d` or `a` in Memory opens confirmation modal;
+        // Esc cancels with zero deletion and zero file writes.
+        app.handle_key(KeyEvent::from(KeyCode::Char('4')));
+        assert_eq!(app.active_tab, ActiveTab::Memory);
+        assert_eq!(app.memory_hubs.len(), 1);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('a')));
+        assert_eq!(app.input_mode, InputMode::ConfirmPromoteMemory);
+        let promote_modal = render_to_string(&app, 80, 24);
+        assert!(promote_modal.contains("lesson:retry-policy"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(
+            !tmp.path()
+                .join(".aiboard/harness/skills/memory-lessons.md")
+                .exists()
+        );
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert_eq!(app.input_mode, InputMode::ConfirmDeleteMemory);
+        let del_modal = render_to_string(&app, 80, 24);
+        assert!(del_modal.contains("lesson:retry-policy"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.memory_hubs.len(), 1);
+
+        // Confirm delete with `y` actually deletes
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('y')));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(app.memory_hubs.is_empty());
+    }
+
+    #[test]
+    fn s40_s41_s42_visual_plan_editor_review_fencing_and_provider_choice() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        app.handle_key(KeyEvent::from(KeyCode::Char('5')));
+        assert_eq!(app.active_tab, ActiveTab::Chat);
+
+        // S40: Toggle Plan mode, preserve draft across opening/closing Plan Editor
+        app.handle_key(KeyEvent::from(KeyCode::Char('o')));
+        assert!(app.chat_plan_mode);
+        app.chat_draft = "keep draft".into();
+        app.chat_draft_cursor = 10;
+        app.chat_attachments = vec!["src/main.rs".into()];
+
+        // Open visual Plan Editor with `p`
+        app.handle_key(KeyEvent::from(KeyCode::Char('p')));
+        assert_eq!(app.input_mode, InputMode::PlanEditor);
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.chat_draft, "keep draft");
+        assert_eq!(app.chat_attachments, vec!["src/main.rs".to_string()]);
+
+        // S40: Non-Codex provider in Plan mode prompts user instead of silently switching
+        app.chat_agent = "claude".into();
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_paste("Add payment retry");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::AskUserChoice);
+        assert_eq!(app.chat_agent, "claude"); // never silently switched!
+        let choice_view = render_to_string(&app, 100, 30);
+        assert!(choice_view.contains("Continue with claude (warning: no CLI read-only sandbox)"));
+        assert!(choice_view.contains("Plan / "));
+        assert!(!choice_view.contains("Terminal confirmation"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+
+        // S41 + S42: Open Plan Editor, add 3 steps, set step 3 to wait for 1 & 2, swap 1 & 2,
+        // save -> review -> approve -> create 3 tasks in Backlog -> open Board
+        app.handle_key(KeyEvent::from(KeyCode::Char('p')));
+        assert_eq!(app.input_mode, InputMode::PlanEditor);
+        for title in [
+            "Add retry policy",
+            "Show retry status",
+            "Test failed payments",
+        ] {
+            app.handle_key(KeyEvent::from(KeyCode::Char('a')));
+            assert_eq!(app.input_mode, InputMode::PlanStepEdit);
+            app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+            app.handle_key(KeyEvent::from(KeyCode::Backspace));
+            app.handle_paste(title);
+            app.handle_key(KeyEvent::from(KeyCode::Enter));
+        }
+        // Edit step 3 ("Test failed payments"): Tab -> Desc, Tab -> WaitFor, toggle both 1 & 2
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        app.handle_key(KeyEvent::from(KeyCode::Down));
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+
+        // Render Plan Editor at 80x24 and 120x40
+        let plan_small = render_to_string(&app, 80, 24);
+        let plan_wide = render_to_string(&app, 120, 40);
+        assert!(plan_small.contains("Test failed payments"));
+        assert!(plan_wide.contains("After 1, 2"));
+
+        // Review (`r`) -> auto-saves rev 1 -> Approve (`a`) -> Create (`Enter`) -> Open Board (`Enter`)
+        app.handle_key(KeyEvent::from(KeyCode::Char('r')));
+        let review_view = render_to_string(&app, 100, 30);
+        assert!(review_view.contains("No agent will run yet"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('a')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.tasks.len(), 3);
+        assert!(app.tasks.iter().all(|t| t.status == TaskStatus::Backlog));
+
+        // Open tasks on Board
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.active_tab, ActiveTab::Board);
+        assert_eq!(app.input_mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn s43_s44_s45_task_details_goal_save_without_start_and_memory_search_wiki() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        db.upsert_memory_node(
+            aiboard_core::DEFAULT_PROJECT_ID,
+            aiboard_core::MemoryNodeKind::Lesson,
+            "lesson:payment-idempotency",
+            "Use idempotency keys on payment retries",
+            1.0,
+        )
+        .expect("lesson");
+        db.upsert_memory_node(
+            aiboard_core::DEFAULT_PROJECT_ID,
+            aiboard_core::MemoryNodeKind::ErrorSig,
+            "error:timeout",
+            "Upstream gateway timeout",
+            1.0,
+        )
+        .expect("error");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+
+        // S43: New Task -> Tab opens Details panel -> Enter creates with description
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')));
+        app.handle_paste("Retry worker");
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        assert_eq!(app.input_mode, InputMode::EditTaskDescription);
+        app.handle_paste("Handle transient 502s with exponential backoff");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.tasks.len(), 1);
+        assert_eq!(
+            app.tasks[0].description,
+            "Handle transient 502s with exponential backoff"
+        );
+
+        // S44: New Goal -> Save goal (default) saves WITHOUT starting any background process
+        app.handle_key(KeyEvent::from(KeyCode::Char('G')));
+        app.handle_paste("Harden checkout retries");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::NewGoalVerifyCmd);
+        assert!(!app.new_goal_start_immediately);
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.goals.len(), 1);
+        assert!(!app.is_goal_running());
+
+        // S45: Memory search (/), kind filter (f), provenance label, and separate Project Wiki note (w)
+        app.handle_key(KeyEvent::from(KeyCode::Char('4')));
+        assert_eq!(app.active_tab, ActiveTab::Memory);
+        let mem_small = render_to_string(&app, 80, 24);
+        assert!(mem_small.contains("Legacy node (no provenance)"));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        assert_eq!(app.input_mode, InputMode::MemorySearch);
+        app.handle_paste("idempotency");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.filtered_memory_hubs().len(), 1);
+
+        // Write project Wiki note (`w`) does NOT touch .aiboard/harness/
+        app.handle_key(KeyEvent::from(KeyCode::Char('w')));
+        let wiki_entries: Vec<_> = std::fs::read_dir(tmp.path().join(".aiboard/wiki"))
+            .expect("wiki dir")
+            .flatten()
+            .collect();
+        assert_eq!(wiki_entries.len(), 1);
+        assert!(
+            wiki_entries[0]
+                .file_name()
+                .to_string_lossy()
+                .starts_with("memory-lesson-payment-idempotency-")
+        );
+        assert!(
+            !tmp.path()
+                .join(".aiboard/harness/skills/memory-lessons.md")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn board_column_scrolls_to_keep_selected_card_visible() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        for i in 1..=15 {
+            let task = Task::new(format!("Card #{i:02}"), "", "agy", "implementer");
+            db.insert_task(&task).expect("insert");
+        }
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+
+        // At 80x24, top cards are visible and overflow indicator shows ↓
+        let top = render_to_string(&app, 80, 24);
+        assert!(top.contains("Card #01"));
+        assert!(!top.contains("Card #15"));
+        assert!(top.contains("↓"));
+
+        // Move down to the 15th card — column scrolls down so Card #15 is visible and ↑ shows
+        for _ in 0..14 {
+            app.handle_key(KeyEvent::from(KeyCode::Down));
+        }
+        assert_eq!(app.selected_row, 14);
+        let bottom = render_to_string(&app, 80, 24);
+        assert!(bottom.contains("Card #15"));
+        assert!(bottom.contains("↑"));
+    }
+
+    #[test]
+    fn chat_composer_suggests_slash_commands_and_at_files() {
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join("src")).expect("mkdir");
+        std::fs::write(tmp.path().join("src/main.rs"), "fn main() {}\n").expect("write main");
+        std::fs::write(tmp.path().join("src/auth.rs"), "pub fn login() {}\n").expect("write auth");
+
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        app.handle_key(KeyEvent::from(KeyCode::Char('5')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::ChatInput);
+
+        // Type `/pl` -> command suggestion popup shows `/plan`, Tab completes `/plan `
+        for ch in "/pl".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(app.chat_suggest.is_some());
+        let cmd_screen = render_to_string(&app, 100, 30);
+        assert!(cmd_screen.contains("Commands (/)"));
+        assert!(cmd_screen.contains("/plan"));
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        assert_eq!(app.input_buffer, "/plan ");
+        assert!(app.chat_suggest.is_none());
+
+        // Type `@au` -> file suggestion popup shows `src/auth.rs`, Tab inserts `@src/auth.rs ` & attaches it
+        for ch in "@au".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(app.chat_suggest.is_some());
+        let file_screen = render_to_string(&app, 100, 30);
+        assert!(file_screen.contains("Files (@)"));
+        assert!(file_screen.contains("src/auth.rs"));
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        assert_eq!(app.input_buffer, "/plan @src/auth.rs ");
+        assert!(app.chat_attachments.contains(&"src/auth.rs".to_string()));
     }
 }

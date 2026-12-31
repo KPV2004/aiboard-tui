@@ -1,13 +1,17 @@
 mod app;
 mod chat;
+mod chat_suggest;
 mod clipboard;
 mod code_editor;
 mod diff_view;
 mod file_tree;
 mod goal_ui;
 mod jobs;
+mod key_registry;
 mod markdown;
+mod plan_editor;
 mod plan_mode;
+mod plan_ui;
 mod routing;
 mod task_queue;
 mod task_review;
