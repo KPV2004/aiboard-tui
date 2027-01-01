@@ -100,6 +100,12 @@ pub fn render_markdown(input: &str, max_width: usize) -> Vec<Line<'static>> {
             continue;
         }
 
+        if let Some(activity_line) = render_activity_line(trimmed) {
+            out.push(activity_line);
+            idx += 1;
+            continue;
+        }
+
         if let Some(rest) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -609,6 +615,43 @@ fn char_display_width(ch: char) -> usize {
 
 fn display_width(s: &str) -> usize {
     s.chars().map(char_display_width).sum()
+}
+
+fn render_activity_line(trimmed: &str) -> Option<Line<'static>> {
+    let rest = trimmed.strip_prefix("[activity +")?;
+    let (secs, body) = rest.split_once("s] ")?;
+    if secs.parse::<u64>().is_err() {
+        return None;
+    }
+    let (kind, detail) = match body.split_once(" · ") {
+        Some((k, d)) => (k, Some(d)),
+        None => (body, None),
+    };
+    let (icon, color) = match kind {
+        "Run" => ("⚡", Color::Yellow),
+        "Done" => ("✓", Color::Green),
+        "Failed" => ("✖", Color::Red),
+        "Write" | "Edit" => ("✎", Color::Green),
+        "Read" => ("▸", Color::Cyan),
+        "Search" => ("⌕", Color::Magenta),
+        "Agent" => ("◈", Color::Blue),
+        _ => return None,
+    };
+    let mut spans = vec![
+        Span::styled(format!("[+{secs}s] "), Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{icon} {kind}"),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(d) = detail {
+        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            d.to_string(),
+            Style::default().fg(Color::White),
+        ));
+    }
+    Some(Line::from(spans))
 }
 
 fn strip_inline_markers(s: &str) -> String {

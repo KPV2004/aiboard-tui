@@ -146,6 +146,12 @@ pub enum InputMode {
     EditTaskDescription,
     ConfirmDeleteTask,
     EditTaskDependencies,
+    SubtasksManager,
+    NewSubtaskTitle,
+    NewSubtaskDescription,
+    EditSubtaskTitle,
+    EditSubtaskDescription,
+    ConfirmDeleteSubtask,
     SelectModel,
     CustomModelInput,
     SelectSkill,
@@ -668,6 +674,8 @@ pub struct App {
     pub chat_max_scroll: std::cell::Cell<u16>,
     pub chat_transcript_cache: RefCell<crate::markdown::ChatTranscriptCache>,
     pub ui_hit_map: RefCell<UiHitMap>,
+    pub mouse_selection: Option<((u16, u16), (u16, u16))>,
+    pub selected_screen_text: RefCell<String>,
     pub chat_draft: String,
     pub chat_draft_cursor: usize,
     pub chat_suggest: Option<crate::chat_suggest::ActiveSuggest>,
@@ -704,6 +712,10 @@ pub struct App {
     pub tick_count: u64,
     pub running_task_id: Option<String>,
     pub running_started: Option<Instant>,
+    pub subtask_parent_id: Option<String>,
+    pub subtask_selected: usize,
+    pub pending_subtask_title: String,
+    pub active_subtask_pipeline: Option<crate::subtask_pipeline::ActiveSubtaskPipeline>,
     task_last_output: Option<Instant>,
     interrupted_task_output: Option<(String, String)>,
     pub chat_started: Option<Instant>,
@@ -873,6 +885,8 @@ impl App {
             chat_max_scroll: std::cell::Cell::new(0),
             chat_transcript_cache: RefCell::default(),
             ui_hit_map: RefCell::default(),
+            mouse_selection: None,
+            selected_screen_text: RefCell::new(String::new()),
             chat_draft: String::new(),
             chat_draft_cursor: 0,
             chat_suggest: None,
@@ -909,6 +923,10 @@ impl App {
             tick_count: 0,
             running_task_id: None,
             running_started: None,
+            subtask_parent_id: None,
+            subtask_selected: 0,
+            pending_subtask_title: String::new(),
+            active_subtask_pipeline: None,
             task_last_output: None,
             interrupted_task_output: None,
             chat_started: None,
@@ -1725,7 +1743,36 @@ impl App {
             .get(col)
             .copied()
             .unwrap_or(TaskStatus::Backlog);
-        self.tasks.iter().filter(move |t| t.status == status)
+        self.tasks
+            .iter()
+            .filter(move |t| t.status == status && t.parent_task_id.is_none())
+    }
+
+    pub fn subtasks_for(&self, parent_id: &str) -> Vec<&Task> {
+        let mut subs: Vec<&Task> = self
+            .tasks
+            .iter()
+            .filter(|t| t.parent_task_id.as_deref() == Some(parent_id))
+            .collect();
+        subs.sort_by(|a, b| {
+            a.subtask_order
+                .cmp(&b.subtask_order)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+        });
+        subs
+    }
+
+    pub fn subtask_counts(&self, parent_id: &str) -> (usize, usize) {
+        let subs = self.subtasks_for(parent_id);
+        let done = subs.iter().filter(|t| t.status == TaskStatus::Done).count();
+        (done, subs.len())
+    }
+
+    pub fn selected_subtask(&self) -> Option<&Task> {
+        let parent_id = self.subtask_parent_id.as_deref()?;
+        self.subtasks_for(parent_id)
+            .get(self.subtask_selected)
+            .copied()
     }
 
     pub fn selected_task(&self) -> Option<&Task> {
@@ -2182,6 +2229,10 @@ impl App {
                         &recorded_sig,
                     );
                 }
+                if self.active_subtask_pipeline.is_some() {
+                    self.advance_subtask_pipeline(&task_id, &run, out.status, &cleaned_out);
+                    return;
+                }
                 if self.input_mode == InputMode::ViewLiveOutput
                     && self.output_view_task_id.as_deref() == Some(task_id.as_str())
                 {
@@ -2504,8 +2555,33 @@ impl App {
 
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
         use crossterm::event::{MouseButton, MouseEventKind};
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-            return self.handle_mouse_left_click(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.mouse_selection = Some(((mouse.column, mouse.row), (mouse.column, mouse.row)));
+                self.selected_screen_text.borrow_mut().clear();
+                return self.handle_mouse_left_click(mouse.column, mouse.row);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((anchor, _)) = self.mouse_selection {
+                    self.mouse_selection = Some((anchor, (mouse.column, mouse.row)));
+                    return true;
+                }
+                return false;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some((start, end)) = self.mouse_selection.take() {
+                    if start != end {
+                        let text = self.selected_screen_text.borrow().clone();
+                        if !text.trim().is_empty() {
+                            self.yank_to_clipboard("selection", &text);
+                        }
+                    }
+                    self.selected_screen_text.borrow_mut().clear();
+                    return true;
+                }
+                return false;
+            }
+            _ => {}
         }
 
         let step: u16 = 3;
@@ -3136,6 +3212,30 @@ impl App {
                 self.handle_files_grep_key(key);
                 return;
             }
+            InputMode::SubtasksManager => {
+                self.handle_subtasks_manager_key(key);
+                return;
+            }
+            InputMode::NewSubtaskTitle => {
+                self.handle_new_subtask_title_key(key);
+                return;
+            }
+            InputMode::NewSubtaskDescription => {
+                self.handle_new_subtask_description_key(key);
+                return;
+            }
+            InputMode::EditSubtaskTitle => {
+                self.handle_edit_subtask_title_key(key);
+                return;
+            }
+            InputMode::EditSubtaskDescription => {
+                self.handle_edit_subtask_description_key(key);
+                return;
+            }
+            InputMode::ConfirmDeleteSubtask => {
+                self.handle_confirm_delete_subtask_key(key);
+                return;
+            }
             InputMode::PlanEditor => {
                 self.handle_plan_editor_key(key);
                 return;
@@ -3510,6 +3610,7 @@ impl App {
             KeyCode::Char('v') if key.modifiers.is_empty() => {
                 self.show_raw_output = !self.show_raw_output;
             }
+            KeyCode::Char('y') if key.modifiers.is_empty() => self.yank_task_output(),
             KeyCode::Char('x')
                 if key.modifiers.is_empty() && self.input_mode == InputMode::ViewLiveOutput =>
             {
@@ -3581,6 +3682,10 @@ impl App {
         }
         let max_scroll = self.task_review_lines.len().saturating_sub(1);
         match key.code {
+            KeyCode::Char('y') => {
+                let diff = self.task_review_diff.clone();
+                self.yank_to_clipboard("Task diff", &diff);
+            }
             KeyCode::Esc | KeyCode::Char('D') => self.input_mode = InputMode::ViewOutput,
             KeyCode::Char('a') => self.approve_selected_task(),
             KeyCode::Char('r') if self.can_approve_task() => {
@@ -3818,6 +3923,8 @@ impl App {
             }
             KeyCode::Char('a') if key.modifiers.is_empty() => self.approve_selected_task(),
             KeyCode::Char('e') if key.modifiers.is_empty() => self.open_task_editor(),
+            KeyCode::Char('y') if key.modifiers.is_empty() => self.yank_task_output(),
+            KeyCode::Char('T') => self.open_subtasks_manager(),
             KeyCode::Char('r') => self.spawn_selected_task(),
             KeyCode::Char('A') => self.cycle_selected_task_agent(),
             KeyCode::Char('m') => self.open_model_picker(false),
@@ -5365,6 +5472,9 @@ impl App {
             KeyCode::Char('l') if key.modifiers.is_empty() => {
                 self.open_goal_list();
             }
+            KeyCode::Char('y') if key.modifiers.is_empty() => {
+                self.yank_goal_output(&pinned);
+            }
             KeyCode::Char('n') => {
                 self.pinned_goal_decision = None;
                 self.goal_show_code_diff = false;
@@ -5867,7 +5977,594 @@ impl App {
             self.status_message = "No task selected".to_string();
             return;
         };
+        if !self.subtasks_for(&task.id).is_empty() {
+            self.start_subtask_pipeline(task.id);
+            return;
+        }
         self.resume_task_run_or_queue(task, "User requested a run from the Board");
+    }
+
+    pub fn open_subtasks_manager(&mut self) {
+        let Some(task) = self.selected_task().cloned() else {
+            self.status_message = "Select a task on Board first".to_string();
+            return;
+        };
+        self.subtask_parent_id = Some(task.id);
+        self.subtask_selected = 0;
+        self.input_mode = InputMode::SubtasksManager;
+        self.status_message = format!("Sub-tasks for `{}`", task.title);
+    }
+
+    fn handle_subtasks_manager_key(&mut self, key: KeyEvent) {
+        let Some(parent_id) = self.subtask_parent_id.clone() else {
+            self.input_mode = InputMode::Normal;
+            return;
+        };
+        let count = self.subtasks_for(&parent_id).len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.input_mode = InputMode::Normal;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if count > 0 {
+                    self.subtask_selected = (self.subtask_selected + 1).min(count - 1);
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.subtask_selected = self.subtask_selected.saturating_sub(1);
+            }
+            KeyCode::Char('K') => {
+                if let Some(sub_id) = self.selected_subtask().map(|t| t.id.clone())
+                    && self
+                        .db
+                        .reorder_subtask(&parent_id, &sub_id, true)
+                        .unwrap_or(false)
+                {
+                    self.subtask_selected = self.subtask_selected.saturating_sub(1);
+                    self.reload_or_report();
+                }
+            }
+            KeyCode::Char('J') => {
+                if let Some(sub_id) = self.selected_subtask().map(|t| t.id.clone())
+                    && self
+                        .db
+                        .reorder_subtask(&parent_id, &sub_id, false)
+                        .unwrap_or(false)
+                {
+                    self.subtask_selected =
+                        (self.subtask_selected + 1).min(count.saturating_sub(1));
+                    self.reload_or_report();
+                }
+            }
+            KeyCode::Char('a') | KeyCode::Char('n') => {
+                self.clear_input();
+                self.pending_subtask_title.clear();
+                self.input_mode = InputMode::NewSubtaskTitle;
+                self.status_message = "New sub-task — enter title".to_string();
+            }
+            KeyCode::Char('e') => {
+                if let Some(sub) = self.selected_subtask().cloned() {
+                    self.set_input(sub.title);
+                    self.pending_subtask_title = sub.id;
+                    self.input_mode = InputMode::EditSubtaskTitle;
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if self.selected_subtask().is_some() {
+                    self.input_mode = InputMode::ConfirmDeleteSubtask;
+                }
+            }
+            KeyCode::Char('A') => {
+                if let Some(sub) = self.selected_subtask().cloned() {
+                    let next = next_agent(&sub.assigned_agent);
+                    if let Err(err) = self.db.update_task_agent_model(&sub.id, next, "") {
+                        self.status_message = format!("Error updating sub-task agent: {err}");
+                    } else {
+                        self.status_message = format!("Sub-task `{}` agent → `{next}`", sub.title);
+                        self.reload_or_report();
+                    }
+                }
+            }
+            KeyCode::Char('r') => {
+                self.input_mode = InputMode::Normal;
+                self.start_subtask_pipeline(parent_id);
+            }
+            KeyCode::Enter => {
+                if let Some(sub) = self.selected_subtask().cloned() {
+                    self.output_view_task_id = Some(sub.id.clone());
+                    self.output_view_task_title = sub.title;
+                    self.output_view_run = self.db.latest_run_for_task(&sub.id).ok().flatten();
+                    self.output_view_is_latest = true;
+                    self.output_follow_tail = true;
+                    self.refresh_selected_task_output();
+                    self.input_mode = if self.running_task_id.as_deref() == Some(sub.id.as_str()) {
+                        InputMode::ViewLiveOutput
+                    } else {
+                        InputMode::ViewOutput
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_new_subtask_title_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.input_mode = InputMode::SubtasksManager;
+            }
+            KeyCode::Enter => {
+                let title = self.input_buffer.trim().to_string();
+                if title.is_empty() {
+                    self.status_message = "Sub-task title cannot be empty".to_string();
+                    return;
+                }
+                self.pending_subtask_title = title;
+                self.clear_input();
+                self.input_mode = InputMode::NewSubtaskDescription;
+                self.status_message = "Sub-task details (optional, Enter to save)".to_string();
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_new_subtask_description_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.input_mode = InputMode::SubtasksManager;
+            }
+            KeyCode::Enter => {
+                let desc = self.input_buffer.trim().to_string();
+                let title = std::mem::take(&mut self.pending_subtask_title);
+                self.clear_input();
+                if let Some(parent_id) = self.subtask_parent_id.clone()
+                    && let Ok(Some(parent)) = self.db.get_task(&parent_id)
+                {
+                    let order = self.db.next_subtask_order(&parent_id).unwrap_or(0);
+                    let sub = Task::new_subtask(&parent, title, desc, order);
+                    match self.db.insert_task(&sub) {
+                        Ok(()) => {
+                            self.reload_or_report();
+                            let len = self.subtasks_for(&parent_id).len();
+                            self.subtask_selected = len.saturating_sub(1);
+                            self.status_message = format!("Added sub-task #{len}: {}", sub.title);
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Error adding sub-task: {err}");
+                        }
+                    }
+                }
+                self.input_mode = InputMode::SubtasksManager;
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_edit_subtask_title_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.input_mode = InputMode::SubtasksManager;
+            }
+            KeyCode::Enter => {
+                let new_title = self.input_buffer.trim().to_string();
+                if new_title.is_empty() {
+                    self.status_message = "Sub-task title cannot be empty".to_string();
+                    return;
+                }
+                let sub_id = self.pending_subtask_title.clone();
+                let existing_desc = self
+                    .db
+                    .get_task(&sub_id)
+                    .ok()
+                    .flatten()
+                    .map(|t| t.description)
+                    .unwrap_or_default();
+                self.pending_subtask_title = new_title;
+                self.set_input(existing_desc);
+                self.input_mode = InputMode::EditSubtaskDescription;
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_edit_subtask_description_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_input();
+                self.input_mode = InputMode::SubtasksManager;
+            }
+            KeyCode::Enter => {
+                let new_desc = self.input_buffer.trim().to_string();
+                let new_title = std::mem::take(&mut self.pending_subtask_title);
+                self.clear_input();
+                if let Some(sub_id) = self.selected_subtask().map(|t| t.id.clone()) {
+                    if let Err(err) = self.db.update_task_text(&sub_id, &new_title, &new_desc) {
+                        self.status_message = format!("Error updating sub-task: {err}");
+                    } else {
+                        self.reload_or_report();
+                        self.status_message = format!("Updated sub-task `{new_title}`");
+                    }
+                }
+                self.input_mode = InputMode::SubtasksManager;
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_confirm_delete_subtask_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                if let Some(sub) = self.selected_subtask().cloned() {
+                    if let Err(err) = self.db.delete_task(&sub.id) {
+                        self.status_message = format!("Error deleting sub-task: {err}");
+                    } else {
+                        self.reload_or_report();
+                        let len = self
+                            .subtask_parent_id
+                            .as_deref()
+                            .map(|pid| self.subtasks_for(pid).len())
+                            .unwrap_or(0);
+                        self.subtask_selected = self.subtask_selected.min(len.saturating_sub(1));
+                        self.status_message = format!("Deleted sub-task `{}`", sub.title);
+                    }
+                }
+                self.input_mode = InputMode::SubtasksManager;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.input_mode = InputMode::SubtasksManager;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn start_subtask_pipeline(&mut self, parent_id: String) {
+        if self.is_running() {
+            self.status_message = "An agent run is already active (press x to cancel)".to_string();
+            return;
+        }
+        let Ok(Some(parent)) = self.db.get_task(&parent_id) else {
+            self.status_message = "Parent task not found".to_string();
+            return;
+        };
+        let subtasks = match self.db.list_subtasks(&parent_id) {
+            Ok(list) => list,
+            Err(err) => {
+                self.status_message = format!("DB error loading sub-tasks: {err}");
+                return;
+            }
+        };
+        if subtasks.is_empty() {
+            self.resume_task_run_or_queue(parent, "User requested a run from the Board");
+            return;
+        }
+        let _ = self
+            .db
+            .update_task_status(&parent.id, TaskStatus::InProgress);
+        let completed_summaries: Vec<String> = subtasks
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.status == TaskStatus::Done)
+            .map(|(i, s)| format!("{}. {} (Done)", i + 1, s.title))
+            .collect();
+
+        if let Some((idx, next_sub)) = subtasks
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.status != TaskStatus::Done)
+        {
+            let prompt = crate::subtask_pipeline::build_subtask_worker_prompt(
+                &parent,
+                next_sub,
+                idx + 1,
+                subtasks.len(),
+                &completed_summaries,
+                None,
+            );
+            self.active_subtask_pipeline = Some(crate::subtask_pipeline::ActiveSubtaskPipeline {
+                parent_task_id: parent.id.clone(),
+                project_id: parent.project_id.clone(),
+                phase: crate::subtask_pipeline::PipelinePhase::ExecutingSubtask {
+                    subtask_id: next_sub.id.clone(),
+                    revision: 0,
+                },
+                step_summaries: completed_summaries,
+                last_feedback: None,
+            });
+            self.spawn_pipeline_run(
+                next_sub,
+                "implementer",
+                prompt,
+                format!(
+                    "Sub-task {}/{}: `{}`",
+                    idx + 1,
+                    subtasks.len(),
+                    next_sub.title
+                ),
+            );
+        } else {
+            let root = self.project_root_for(&parent.project_id);
+            let diff = crate::subtask_pipeline::capture_workspace_diff_summary(&root);
+            let prompt = crate::subtask_pipeline::build_final_integration_prompt(
+                &parent,
+                &subtasks,
+                &completed_summaries,
+                &diff,
+            );
+            self.active_subtask_pipeline = Some(crate::subtask_pipeline::ActiveSubtaskPipeline {
+                parent_task_id: parent.id.clone(),
+                project_id: parent.project_id.clone(),
+                phase: crate::subtask_pipeline::PipelinePhase::FinalIntegrationReview,
+                step_summaries: completed_summaries,
+                last_feedback: None,
+            });
+            self.spawn_pipeline_run(
+                &parent,
+                "reviewer",
+                prompt,
+                format!("Final Supervisor Review: `{}`", parent.title),
+            );
+        }
+    }
+
+    fn spawn_pipeline_run(
+        &mut self,
+        target: &Task,
+        role: &str,
+        prompt: String,
+        status_label: String,
+    ) {
+        let run_task_id = target.id.clone();
+        let agent = target.assigned_agent.clone();
+        let model = target.model.clone();
+        let role = role.to_string();
+        let cwd = self.project_root_for(&target.project_id);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let harness_ver = self.active_harness.as_ref().map(|h| h.version_tag.clone());
+        let req = RunRequest {
+            task_id: run_task_id.clone(),
+            agent: agent.clone(),
+            model: model.clone(),
+            role: role.clone(),
+            command: AgentCommandSpec::for_agent_with_model(&agent, &model, &prompt),
+            cwd,
+            timeout: std::time::Duration::ZERO,
+            harness_version: harness_ver.clone(),
+            cancel_flag: cancel_flag.clone(),
+        };
+        let started_at = Utc::now();
+        let (tx, rx) = mpsc::channel();
+        let _ = self
+            .db
+            .update_task_status(&run_task_id, TaskStatus::InProgress);
+        self.live_output.clear();
+        self.live_output_context = crate::markdown::OutputContext::default();
+        self.interrupted_task_output = None;
+        self.running_task_id = Some(run_task_id.clone());
+        self.running_started = Some(Instant::now());
+        self.task_last_output = None;
+        self.status_message = format!("Pipeline · {status_label}…");
+        self.running_rx = Some(rx);
+        self.cancel_flag = Some(cancel_flag);
+        self.reload_or_report();
+
+        thread::spawn(move || {
+            let baseline = crate::task_review::baseline(&req.cwd);
+            let runner = PtyAgentRunner;
+            let tx_chunk = tx.clone();
+            let outcome = runner
+                .execute(&req, &mut |chunk| {
+                    let _ = tx_chunk.send(RunnerMessage::Chunk(chunk.to_string()));
+                })
+                .map_err(|err| err.to_string());
+            let review_patch = baseline
+                .as_deref()
+                .and_then(|base| crate::task_review::capture(&req.cwd, base));
+            let _ = tx.send(RunnerMessage::Finished(Box::new(FinishedTaskRun {
+                run_id: new_id("run"),
+                task_id: run_task_id,
+                agent,
+                model,
+                role,
+                harness_version: harness_ver,
+                started_at,
+                outcome,
+                review_patch,
+                agent_review: None,
+                isolated: false,
+            })));
+        });
+    }
+
+    fn advance_subtask_pipeline(
+        &mut self,
+        _finished_task_id: &str,
+        _run: &RunRecord,
+        status: RunStatus,
+        cleaned_out: &str,
+    ) {
+        let Some(mut pipeline) = self.active_subtask_pipeline.take() else {
+            return;
+        };
+        if status == RunStatus::Cancelled {
+            self.status_message =
+                "Sub-task pipeline cancelled (completed sub-tasks preserved; press r to resume)"
+                    .to_string();
+            self.reload_or_report();
+            return;
+        }
+        let Ok(Some(parent)) = self.db.get_task(&pipeline.parent_task_id) else {
+            self.reload_or_report();
+            return;
+        };
+        let subtasks = self
+            .db
+            .list_subtasks(&pipeline.parent_task_id)
+            .unwrap_or_default();
+        let total = subtasks.len();
+        let root = self.project_root_for(&pipeline.project_id);
+
+        match pipeline.phase.clone() {
+            crate::subtask_pipeline::PipelinePhase::ExecutingSubtask {
+                subtask_id,
+                revision,
+            } => {
+                if status != RunStatus::Passed {
+                    self.status_message = format!(
+                        "Sub-task pipeline paused (worker status={}; inspect log & press r to resume)",
+                        status.as_str()
+                    );
+                    self.reload_or_report();
+                    return;
+                }
+                let Some((idx, sub)) = subtasks
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| s.id == subtask_id)
+                else {
+                    self.reload_or_report();
+                    return;
+                };
+                let diff = crate::subtask_pipeline::capture_workspace_diff_summary(&root);
+                let prompt = crate::subtask_pipeline::build_step_supervisor_prompt(
+                    &parent,
+                    sub,
+                    idx + 1,
+                    total,
+                    cleaned_out,
+                    &diff,
+                );
+                pipeline.phase = crate::subtask_pipeline::PipelinePhase::ReviewingSubtask {
+                    subtask_id: sub.id.clone(),
+                    revision,
+                };
+                let label = format!("Supervisor reviewing {}/{total}: `{}`", idx + 1, sub.title);
+                self.active_subtask_pipeline = Some(pipeline);
+                self.spawn_pipeline_run(&parent, "reviewer", prompt, label);
+            }
+            crate::subtask_pipeline::PipelinePhase::ReviewingSubtask {
+                subtask_id,
+                revision,
+            } => {
+                let verdict = crate::subtask_pipeline::parse_supervisor_verdict(cleaned_out);
+                let sub_pos = subtasks
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| s.id == subtask_id);
+                if status == RunStatus::Passed && verdict.passed {
+                    let _ = self.db.update_task_status(&subtask_id, TaskStatus::Done);
+                    if let Some((idx, sub)) = sub_pos {
+                        pipeline.step_summaries.push(format!(
+                            "{}. {} — {}",
+                            idx + 1,
+                            sub.title,
+                            verdict.feedback
+                        ));
+                    }
+                    pipeline.last_feedback = None;
+                    let updated_subs = self
+                        .db
+                        .list_subtasks(&pipeline.parent_task_id)
+                        .unwrap_or_default();
+                    if let Some((next_idx, next_sub)) = updated_subs
+                        .iter()
+                        .enumerate()
+                        .find(|(_, s)| s.status != TaskStatus::Done)
+                    {
+                        let prompt = crate::subtask_pipeline::build_subtask_worker_prompt(
+                            &parent,
+                            next_sub,
+                            next_idx + 1,
+                            updated_subs.len(),
+                            &pipeline.step_summaries,
+                            None,
+                        );
+                        pipeline.phase = crate::subtask_pipeline::PipelinePhase::ExecutingSubtask {
+                            subtask_id: next_sub.id.clone(),
+                            revision: 0,
+                        };
+                        let label = format!(
+                            "Sub-task {}/{}: `{}`",
+                            next_idx + 1,
+                            updated_subs.len(),
+                            next_sub.title
+                        );
+                        self.active_subtask_pipeline = Some(pipeline);
+                        self.spawn_pipeline_run(next_sub, "implementer", prompt, label);
+                    } else {
+                        let diff = crate::subtask_pipeline::capture_workspace_diff_summary(&root);
+                        let prompt = crate::subtask_pipeline::build_final_integration_prompt(
+                            &parent,
+                            &updated_subs,
+                            &pipeline.step_summaries,
+                            &diff,
+                        );
+                        pipeline.phase =
+                            crate::subtask_pipeline::PipelinePhase::FinalIntegrationReview;
+                        let label = format!("Final Integration Review: `{}`", parent.title);
+                        self.active_subtask_pipeline = Some(pipeline);
+                        self.spawn_pipeline_run(&parent, "reviewer", prompt, label);
+                    }
+                } else if revision < crate::subtask_pipeline::MAX_SUBTASK_REVISIONS
+                    && let Some((idx, sub)) = sub_pos
+                {
+                    let next_rev = revision + 1;
+                    pipeline.last_feedback = Some(verdict.feedback.clone());
+                    let prompt = crate::subtask_pipeline::build_subtask_worker_prompt(
+                        &parent,
+                        sub,
+                        idx + 1,
+                        total,
+                        &pipeline.step_summaries,
+                        Some(&verdict.feedback),
+                    );
+                    pipeline.phase = crate::subtask_pipeline::PipelinePhase::ExecutingSubtask {
+                        subtask_id: sub.id.clone(),
+                        revision: next_rev,
+                    };
+                    let label = format!(
+                        "Revising {}/{total} (rev {next_rev}): `{}`",
+                        idx + 1,
+                        sub.title
+                    );
+                    self.active_subtask_pipeline = Some(pipeline);
+                    self.spawn_pipeline_run(sub, "implementer", prompt, label);
+                } else {
+                    let _ = self.db.update_task_status(&subtask_id, TaskStatus::Review);
+                    self.status_message = format!(
+                        "Supervisor paused pipeline on sub-task: {}",
+                        verdict.feedback
+                    );
+                    self.reload_or_report();
+                }
+            }
+            crate::subtask_pipeline::PipelinePhase::FinalIntegrationReview => {
+                let verdict = crate::subtask_pipeline::parse_supervisor_verdict(cleaned_out);
+                let _ = self.db.update_task_status(&parent.id, TaskStatus::Review);
+                self.status_message = if status == RunStatus::Passed && verdict.passed {
+                    format!(
+                        "Parent `{}` passed Final Integration Review — press `a` to Approve!",
+                        parent.title
+                    )
+                } else {
+                    format!(
+                        "Parent `{}` in Review — Supervisor findings: {}",
+                        parent.title, verdict.feedback
+                    )
+                };
+                self.reload_or_report();
+            }
+        }
     }
 
     fn open_context_inspector(&mut self) {
@@ -6195,8 +6892,115 @@ impl App {
             }
             KeyCode::Char('m') => self.open_model_picker(true),
             KeyCode::Char('f') => self.open_attach_file_modal(true),
+            KeyCode::Char('y') => self.yank_chat_output(false),
+            KeyCode::Char('Y') => self.yank_chat_output(true),
             _ => {}
         }
+    }
+
+    fn yank_to_clipboard(&mut self, label: &str, text: &str) {
+        if text.trim().is_empty() {
+            self.status_message = format!("Nothing to copy for {label}");
+            return;
+        }
+        match crate::clipboard::write_clipboard_text(text) {
+            Ok(()) => {
+                let lines = text.lines().count();
+                self.status_message = format!("Copied {label} ({lines} lines) to clipboard");
+            }
+            Err(err) => {
+                self.status_message =
+                    format!("Copy failed ({err}) — hold Option/Shift + drag to select text");
+            }
+        }
+    }
+
+    fn yank_chat_output(&mut self, full_thread: bool) {
+        let text = if full_thread {
+            self.chat_messages
+                .iter()
+                .map(|m| {
+                    let body = if self.show_raw_output {
+                        m.content.as_str().to_string()
+                    } else {
+                        crate::markdown::visible_agent_output(&m.content).into_owned()
+                    };
+                    format!("[{}]\n{}", m.role.as_str(), body.trim())
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else if self.is_active_project_chat_running() && !self.chat_streaming.trim().is_empty() {
+            if self.show_raw_output {
+                self.chat_streaming.clone()
+            } else {
+                crate::markdown::visible_agent_output(&self.chat_streaming).into_owned()
+            }
+        } else if let Some(msg) = self
+            .chat_messages
+            .iter()
+            .rev()
+            .find(|m| m.role == ChatRole::Assistant)
+            .or_else(|| self.chat_messages.last())
+        {
+            if self.show_raw_output {
+                msg.content.clone()
+            } else {
+                crate::markdown::visible_agent_output(&msg.content).into_owned()
+            }
+        } else {
+            String::new()
+        };
+        let label = if full_thread {
+            "Chat thread"
+        } else {
+            "latest Chat reply"
+        };
+        self.yank_to_clipboard(label, &text);
+    }
+
+    fn yank_task_output(&mut self) {
+        let raw = self.active_output_text();
+        let text = if !raw.trim().is_empty() {
+            if self.show_raw_output {
+                raw.to_string()
+            } else {
+                crate::markdown::visible_agent_output(raw).into_owned()
+            }
+        } else if let Some(task) = self.selected_task() {
+            if task.description.trim().is_empty() {
+                task.title.clone()
+            } else {
+                format!("{}\n\n{}", task.title, task.description)
+            }
+        } else {
+            String::new()
+        };
+        self.yank_to_clipboard("Task output", &text);
+    }
+
+    fn yank_goal_output(&mut self, pinned: &PinnedGoalDecision) {
+        let text = if self.goal_show_code_diff && !self.goal_worktree_patch.trim().is_empty() {
+            self.goal_worktree_patch.clone()
+        } else if let Some(goal) = self.goals.iter().find(|g| g.id == pinned.goal_id) {
+            let mut out = format!("# {}\n\n{}", goal.title, goal.objective);
+            if let Some(latest) = self.goal_verifications.last() {
+                out.push_str(&format!(
+                    "\n\nLatest Check (iter #{} · {}):\n{}",
+                    latest.iteration_index,
+                    if latest.verify_passed { "PASS" } else { "FAIL" },
+                    latest.summary.trim()
+                ));
+            }
+            out
+        } else {
+            String::new()
+        };
+        let label = if self.goal_show_code_diff {
+            "Goal diff"
+        } else {
+            "Goal details"
+        };
+        self.yank_to_clipboard(label, &text);
     }
 
     fn open_attach_file_modal(&mut self, for_chat: bool) {

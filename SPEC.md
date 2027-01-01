@@ -148,9 +148,21 @@ The working tree at e86f1a8 already has project-scoped task context, a latest-ru
 - [x] AC41 (S50 / Phase 4A) — **Preflight Readiness Checks & Baseline Capture**. Run deterministic `GoalPreflightReport` before starting a Goal (checking Project dir, Git state/non-git warning, Agent CLI availability, Model, Verify configuration, known quota as warning `Unknown` when absent, and concurrent active work) separating blocking `errors` from non-blocking `warnings`. Run baseline verification via existing `VerificationRunner` before iteration 1 starts, storing parsed test counts / failure summary and `goal_revision` on the baseline `GoalVerification` record so pre-existing failures are distinguished from regressions.
 - [x] AC42 (S46–S50) — **Quality Floor & Migration Safety**. `cargo fmt --all -- --check`, `cargo clippy --offline --workspace --all-targets -- -D warnings`, and `cargo test --offline --workspace` pass with zero production `unwrap()`/`expect()`/`#[allow]`, regression tests covering missing verify cmd, post-verify edits, git commit failure, merge conflict -> `PendingMerge` resume, `v0.2.2` DB migration, and 80×24 / 120×40 TestBackend rendering.
 
+### Hierarchical Sub-Tasks & Sequential Supervised Pipeline (`S51–S53`)
+
+- [x] AC43 (S51) — **Additive Parent/Sub-Task Schema & Ordered CRUD**. Add `parent_task_id: Option<String>` and `subtask_order: i64` columns to `tasks` (additive `ensure_column` migration preserving all existing tasks as top-level). Support listing sub-tasks ordered by `subtask_order ASC`, creating sub-tasks under a parent, reordering (`swap`/`move_up`/`move_down`), and cascading delete when a parent task is deleted.
+- [x] AC44 (S52) — **Sequential Supervised Execution Pipeline (Per-Step Gate + Final Integration Review)**. Running a parent task with sub-tasks executes unfinished sub-tasks strictly one at a time in `subtask_order` inside the shared workspace (zero file collisions). After each sub-task finishes, the parent task's agent/model runs a Per-Step Supervisor Review (`PASS` → mark sub-task `Done` and advance; `CHANGES_REQUESTED` → re-run that sub-task with feedback up to 2 revisions before pausing for human inspection). After all sub-tasks reach `Done`, the parent agent runs a Final Integration Review and moves the parent task to `Review` for human approval (`a`). Pressing `x` cancels cleanly while preserving completed sub-tasks so `r` resumes from the next unfinished step.
+- [x] AC45 (S53) — **Sub-Tasks Manager Modal (`T`) & Parent Card Progress Badge**. On Board, top-level cards hide their sub-tasks from cluttering columns and display a `↳ done/total` progress badge (plus active step indicator while running). Pressing `T` opens the Sub-tasks Manager modal (`a`/`n` add, `e` edit, `d` delete, `K`/`J` reorder, `A`/`m` agent/model, `r` run supervised pipeline, `Enter` view output, `Esc` close), responsive at 80×24 and 120×40.
+
+## Goal integration with ADLC Loop
+
+- Read-only reports expose versioned verification metadata without commands or raw logs. Plan creation requires a matching revision and reuses existing cards on retry.
+- Primary and held-out verification require the installed restricted verifier. Reject unavailable isolation and workspace fingerprint changes across checks.
+- With operator evidence enabled, sign-off and pending merge completion require current passing attestations. Retain human approval and existing tree and version checks.
+
 ## Non-Goals
 
-- OS-level container / `sandbox-exec` isolation (deferred to v2; v1 documents the same-UID workstation threat model).
+- Full isolation of interactive agents, resource quotas and signed evidence. Restricted execution applies to Goal verification commands only.
 - Dollar-denominated `max_cost_usd` enforcement before CLI JSON usage telemetry exists (fails closed in v1).
 - Allowing the inner loop to edit `.aiboard/harness/` or call `harness::promote`.
 

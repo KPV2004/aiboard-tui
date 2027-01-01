@@ -34,7 +34,7 @@ Install the latest prebuilt release with automatic SHA-256 verification:
 curl -fsSL https://raw.githubusercontent.com/KPV2004/aiboard-tui/main/install.sh | sh
 ```
 
-Optional environment variables: `PILOTBOARD_VERSION=v0.4.0` (pin a specific release), `PILOTBOARD_INSTALL_DIR=/usr/local/bin` (default: `~/.local/bin`).
+Optional environment variables: `PILOTBOARD_VERSION=v0.4.1` (pin a specific release), `PILOTBOARD_INSTALL_DIR=/usr/local/bin` (default: `~/.local/bin`).
 
 ### Windows (PowerShell)
 
@@ -67,6 +67,8 @@ Agent availability depends on the binaries on your `PATH` (`agy`, `claude`, `cod
 | `Ctrl+P` | Search commands, **Open Plan**, projects, tasks, and Chat threads |
 | `Ctrl+U` | Check the selected provider's account limits |
 | `Ctrl+D` / `Q` | Edit prerequisites or toggle the isolated run queue for the selected task |
+| `T` | Open **Sub-tasks Manager** (`a` add, `K`/`J` reorder, `A` agent, `r` run Sequential Supervised Pipeline) |
+| `y` / Drag | Copy output (`y` latest reply/task/diff/goal, `Y` full Chat thread) or drag-select any text to auto-copy |
 | `G` / `L` / `V` / `p` | Create a Goal (`Save goal` / `Save & start`), open Goals List, open Goal Inspector, or pause/resume |
 | `A` / `m` / `S` | Choose the agent, model, or skill (persisted per project) |
 | `s` / `b` | Focus or collapse the Sidebar (shared in Board, Chat, & Files) |
@@ -74,7 +76,11 @@ Agent availability depends on the binaries on your `PATH` (`agy`, `claude`, `cod
 | `f` | Attach files from Board or Chat |
 | `?` | Open scrollable Help & Keyboard Shortcuts (`↑↓`/`PgUp`/`PgDn`/`g`) |
 
-Kanban columns automatically scroll to keep the selected card in view (showing `↑N · ↓M` overflow counts) with accurate mouse-click hit-testing. Live Task and Chat views show elapsed time and when output last arrived. A quiet run has produced no text output for at least 30 seconds. Live task output appears under the cards. Press `Enter` to focus it for scrolling, `v` to see raw output, or `x` to stop the task.
+Kanban columns automatically scroll to keep the selected card in view (showing `↑N · ↓M` overflow counts) with accurate mouse-click hit-testing. Live Task and Chat views show elapsed time, detailed tool activity (`⚡ Run · <cmd>`, `✎ Write · <path>`, `▸ Read · <path>` with automatic secret redaction), and when output last arrived. A quiet run has produced no text output for at least 30 seconds. Press `Enter` to open the framed **Task Output** view (status Header Card, scrollable Output Body, and contextual Action Bar), `v` to toggle raw output, `y` to copy, or `x` to stop the task. You can also **drag-select text directly with the mouse** on any screen to auto-copy to your clipboard (pane-bounded so multi-line drags ignore sidebars).
+
+### Ordered Sub-Tasks & Sequential Supervised Pipeline
+
+Press **`T`** on any parent task on **Board** to manage ordered **Sub-tasks** (`a` add, `e` edit, `d` delete, `K`/`J` reorder `1 → 2 → 3`, `A` switch agent per sub-task). Press **`r`** on the parent card (or inside the Sub-tasks Manager) to run all unfinished sub-tasks sequentially in the shared workspace with zero file collisions: after each sub-task finishes, the parent task's agent reviews the output and diff (**Per-Step Supervisor Gate**, requesting up to 2 revisions before pausing for human inspection), then performs a **Final Integration Review** and moves the parent card to `Review` for your approval (`a`). Chat AI can also create or attach sub-tasks via `[ACTION:CREATE_SUBTASK]` / `[ACTION:ATTACH_SUBTASK]`, and headless CLI supports `aiboard task <list|add-subtask|attach-subtask|set-model>`.
 
 In a saved task transcript, press `H` to choose a run and `D` to inspect that attempt's saved diff. From the diff, press `r` to save revision feedback and return the card to Backlog. Press `a` on a Review card or its latest passed attempt to approve it. A direct run can capture a diff when the Git project was clean at launch.
 
@@ -94,9 +100,21 @@ Press `G` on **Board** (or type `/goal <objective> | <verify_cmd>` in **Chat**) 
 - **Goal Live Inspector (`V`) & 2-Column Code Diff (`d`):** Shows full wrapped Goal details, check history, changed files, and a shared 2-column Diff viewer (`s` toggles Unified / Side-by-Side, `h`/`l` switches file list vs patch, `[/]` jumps hunks). Manage Goals directly from Inspector or Goals List (`l` list, `n` new, `e` edit, `D` delete, `A` switch agent, `T` spawn & run Board task, `[`/`]` switch Goals).
 - **Interactive error recovery:** Classifies provider/CLI errors (`429` quota, `503` capacity, `401` auth, invalid model, network) and immediately pops up an interactive recovery modal with **Switch model**, **Switch agent**, **Retry**, **Pause**, or custom **Other** input.
 - **Approve & Auto-Merge (`a`):** Commits and merges verified worktree changes back into your main checkout, cleans up the worktree, and starts the next pending Goal automatically.
-- **Headless CLI:** Available via `aiboard goal <create|list|status|start|pause|resume|approve|reject|cancel|audit>`.
+- **Headless CLI:** Available via `aiboard goal <create|list|status|report|plan|run|pause|resume|approve|reject|cancel|audit>`.
 
 <img src="docs/assets/pilotboard-goal.png" alt="PilotBoard Goal Inspector with syntax-colored Code Diff viewer and Goal CRUD controls" width="100%" />
+
+### ADLC Loop integration
+
+Install an `adlc-gate` build with `goal` and `verify` support at `~/.local/bin/adlc-gate` or set `ADLC_GATE_BIN` to its absolute path outside the project. Goal verification commands require macOS sandbox-exec or Linux bubblewrap. Check with `adlc-gate verify --profile restricted --probe`. Unavailable isolation blocks verification. The profile has no network, starts with an empty Cargo cache and omits node_modules. Prepare offline dependencies such as a Cargo vendor directory and source configuration. This also applies to integration tests that execute Goal commands.
+
+```sh
+aiboard goal report "$id" --json | adlc-gate goal preflight --json
+aiboard goal plan "$id"
+aiboard goal plan "$id" --apply --revision 1
+```
+
+Use your Goal ID and current revision. Apply creates Backlog cards once per criterion and revision. In Inspector, check the ADLC stage before reviewing. For optional approval checks, set `AIBOARD_ADLC_EVIDENCE_DIR` to a private absolute directory outside the checkout before starting the app. Follow the adlc-loop Skill's Goal workflow to prepare `<goal-id>.json` from `adlc-gate goal template`. Recheck evidence after any version change, including pending merge. These unsigned operator checks apply only to processes launched with the variable. Keep evidence outside worker access. Human sign-off is still required.
 
 ## Write in Chat & Run Background Jobs
 

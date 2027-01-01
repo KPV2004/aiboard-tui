@@ -1,3 +1,4 @@
+pub mod adlc;
 pub mod eval;
 pub mod harness;
 pub mod loop_engine;

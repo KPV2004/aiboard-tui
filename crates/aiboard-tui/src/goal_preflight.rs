@@ -21,6 +21,26 @@ pub fn root(db: &Database, goal: &Goal) -> Result<PathBuf> {
 
 pub fn check(db: &Database, path: &Path, goal: &Goal, quota: Option<&str>) -> GoalPreflightReport {
     let mut report = run_goal_preflight(path, goal, quota);
+    if report.can_start()
+        && aiboard_rsi::loop_engine::needs_restricted_check(goal)
+        && let Err(err) = aiboard_runner::VerificationRunner::probe(path)
+    {
+        report.errors.push(err.to_string());
+    }
+    if [
+        Some(goal.verify_cmd.as_str()),
+        goal.heldout_verify_cmd.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|cmd| cmd.contains("cargo "))
+        && path.join("Cargo.lock").is_file()
+        && !path.join("vendor").is_dir()
+    {
+        report.warnings.push(
+            "Restricted Cargo checks start offline with an empty cache. Supply vendored dependencies and a Cargo source config before running.".into(),
+        );
+    }
     if let Err(err) = goal.budget.validate() {
         report.errors.push(err);
     }

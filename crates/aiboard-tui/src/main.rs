@@ -14,6 +14,7 @@ mod plan_editor;
 mod plan_mode;
 mod plan_ui;
 mod routing;
+mod subtask_pipeline;
 mod task_queue;
 mod task_review;
 mod theme;
@@ -131,6 +132,20 @@ enum GoalAction {
     Run { goal_id: String },
     /// Show status and verification history for a goal (or list all goals).
     Status { goal_id: Option<String> },
+    /// Show a read-only ADLC evidence report for a goal.
+    Report {
+        goal_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview Goal criteria as tasks, or create Backlog cards for a pinned revision.
+    Plan {
+        goal_id: String,
+        #[arg(long, requires = "revision")]
+        apply: bool,
+        #[arg(long, requires = "apply")]
+        revision: Option<i64>,
+    },
     /// Pause an active/pending goal.
     Pause { goal_id: String },
     /// Resume a paused goal (bumps resume_epoch).
@@ -186,6 +201,26 @@ enum MemoryAction {
 
 #[derive(Debug, Subcommand)]
 enum TaskAction {
+    /// List top-level tasks and their ordered sub-tasks.
+    List,
+    /// Create a new ordered sub-task under an existing parent task.
+    AddSubtask {
+        parent_id: String,
+        title: String,
+        #[arg(long, default_value = "")]
+        desc: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Attach an existing top-level task as an ordered sub-task under a parent task.
+    AttachSubtask {
+        parent_id: String,
+        task_id: String,
+        #[arg(long)]
+        order: Option<i64>,
+    },
     /// Set the agent and model for a task.
     SetModel {
         task_id: String,
@@ -221,7 +256,16 @@ fn main() -> Result<()> {
         None => env::current_dir()?,
     };
     let db_path = project_root.join(".aiboard/aiboard.db");
-    let mut db = Database::open(&db_path)?;
+    let mut db = if matches!(
+        &cli.command,
+        Some(Commands::Goal {
+            action: GoalAction::Report { .. } | GoalAction::Plan { apply: false, .. },
+        })
+    ) {
+        Database::open_read_only(&db_path)?
+    } else {
+        Database::open(&db_path)?
+    };
 
     match cli.command {
         Some(Commands::CaptureClaudeLimits) => app::provider_limits::capture_claude_limits(),
@@ -301,6 +345,75 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::Task { action }) => match action {
+            TaskAction::List => {
+                let tasks = db.list_tasks()?;
+                for task in tasks.iter().filter(|t| t.parent_task_id.is_none()) {
+                    let subs = db.list_subtasks(&task.id)?;
+                    println!(
+                        "- [{}] {} ({}, {}) — {} sub-task(s)",
+                        task.status.as_str(),
+                        task.id,
+                        task.title,
+                        task.assigned_agent,
+                        subs.len()
+                    );
+                    for (idx, sub) in subs.iter().enumerate() {
+                        println!(
+                            "    {}. [{}] {} ({}, {})",
+                            idx + 1,
+                            sub.status.as_str(),
+                            sub.id,
+                            sub.title,
+                            sub.assigned_agent
+                        );
+                    }
+                }
+                Ok(())
+            }
+            TaskAction::AddSubtask {
+                parent_id,
+                title,
+                desc,
+                agent,
+                model,
+            } => {
+                let Some(parent) = db.get_task(&parent_id)? else {
+                    anyhow::bail!("parent task not found: {parent_id}");
+                };
+                if parent.parent_task_id.is_some() {
+                    anyhow::bail!("cannot nest sub-tasks deeper than 1 level");
+                }
+                let order = db.next_subtask_order(&parent.id)?;
+                let mut sub = aiboard_core::Task::new_subtask(&parent, title, desc, order);
+                if let Some(a) = agent {
+                    sub.assigned_agent = a;
+                }
+                if let Some(m) = model {
+                    sub.model = m;
+                }
+                db.insert_task(&sub)?;
+                println!(
+                    "Created sub-task #{} [{}] `{}` under [{}]",
+                    order + 1,
+                    sub.id,
+                    sub.title,
+                    parent.id
+                );
+                Ok(())
+            }
+            TaskAction::AttachSubtask {
+                parent_id,
+                task_id,
+                order,
+            } => {
+                if !db.attach_subtask(&parent_id, &task_id, order)? {
+                    anyhow::bail!(
+                        "could not attach [{task_id}] under [{parent_id}] (check IDs, project match, and nesting)"
+                    );
+                }
+                println!("Attached [{task_id}] as sub-task under [{parent_id}]");
+                Ok(())
+            }
             TaskAction::SetModel {
                 task_id,
                 agent,
@@ -376,6 +489,51 @@ fn handle_goal_cli(
         db.ensure_default_project(name, &root.to_string_lossy())?;
     }
     match action {
+        GoalAction::Report { goal_id, json } => {
+            let report = aiboard_rsi::adlc::goal_report(db, &goal_id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report.json)?);
+            } else {
+                println!("{}", report.summary);
+            }
+            Ok(())
+        }
+        GoalAction::Plan {
+            goal_id,
+            apply,
+            revision,
+        } => {
+            if apply {
+                ensure_not_worker_subprocess()?;
+            }
+            let plan = db
+                .goal_plan(&goal_id, revision)?
+                .ok_or_else(|| anyhow::anyhow!("goal not found: {goal_id}"))?;
+            println!(
+                "Goal {goal_id} revision {} · {} criteria",
+                plan.revision,
+                plan.cards.len()
+            );
+            for card in plan.cards {
+                let state = match (card.created, card.task_id.as_deref()) {
+                    (true, Some(id)) => format!("Created {id}"),
+                    (false, Some(id)) => format!("Existing {id}"),
+                    _ => "Draft".to_string(),
+                };
+                println!(
+                    "  {state} · {} [{}] · {} · {}",
+                    card.criterion.title.escape_debug(),
+                    card.criterion.id,
+                    card.criterion.verify_method.as_str(),
+                    if card.criterion.required {
+                        "required"
+                    } else {
+                        "optional"
+                    }
+                );
+            }
+            Ok(())
+        }
         GoalAction::Status { goal_id } => {
             if let Some(id) = goal_id {
                 let goal = db

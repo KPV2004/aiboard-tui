@@ -1,3 +1,4 @@
+mod adlc;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -409,6 +410,14 @@ fn is_protected_path(path: &str) -> bool {
 pub struct VerificationRunner;
 
 impl VerificationRunner {
+    pub fn gate_path(root: &Path) -> Result<String, RunnerError> {
+        Ok(adlc::command(root, None)?.program)
+    }
+
+    pub fn probe(worktree: &Path) -> Result<(), RunnerError> {
+        adlc::probe(worktree)
+    }
+
     pub fn run_verify_cmd(
         worktree: &Path,
         stage: &str,
@@ -422,28 +431,19 @@ impl VerificationRunner {
             agent: "verify".to_string(),
             model: String::new(),
             role: "verifier".to_string(),
-            command: {
-                #[cfg(windows)]
-                {
-                    AgentCommandSpec {
-                        program: "cmd".to_string(),
-                        args: vec!["/C".to_string(), cmd.to_string()],
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    AgentCommandSpec {
-                        program: "sh".to_string(),
-                        args: vec!["-c".to_string(), cmd.to_string()],
-                    }
-                }
-            },
+            command: adlc::command(worktree, Some(cmd))?,
             cwd: worktree.to_path_buf(),
             timeout,
             harness_version: None,
             cancel_flag,
         };
         let outcome = SubprocessRunner.execute(&req, &mut |_| {})?;
+        if outcome.exit_code == Some(125) || outcome.status == RunStatus::Unavailable {
+            return Err(std::io::Error::other(
+                "ADLC verification blocked: restricted verifier unavailable (exit 125 reserved)",
+            )
+            .into());
+        }
         let (tests_run, tests_failed) = parse_test_counts(&outcome.output);
         let passed = outcome.status == RunStatus::Passed;
         let error_sig = if passed {

@@ -33,11 +33,18 @@ pub fn footer_hints(app: &App) -> Vec<KeyHint> {
             KeyHint::new("Esc", "Close"),
         ],
         InputMode::ConfirmDeleteTask
+        | InputMode::ConfirmDeleteSubtask
         | InputMode::ConfirmDeleteGoal
         | InputMode::ConfirmDeleteMemory
         | InputMode::ConfirmPromoteMemory => &[
             KeyHint::new("y/Enter", "Confirm"),
             KeyHint::new("n/Esc", "Cancel"),
+        ],
+        InputMode::SubtasksManager => &[
+            KeyHint::new("a", "Add"),
+            KeyHint::new("K/J", "Reorder"),
+            KeyHint::new("r", "Run Pipeline"),
+            KeyHint::new("Esc", "Back"),
         ],
         InputMode::ChatInput => &[
             KeyHint::new("Enter", "Send"),
@@ -220,6 +227,10 @@ pub fn help_sections(app: &App) -> Vec<HelpSection> {
                     "Attention & Notification Center across all projects",
                 ),
                 KeyHint::new("? / q", "Open scrollable Help / Quit PilotBoard"),
+                KeyHint::new(
+                    "y / Option+Drag",
+                    "Copy output (Chat/Task/Goal; Y copies full Chat thread) / terminal text select",
+                ),
             ],
         },
         HelpSection {
@@ -236,8 +247,8 @@ pub fn help_sections(app: &App) -> Vec<HelpSection> {
                 ),
                 KeyHint::new("a / H", "Approve latest passed Review task / Run History"),
                 KeyHint::new(
-                    "Ctrl+D / Q",
-                    "Edit Task Dependencies / Toggle isolated worktree Queue",
+                    "T / Ctrl+D / Q",
+                    "Manage ordered Sub-tasks (Supervised Pipeline) / Dependencies / Worktree Queue",
                 ),
                 KeyHint::new(
                     "Ctrl+R / W",

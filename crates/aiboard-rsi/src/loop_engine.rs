@@ -291,6 +291,10 @@ impl GoalLoopEngine {
                 "Complete the pending merge before rerunning this goal.".into(),
             ));
         }
+        if needs_restricted_check(&goal) {
+            VerificationRunner::probe(project_root)
+                .map_err(|e| RsiError::GoalTransitionRejected(e.to_string()))?;
+        }
         let lease_owner = new_id("lease");
         if !db.acquire_goal_lease(goal_id, &lease_owner)? {
             return Err(RsiError::LeaseUnavailable(goal_id.to_string()));
@@ -305,7 +309,18 @@ impl GoalLoopEngine {
             &flags,
             &mut on_event,
         );
-        let _ = db.release_goal_lease(goal_id, &lease_owner);
+        if let Err(RsiError::GoalTransitionRejected(ref reason)) = run_result
+            && goal.status == GoalStatus::Active
+        {
+            goal.status = GoalStatus::PausedUser;
+            goal.verified_tree_hash = None;
+            goal.stop_reason = Some(reason.clone());
+            let saved = db.update_goal_fenced(&goal, &lease_owner);
+            db.release_goal_lease(goal_id, &lease_owner)?;
+            saved?;
+        } else {
+            db.release_goal_lease(goal_id, &lease_owner)?;
+        }
         run_result?;
         db.get_goal(goal_id)?
             .ok_or_else(|| RsiError::GoalNotFound(goal_id.to_string()))
@@ -786,6 +801,19 @@ impl GoalLoopEngine {
         cancel_flag: Arc<AtomicBool>,
         db: &Database,
     ) -> Result<(bool, Option<bool>, String, String, String), RsiError> {
+        let fingerprint = || {
+            git_workspace_fingerprint(worktree)
+                .map_err(|e| RsiError::Git(format!("fingerprint error: {e}")))
+        };
+        let tree_hash = fingerprint()?;
+        let ensure_unchanged = || {
+            if fingerprint()? != tree_hash {
+                return Err(RsiError::GoalTransitionRejected(
+                    "Workspace changed during verification. Re-run checks on a stable tree.".into(),
+                ));
+            }
+            Ok(())
+        };
         if goal.verify_config().is_manual() {
             let remaining_secs = goal
                 .budget
@@ -806,13 +834,14 @@ impl GoalLoopEngine {
                         true,
                         cancel_flag,
                     )
-                    .map_err(|e| RsiError::Git(format!("heldout verify error: {e}")))?,
+                    .map_err(|e| {
+                        RsiError::GoalTransitionRejected(format!("heldout verify error: {e}"))
+                    })?,
                 )
             } else {
                 None
             };
-            let tree_hash = git_workspace_fingerprint(worktree)
-                .map_err(|e| RsiError::Git(format!("fingerprint error: {e}")))?;
+            ensure_unchanged()?;
             let summary = if let Some(check) = heldout.as_ref().filter(|v| !v.passed) {
                 check.summary.clone()
             } else if iteration_index == 0 {
@@ -880,7 +909,7 @@ impl GoalLoopEngine {
             false,
             cancel_flag.clone(),
         )
-        .map_err(|e| RsiError::Git(format!("verify error: {e}")))?;
+        .map_err(|e| RsiError::GoalTransitionRejected(format!("verify error: {e}")))?;
 
         let (heldout_passed, final_err_sig, final_summary, total_ms, heldout_counts) = if v_main
             .passed
@@ -889,15 +918,23 @@ impl GoalLoopEngine {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
         {
+            ensure_unchanged()?;
+            let remaining = Duration::from_secs(goal.budget.max_wall_clock_secs)
+                .saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(RsiError::GoalTransitionRejected(
+                    "Verification budget exhausted before held-out checks".into(),
+                ));
+            }
             let v_ho = VerificationRunner::run_verify_cmd(
                 worktree,
                 "heldout",
                 heldout_cmd,
-                timeout,
+                remaining,
                 true,
                 cancel_flag,
             )
-            .map_err(|e| RsiError::Git(format!("heldout verify error: {e}")))?;
+            .map_err(|e| RsiError::GoalTransitionRejected(format!("heldout verify error: {e}")))?;
             let sig = if !v_ho.passed {
                 v_ho.error_sig
             } else {
@@ -925,8 +962,7 @@ impl GoalLoopEngine {
             )
         };
 
-        let tree_hash = git_workspace_fingerprint(worktree)
-            .map_err(|e| RsiError::Git(format!("fingerprint error: {e}")))?;
+        ensure_unchanged()?;
 
         let tests_run = add_optional_counts(v_main.tests_run, heldout_counts.0);
         let tests_failed = add_optional_counts(v_main.tests_failed, heldout_counts.1);
@@ -1011,6 +1047,16 @@ impl GoalPreflightReport {
     pub fn can_start(&self) -> bool {
         self.errors.is_empty()
     }
+}
+
+pub fn needs_restricted_check(goal: &Goal) -> bool {
+    matches!(
+        goal.verify_config(),
+        aiboard_core::GoalVerifyConfig::Command(_)
+    ) || goal
+        .heldout_verify_cmd
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 /// Phase 4A deterministic preflight check separating blocking errors from warnings.
@@ -1191,6 +1237,7 @@ pub fn approve_and_merge_goal(
         }
     }
 
+    crate::adlc::approval::check(db, &current, project_root)?;
     let wt_str = current.worktree_path.as_deref().ok_or_else(|| {
         RsiError::GoalTransitionRejected(
             "Missing workspace path; verify again before approval".into(),
@@ -1447,6 +1494,7 @@ pub fn complete_pending_merge_goal(
             "goal `{goal_id}` verification is stale or failed — re-verify before completing merge"
         )));
     }
+    crate::adlc::approval::check(db, &current, project_root)?;
     let branch_name = format!("goal/{}", current.id);
     let pinned_sha = run_git(
         project_root,

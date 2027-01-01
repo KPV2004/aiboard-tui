@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "aiboard-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "serde",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "aiboard-db"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aiboard-core",
  "chrono",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "aiboard-memory"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aiboard-core",
  "aiboard-db",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "aiboard-rsi"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aiboard-core",
  "aiboard-db",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "aiboard-runner"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aiboard-core",
  "aiboard-db",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "aiboard-tui"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aiboard-core",
  "aiboard-db",

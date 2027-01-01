@@ -2,10 +2,10 @@ use std::str::FromStr;
 
 use aiboard_core::{
     A2aVerdict, CriterionVerifyMethod, Goal, GoalAuditEvent, GoalCriterion, GoalRevision,
-    GoalStatus, GoalVerification, LoopBudgetPolicy,
+    GoalStatus, GoalVerification, LoopBudgetPolicy, Task,
 };
 use chrono::Utc;
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::{Database, DbError, parse_utc};
 
@@ -103,6 +103,17 @@ pub struct GoalSpecUpdate<'a> {
     pub out_of_scope: &'a str,
     pub verify_cmd: &'a str,
     pub reason: &'a str,
+}
+
+pub struct GoalPlan {
+    pub revision: i64,
+    pub cards: Vec<GoalPlanCard>,
+}
+
+pub struct GoalPlanCard {
+    pub criterion: GoalCriterion,
+    pub task_id: Option<String>,
+    pub created: bool,
 }
 
 pub struct GoalTransitionRequest<'a> {
@@ -573,6 +584,90 @@ impl Database {
             out.push(r??);
         }
         Ok(out)
+    }
+
+    /// Preview the current criteria, or atomically apply the explicitly selected revision.
+    pub fn goal_plan(
+        &self,
+        goal_id: &str,
+        apply_revision: Option<i64>,
+    ) -> Result<Option<GoalPlan>, DbError> {
+        let tx = Transaction::new_unchecked(
+            &self.conn,
+            if apply_revision.is_some() {
+                TransactionBehavior::Immediate
+            } else {
+                TransactionBehavior::Deferred
+            },
+        )?;
+        let Some(goal) = self.get_goal(goal_id)? else {
+            return Ok(None);
+        };
+        let revision = goal.goal_revision;
+        if apply_revision.is_some_and(|expected| expected != revision) {
+            return Err(DbError::InvalidPlan(format!(
+                "Goal revision changed to {revision}. Preview the current plan before applying."
+            )));
+        }
+        if revision < 1 {
+            return Err(DbError::InvalidPlan("invalid Goal revision".into()));
+        }
+
+        let mut cards = Vec::new();
+        for (index, criterion) in self
+            .list_goal_criteria(goal_id, revision)?
+            .into_iter()
+            .enumerate()
+        {
+            let key = format!("goal-plan:{revision}:{}", criterion.id);
+            let mut task_id = self
+                .conn
+                .query_row(
+                    "SELECT id FROM tasks WHERE goal_id = ?1 AND idempotency_key = ?2",
+                    params![goal_id, key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let created = apply_revision.is_some() && task_id.is_none();
+            if created {
+                let description = format!(
+                    "Goal {} ({}), revision {revision}\n\nObjective\n{}\n\nScope\n{}\n\nOut of scope\n{}\n\nAcceptance criterion {} ({}, {})\n{}\n\nEvidence hint\n{}",
+                    goal.title,
+                    goal.id,
+                    goal.objective,
+                    goal.scope,
+                    goal.out_of_scope,
+                    criterion.id,
+                    criterion.verify_method.as_str(),
+                    if criterion.required {
+                        "required"
+                    } else {
+                        "optional"
+                    },
+                    criterion.title,
+                    criterion.evidence_hint,
+                );
+                let mut task = Task::new(&criterion.title, description, &goal.agent, "implementer");
+                task.project_id.clone_from(&goal.project_id);
+                task.model.clone_from(&goal.model);
+                self.insert_task(&task)?;
+                // Planning rows share Goal linkage but occupy negative epochs. Worker
+                // attempts reserve nonnegative resume epochs in the unique index.
+                self.conn.execute(
+                    "UPDATE tasks SET goal_id = ?2, resume_epoch = ?3, iteration_index = ?4, idempotency_key = ?5
+                     WHERE id = ?1",
+                    params![task.id, goal_id, -revision, index as i64, key],
+                )?;
+                task_id = Some(task.id);
+            }
+            cards.push(GoalPlanCard {
+                criterion,
+                task_id,
+                created,
+            });
+        }
+        tx.commit()?;
+        Ok(Some(GoalPlan { revision, cards }))
     }
 
     pub fn replace_goal_criteria(
@@ -1280,6 +1375,100 @@ mod tests {
             "agy"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goal_plan_previews_and_applies_idempotently_at_current_revision() {
+        let db = Database::open_in_memory().expect("db");
+        let mut goal = Goal::new(
+            "plan-project",
+            "Goal",
+            "Objective",
+            "manual",
+            "codex",
+            "model",
+        );
+        goal.scope = "Allowed scope".into();
+        goal.out_of_scope = "Excluded scope".into();
+        db.insert_goal(&goal).expect("goal");
+        let criteria = [
+            GoalCriterion::new(
+                &goal.id,
+                1,
+                "First",
+                CriterionVerifyMethod::Manual,
+                true,
+                "Hint",
+                0,
+            ),
+            GoalCriterion::new(
+                &goal.id,
+                1,
+                "Second",
+                CriterionVerifyMethod::Behavioral,
+                false,
+                "",
+                1,
+            ),
+        ];
+        let current = db
+            .replace_goal_criteria(&goal.id, &criteria, "edit")
+            .expect("criteria")
+            .expect("goal");
+
+        let preview = db
+            .goal_plan(&goal.id, None)
+            .expect("preview")
+            .expect("goal");
+        assert_eq!(preview.cards.len(), 2);
+        assert!(
+            preview
+                .cards
+                .iter()
+                .all(|card| card.task_id.is_none() && !card.created)
+        );
+        assert!(db.list_tasks().expect("tasks").is_empty());
+        assert!(db.goal_plan(&goal.id, Some(goal.goal_revision)).is_err());
+
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER reject_second_plan_task BEFORE INSERT ON tasks
+             WHEN NEW.title = 'Second' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .expect("setup");
+        assert!(db.goal_plan(&goal.id, Some(current.goal_revision)).is_err());
+        assert!(db.list_tasks().expect("tasks after failure").is_empty());
+        db.conn
+            .execute_batch("DROP TRIGGER reject_second_plan_task")
+            .expect("remove trigger");
+
+        let applied = db
+            .goal_plan(&goal.id, Some(current.goal_revision))
+            .expect("apply")
+            .expect("goal");
+        assert!(applied.cards.iter().all(|card| card.created));
+        let reapplied = db
+            .goal_plan(&goal.id, Some(current.goal_revision))
+            .expect("retry")
+            .expect("goal");
+        assert!(reapplied.cards.iter().all(|card| !card.created));
+        assert_eq!(applied.cards[0].task_id, reapplied.cards[0].task_id);
+        let tasks = db.list_tasks_for_project(&goal.project_id).expect("tasks");
+        assert_eq!(tasks.len(), 2);
+        assert!(
+            tasks
+                .iter()
+                .all(|task| task.status == aiboard_core::TaskStatus::Backlog
+                    && task.assigned_agent == goal.agent
+                    && task.model == goal.model)
+        );
+        assert!(
+            tasks
+                .iter()
+                .any(|task| task.description.contains("Allowed scope")
+                    && task.description.contains("Excluded scope")
+                    && task.description.contains("Hint"))
+        );
     }
 
     #[test]

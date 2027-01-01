@@ -100,6 +100,36 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         ),
         InputMode::EditTaskTitle | InputMode::EditTaskDescription => draw_task_editor(frame, app),
         InputMode::EditTaskDependencies => draw_task_dependencies(frame, app),
+        InputMode::SubtasksManager => draw_subtasks_manager_modal(frame, app),
+        InputMode::NewSubtaskTitle => draw_text_input_modal(
+            frame,
+            app,
+            " New Sub-task — Step 1/2: Title ",
+            "Enter sub-task title · Enter next · Esc back",
+            ACCENT_CYAN,
+        ),
+        InputMode::NewSubtaskDescription => draw_text_input_modal(
+            frame,
+            app,
+            " New Sub-task — Step 2/2: Details (optional) ",
+            "Brief or acceptance notes · Enter save · Esc back",
+            ACCENT_CYAN,
+        ),
+        InputMode::EditSubtaskTitle => draw_text_input_modal(
+            frame,
+            app,
+            " Edit Sub-task — Step 1/2: Title ",
+            "Edit title · Enter next · Esc back",
+            ACCENT_AMBER,
+        ),
+        InputMode::EditSubtaskDescription => draw_text_input_modal(
+            frame,
+            app,
+            " Edit Sub-task — Step 2/2: Details ",
+            "Edit details · Enter save · Esc back",
+            ACCENT_AMBER,
+        ),
+        InputMode::ConfirmDeleteSubtask => draw_confirm_delete_subtask_modal(frame, app),
         InputMode::ConfirmDeleteTask => draw_confirm_delete_modal(frame, app),
         InputMode::SelectModel => draw_model_picker_modal(frame, app),
         InputMode::CustomModelInput => draw_text_input_modal(
@@ -287,28 +317,28 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
                     && (!app.show_goal_details || !goal_approval_is_current(goal, pinned))
                 {
                     draw_compact_goal_approval(frame, goal, pinned, limits);
-                    return;
+                } else {
+                    let area = centered_rect(90, 86, frame.area());
+                    let elapsed = app.goal_elapsed_label();
+                    let view = crate::goal_ui::GoalInspectorView {
+                        goal,
+                        pinned,
+                        verifications: &app.goal_verifications,
+                        live_phase: app.goal_live_phase.as_deref(),
+                        live_output: &app.goal_live_output,
+                        worktree_diff: &app.goal_worktree_diff,
+                        worktree_patch: &app.goal_worktree_patch,
+                        show_code_diff: app.goal_show_code_diff,
+                        diff_state: &app.goal_diff_state,
+                        spinner: app.spinner_frame(),
+                        pulse: app.pulse_bar(),
+                        elapsed: &elapsed,
+                        is_running: app.is_goal_running(),
+                        scroll: app.goal_modal_scroll,
+                        limits: &limits,
+                    };
+                    crate::goal_ui::draw_goal_inspector_modal(frame, &view, area);
                 }
-                let area = centered_rect(90, 86, frame.area());
-                let elapsed = app.goal_elapsed_label();
-                let view = crate::goal_ui::GoalInspectorView {
-                    goal,
-                    pinned,
-                    verifications: &app.goal_verifications,
-                    live_phase: app.goal_live_phase.as_deref(),
-                    live_output: &app.goal_live_output,
-                    worktree_diff: &app.goal_worktree_diff,
-                    worktree_patch: &app.goal_worktree_patch,
-                    show_code_diff: app.goal_show_code_diff,
-                    diff_state: &app.goal_diff_state,
-                    spinner: app.spinner_frame(),
-                    pulse: app.pulse_bar(),
-                    elapsed: &elapsed,
-                    is_running: app.is_goal_running(),
-                    scroll: app.goal_modal_scroll,
-                    limits: &limits,
-                };
-                crate::goal_ui::draw_goal_inspector_modal(frame, &view, area);
             }
         }
         InputMode::GoalCriteria => draw_goal_criteria_modal(frame, app),
@@ -340,6 +370,99 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         | InputMode::FileEdit
         | InputMode::FileFind => {}
     }
+
+    apply_mouse_selection_overlay(frame, app);
+}
+
+fn is_vertical_box_border(sym: &str) -> bool {
+    matches!(
+        sym,
+        "│" | "┃" | "║" | "┌" | "┐" | "└" | "┘" | "├" | "┤" | "╭" | "╮" | "╰" | "╯"
+    )
+}
+
+fn apply_mouse_selection_overlay(frame: &mut Frame<'_>, app: &App) {
+    let Some((raw_a, raw_b)) = app.mouse_selection else {
+        return;
+    };
+    if raw_a == raw_b {
+        return;
+    }
+    let buf = frame.buffer_mut();
+    let area = buf.area;
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let clamp = |(c, r): (u16, u16)| {
+        (
+            c.clamp(area.x, area.right().saturating_sub(1)),
+            r.clamp(area.y, area.bottom().saturating_sub(1)),
+        )
+    };
+    let a = clamp(raw_a);
+    let b = clamp(raw_b);
+    let ((c1, r1), (c2, r2)) = if (a.1, a.0) <= (b.1, b.0) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+
+    // Detect inner horizontal bounds of the pane where the selection started so
+    // multi-line drags inside Chat/Output/Inspector never grab sidebar text or borders.
+    let mut left_bound = area.x;
+    for x in (area.x..c1).rev() {
+        if let Some(cell) = buf.cell((x, r1))
+            && is_vertical_box_border(cell.symbol())
+        {
+            left_bound = x.saturating_add(1);
+            break;
+        }
+    }
+    let mut right_bound = area.right().saturating_sub(1);
+    for x in c1.saturating_add(1)..area.right() {
+        if let Some(cell) = buf.cell((x, r1))
+            && is_vertical_box_border(cell.symbol())
+        {
+            right_bound = x.saturating_sub(1);
+            break;
+        }
+    }
+    if left_bound > right_bound {
+        left_bound = area.x;
+        right_bound = area.right().saturating_sub(1);
+    }
+
+    let sel_bg = Color::Rgb(56, 86, 132);
+    let mut lines_out: Vec<String> = Vec::new();
+    for y in r1..=r2 {
+        let row_start = if y == r1 {
+            c1.max(left_bound)
+        } else {
+            left_bound
+        };
+        let row_end = if y == r2 {
+            c2.min(right_bound)
+        } else {
+            right_bound
+        };
+        if row_start > row_end {
+            lines_out.push(String::new());
+            continue;
+        }
+        let mut line = String::new();
+        for x in row_start..=row_end {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                let sym = cell.symbol().to_string();
+                cell.set_bg(sel_bg);
+                if !sym.is_empty() && !is_vertical_box_border(&sym) {
+                    line.push_str(&sym);
+                }
+            }
+        }
+        lines_out.push(line.trim_end().to_string());
+    }
+    let extracted = lines_out.join("\n").trim_matches('\n').to_string();
+    *app.selected_screen_text.borrow_mut() = extracted;
 }
 
 fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -605,6 +728,27 @@ fn draw_board_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     } else if app.is_task_running(&task.id) {
                         meta_label.insert_str(0, "Running · ");
                     }
+                    let (sub_done, sub_total) = app.subtask_counts(&task.id);
+                    if sub_total > 0 {
+                        let pipe_tag = match &app.active_subtask_pipeline {
+                            Some(p) if p.parent_task_id == task.id => match p.phase {
+                                crate::subtask_pipeline::PipelinePhase::ExecutingSubtask {
+                                    ..
+                                } => " ●",
+                                crate::subtask_pipeline::PipelinePhase::ReviewingSubtask {
+                                    ..
+                                } => " ◎",
+                                crate::subtask_pipeline::PipelinePhase::FinalIntegrationReview => {
+                                    " ◎"
+                                }
+                            },
+                            _ => "",
+                        };
+                        meta_label = format!(
+                            "  ↳ {sub_done}/{sub_total}{pipe_tag} · {}",
+                            meta_label.trim_start()
+                        );
+                    }
                     if !task.attachments.is_empty() {
                         meta_label.push_str(&format!(" · 📎{}", task.attachments.len()));
                     }
@@ -729,14 +873,23 @@ fn draw_output_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
         } else {
             App::format_attachment_chips(&task.attachments, 3)
         };
+        let (sub_done, sub_total) = app.subtask_counts(task.id.as_str());
+        let subtask_line = if sub_total > 0 {
+            format!(
+                "\n- **Sub-tasks:** `{sub_done}/{sub_total}` Done (`T` manage order · `r` run supervised pipeline)"
+            )
+        } else {
+            "\n- **Sub-tasks:** `none` (press `T` to add ordered sub-tasks)".to_string()
+        };
         Cow::Owned(format!(
-            "### {}\n- **Agent:** `{}`  ·  **Model:** `{}`  ·  **Skill:** `{}`  ·  **Role:** `{}`\n- **Files:** `{}`\n{}",
+            "### {}\n- **Agent:** `{}`  ·  **Model:** `{}`  ·  **Skill:** `{}`  ·  **Role:** `{}`\n- **Files:** `{}`{}\n{}",
             task.title,
             task.assigned_agent,
             model_label,
             skill_label,
             task.role,
             files_label,
+            subtask_line,
             task.description
         ))
     } else {
@@ -2936,6 +3089,218 @@ fn draw_confirm_delete_goal_modal(frame: &mut Frame<'_>, app: &App) {
     frame.render_widget(modal, area);
 }
 
+fn draw_confirm_delete_subtask_modal(frame: &mut Frame<'_>, app: &App) {
+    let title = app
+        .selected_subtask()
+        .map(|t| t.title.as_str())
+        .unwrap_or("selected sub-task");
+    let area = crate::key_registry::content_modal_rect(frame.area(), 4, 58);
+    frame.render_widget(Clear, area);
+    let body = Paragraph::new(vec![
+        Line::from(vec![
+            Span::styled("Delete sub-task ", Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(
+                format!("`{title}`"),
+                Style::default().fg(ACCENT_RED).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("?", Style::default().fg(TEXT_PRIMARY)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "[y/Enter] Delete   [n/Esc] Cancel",
+            Style::default().fg(TEXT_MUTED),
+        )),
+    ])
+    .wrap(Wrap { trim: false })
+    .block(theme::modal_block(" Confirm Delete Sub-task ", ACCENT_RED));
+    frame.render_widget(body, area);
+}
+
+fn draw_subtasks_manager_modal(frame: &mut Frame<'_>, app: &App) {
+    let parent_id = app.subtask_parent_id.as_deref().unwrap_or("");
+    let parent = app.tasks.iter().find(|t| t.id == parent_id);
+    let parent_title = parent.map(|t| t.title.as_str()).unwrap_or("Parent Task");
+    let supervisor_agent = parent
+        .map(|t| {
+            if t.model.is_empty() {
+                t.assigned_agent.clone()
+            } else {
+                format!("{}:{}", t.assigned_agent, t.model)
+            }
+        })
+        .unwrap_or_else(|| "codex".to_string());
+    let subtasks = app.subtasks_for(parent_id);
+    let done_cnt = subtasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Done)
+        .count();
+
+    let area = centered_rect(82, 72, frame.area());
+    frame.render_widget(Clear, area);
+
+    let title = format!(
+        " Sub-tasks · {} ({}/{}) · Supervisor: {} ",
+        truncate_with_ellipsis(parent_title, 30),
+        done_cnt,
+        subtasks.len(),
+        supervisor_agent
+    );
+    let outer = theme::modal_block(title, ACCENT_CYAN);
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(4),
+            Constraint::Length(2),
+        ])
+        .split(inner);
+
+    let mode_line = Line::from(vec![
+        Span::styled(
+            " SEQUENTIAL ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " Runs 1→2→3 in order (zero collisions) · Per-step Supervisor Gate + Final Integration Review",
+            Style::default().fg(TEXT_SECONDARY),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(mode_line), rows[0]);
+
+    let list_inner_w = rows[1].width.saturating_sub(2) as usize;
+    let lines: Vec<Line<'_>> = if subtasks.is_empty() {
+        vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "No sub-tasks yet. Press `a` to add ordered steps under this parent task.",
+                Style::default().fg(TEXT_PRIMARY),
+            )),
+            Line::from(Span::styled(
+                "When you press `r`, each sub-task runs in order and the parent agent reviews every step before unlocking the next.",
+                Style::default().fg(TEXT_MUTED),
+            )),
+        ]
+    } else {
+        let active_phase = app
+            .active_subtask_pipeline
+            .as_ref()
+            .filter(|p| p.parent_task_id == parent_id)
+            .map(|p| &p.phase);
+        subtasks
+            .iter()
+            .enumerate()
+            .map(|(idx, sub)| {
+                let is_sel = idx == app.subtask_selected;
+                let bg = if is_sel {
+                    SURFACE_CARD_ACTIVE
+                } else {
+                    Color::Reset
+                };
+                let (icon, icon_color, phase_tag) = match active_phase {
+                    Some(crate::subtask_pipeline::PipelinePhase::ExecutingSubtask {
+                        subtask_id,
+                        revision,
+                    }) if subtask_id == &sub.id => (
+                        "●",
+                        BORDER_LIVE,
+                        if *revision > 0 {
+                            format!(" running rev {revision}")
+                        } else {
+                            " running".to_string()
+                        },
+                    ),
+                    Some(crate::subtask_pipeline::PipelinePhase::ReviewingSubtask {
+                        subtask_id,
+                        ..
+                    }) if subtask_id == &sub.id => {
+                        ("◎", ACCENT_AMBER, " supervisor reviewing".to_string())
+                    }
+                    _ => match sub.status {
+                        TaskStatus::Done => ("✓", ACCENT_GREEN, " done".to_string()),
+                        TaskStatus::Review => ("!", ACCENT_AMBER, " needs review".to_string()),
+                        TaskStatus::InProgress => ("●", ACCENT_CYAN, " in progress".to_string()),
+                        TaskStatus::Backlog => ("○", TEXT_MUTED, String::new()),
+                    },
+                };
+                let budget = list_inner_w.saturating_sub(26).max(14);
+                let short_title = truncate_with_ellipsis(&sub.title, budget);
+                Line::from(vec![
+                    Span::styled(
+                        if is_sel { "▌ " } else { "  " },
+                        Style::default().fg(ACCENT_PRIMARY).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{:>2}. ", idx + 1),
+                        Style::default().fg(TEXT_MUTED).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{icon} "),
+                        Style::default()
+                            .fg(icon_color)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        short_title,
+                        Style::default()
+                            .fg(TEXT_PRIMARY)
+                            .bg(bg)
+                            .add_modifier(if is_sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(
+                        format!("  [{}]", sub.assigned_agent),
+                        Style::default().fg(ACCENT_PRIMARY).bg(bg),
+                    ),
+                    Span::styled(phase_tag, Style::default().fg(icon_color).bg(bg)),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines), rows[1]);
+
+    let footer = Line::from(vec![
+        Span::styled(
+            " [a] ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_GREEN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Add  ", Style::default().fg(TEXT_PRIMARY)),
+        Span::styled(
+            " [K/J] ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Order  ", Style::default().fg(TEXT_PRIMARY)),
+        Span::styled(
+            " [r] ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_MAGENTA)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Run Pipeline  ", Style::default().fg(TEXT_PRIMARY)),
+        Span::styled(
+            "[e] Edit · [d] Del · [A] Agent · [Enter] Output · [Esc] Back",
+            Style::default().fg(TEXT_MUTED),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(footer), rows[2]);
+}
+
 fn draw_confirm_delete_modal(frame: &mut Frame<'_>, app: &App) {
     let area = crate::key_registry::content_modal_rect(frame.area(), 4, 58);
     frame.render_widget(Clear, area);
@@ -3700,8 +4065,12 @@ fn timeline_lines(source: &str, limit: usize) -> Vec<&str> {
             else {
                 return false;
             };
+            let kind = action.split(" · ").next().unwrap_or(action);
             time.parse::<u64>().is_ok()
-                && matches!(action, "Read" | "Write" | "Edit" | "Run" | "Search")
+                && matches!(
+                    kind,
+                    "Read" | "Write" | "Edit" | "Run" | "Search" | "Agent" | "Done" | "Failed"
+                )
         })
         .take(limit.min(64))
         .collect();
@@ -3734,8 +4103,8 @@ fn draw_timeline(frame: &mut Frame<'_>, app: &App) {
         )
     };
     let area = frame.area();
-    let width = area.width.saturating_sub(2).min(72);
-    let height = area.height.saturating_sub(2).min(14);
+    let width = area.width.saturating_sub(2).min(96);
+    let height = area.height.saturating_sub(2).min(16);
     let rect = Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
@@ -3779,8 +4148,11 @@ fn draw_timeline(frame: &mut Frame<'_>, app: &App) {
 #[test]
 fn timeline_bounded_distinct_runs() {
     assert_eq!(
-        timeline_lines("[activity +2s] Read\n[activity +3s] Run\nmalformed", 1),
-        vec!["[activity +3s] Run"]
+        timeline_lines(
+            "[activity +2s] Read · src/main.rs\n[activity +3s] Run · cargo test\nmalformed",
+            1
+        ),
+        vec!["[activity +3s] Run · cargo test"]
     );
     assert!(timeline_lines("Read the plan", 4).is_empty());
 }
@@ -3871,90 +4243,254 @@ fn draw_run_history(frame: &mut Frame<'_>, app: &App) {
 }
 
 fn draw_task_transcript(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let [heading, body, controls] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(0),
-        Constraint::Length(1),
-    ])
-    .areas(area);
     let show_live = app.input_mode == InputMode::ViewLiveOutput && app.is_selected_task_running();
     let log = app.active_output_text();
     let text = if log.is_empty() {
         if show_live {
-            "Waiting for task output"
+            "Waiting for task output..."
         } else {
-            "No output recorded for this task"
+            "No output recorded for this task."
         }
     } else {
         log
     };
-    let heading_line = Line::from(vec![
-        Span::styled(
-            " Task Output ",
+
+    let compact = area.height < 12;
+    let [heading_area, body_area, controls_area] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(4),
+        Constraint::Length(if compact { 1 } else { 3 }),
+    ])
+    .areas(area);
+
+    // 1. Framed Header Card (Status pill + attempt/agent/duration + task title + quota)
+    let (badge_label, badge_bg, header_border) = if show_live {
+        (" ● RUNNING ", BORDER_LIVE, BORDER_LIVE)
+    } else if let Some(run) = &app.output_view_run {
+        match run.status {
+            aiboard_core::RunStatus::Passed => (" ✓ PASSED ", ACCENT_GREEN, ACCENT_GREEN),
+            aiboard_core::RunStatus::Failed | aiboard_core::RunStatus::Unavailable => {
+                (" ✖ FAILED ", ACCENT_RED, BORDER_DANGER)
+            }
+            aiboard_core::RunStatus::Timeout => (" ⏱ TIMEOUT ", ACCENT_AMBER, ACCENT_AMBER),
+            aiboard_core::RunStatus::Cancelled => (" ⊘ CANCELLED ", TEXT_MUTED, BORDER_MUTED),
+            aiboard_core::RunStatus::Running => (" ● RUNNING ", BORDER_LIVE, BORDER_LIVE),
+        }
+    } else {
+        (" TASK ", ACCENT_PRIMARY, BORDER_MUTED)
+    };
+
+    let header_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(header_border))
+        .title(" Task Output ")
+        .title_style(
             Style::default()
                 .fg(ACCENT_CYAN)
                 .add_modifier(Modifier::BOLD),
+        )
+        .padding(Padding::horizontal(1));
+    let header_inner = header_block.inner(heading_area);
+    frame.render_widget(header_block, heading_area);
+
+    let mut header_spans = vec![
+        Span::styled(
+            badge_label,
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(badge_bg)
+                .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(
-            app.output_view_run
-                .as_ref()
-                .map_or_else(String::new, |run| {
-                    format!("#{} {} · ", run.attempt, run.status.as_str())
-                }),
-        ),
-        Span::raw(app.output_view_task_title.as_str()),
-    ]);
+        Span::raw(" "),
+    ];
+    if show_live {
+        header_spans.push(Span::styled(
+            format!("{}  ·  ", app.elapsed_label()),
+            Style::default().fg(BORDER_LIVE),
+        ));
+    } else if let Some(run) = &app.output_view_run {
+        let dur = format_human_duration_ms(run.duration_ms as f64);
+        header_spans.push(Span::styled(
+            format!("#{} · {} · {}  ·  ", run.attempt, run.agent, dur),
+            Style::default().fg(TEXT_SECONDARY),
+        ));
+    }
+    header_spans.push(Span::styled(
+        app.output_view_task_title.as_str(),
+        Style::default()
+            .fg(TEXT_PRIMARY)
+            .add_modifier(Modifier::BOLD),
+    ));
+    let heading_line = Line::from(header_spans);
     if let Some((agent, model)) = app.task_limits_target() {
         let limits = app.inline_provider_limits(agent, model);
-        let (title, quota) = split_limits_line(heading, &limits, 26);
-        frame.render_widget(Paragraph::new(heading_line), title);
-        render_limits_line(frame, quota, limits);
+        let (title_rect, quota_rect) = split_limits_line(header_inner, &limits, 26);
+        frame.render_widget(Paragraph::new(heading_line), title_rect);
+        render_limits_line(frame, quota_rect, limits);
     } else {
-        frame.render_widget(Paragraph::new(heading_line), heading);
+        frame.render_widget(Paragraph::new(heading_line), header_inner);
     }
+
+    // 2. Framed Scrollable Output Body
+    let body_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if show_live { BORDER_LIVE } else { BORDER_FOCUS }))
+        .padding(Padding::horizontal(1));
+    let body_inner = body_block.inner(body_area);
 
     let mut layout = app.output_layout.borrow_mut();
     let empty_context = crate::markdown::OutputContext::default();
     let prefix = app.active_output_context().unwrap_or(&empty_context);
     let rows = layout.rows(
         text,
-        usize::from(body.width).max(1),
+        usize::from(body_inner.width).max(1),
         !app.show_raw_output,
         prefix,
     );
-    let visible_rows = usize::from(body.height);
-    let last_scroll = rows.len().saturating_sub(visible_rows.max(1));
+    let total_rows = rows.len();
+    let visible_rows = usize::from(body_inner.height);
+    let last_scroll = total_rows.saturating_sub(visible_rows.max(1));
     app.output_last_scroll.set(last_scroll);
     let scroll = if app.output_follow_tail {
         last_scroll
     } else {
         app.output_scroll.min(last_scroll)
     };
-    let end = scroll.saturating_add(visible_rows).min(rows.len());
+    let end = scroll.saturating_add(visible_rows).min(total_rows);
+
+    let mode_tag = if app.show_raw_output { "Raw" } else { "Clean" };
+    let scroll_badge = if total_rows == 0 {
+        format!(" {mode_tag} ")
+    } else if app.output_follow_tail || end >= total_rows {
+        format!(" {mode_tag} · {total_rows} lines · Bottom ")
+    } else {
+        format!(" {mode_tag} · {}–{end}/{total_rows} ", scroll + 1)
+    };
+    let body_block = body_block
+        .title(Line::from(Span::styled(
+            scroll_badge,
+            Style::default().fg(TEXT_MUTED),
+        )))
+        .title_alignment(ratatui::layout::Alignment::Right);
+    frame.render_widget(body_block, body_area);
     frame.render_widget(
         Paragraph::new(rows[scroll..end].to_vec()).style(Style::default().fg(TEXT_PRIMARY)),
-        body,
+        body_inner,
     );
 
-    let view = if app.show_raw_output {
-        "v clean"
-    } else {
-        "v raw"
-    };
-    let hints = if show_live {
-        format!(
-            " Esc back · {view} · x stop · {}",
-            app.task_activity_label()
-        )
+    // 3. Framed Contextual Action Bar
+    let view_label = if app.show_raw_output { "Clean" } else { "Raw" };
+    let action_line = if show_live {
+        let latest_step = timeline_lines(text, 1)
+            .into_iter()
+            .next()
+            .and_then(|l| l.split_once("s] ").map(|(_, rest)| rest));
+        let mut spans = vec![
+            Span::styled(
+                " [x] ",
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_RED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Stop  ", Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(
+                " [t] ",
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Timeline  ", Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(
+                format!("[y] Copy · [v] {view_label} · [Esc] Back"),
+                Style::default().fg(TEXT_MUTED),
+            ),
+        ];
+        if let Some(step) = latest_step {
+            let short_step = truncate_with_ellipsis(step, 36);
+            spans.push(Span::styled("  ·  Now: ", Style::default().fg(TEXT_MUTED)));
+            spans.push(Span::styled(short_step, Style::default().fg(ACCENT_AMBER)));
+        }
+        Line::from(spans)
     } else if app.can_approve_task() {
-        format!(" Esc back · D Diff · H History · a Approve · {view} ")
+        Line::from(vec![
+            Span::styled(
+                " [a] ",
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_GREEN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Approve  ", Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(
+                " [D] ",
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Diff  ", Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(
+                " [H] ",
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" History  ", Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(
+                format!("[y] Copy · [v] {view_label} · [Esc] Back"),
+                Style::default().fg(TEXT_MUTED),
+            ),
+        ])
     } else {
-        format!(" Esc back · D Diff · H History · {view} · ↑↓ scroll ")
+        Line::from(vec![
+            Span::styled(
+                " [D] ",
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Diff  ", Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(
+                " [H] ",
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" History  ", Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(
+                " [y] ",
+                Style::default()
+                    .fg(SURFACE_MODAL)
+                    .bg(ACCENT_AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Copy  ", Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(
+                format!("[v] {view_label} · [↑↓/g/G] Scroll · [Esc] Back"),
+                Style::default().fg(TEXT_MUTED),
+            ),
+        ])
     };
-    frame.render_widget(
-        Paragraph::new(hints).style(Style::default().fg(TEXT_MUTED)),
-        controls,
-    );
+
+    if compact {
+        frame.render_widget(Paragraph::new(action_line), controls_area);
+    } else {
+        let controls_bar = Paragraph::new(action_line).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER_MUTED))
+                .padding(Padding::horizontal(1)),
+        );
+        frame.render_widget(controls_bar, controls_area);
+    }
 }
 
 fn goal_approval_is_current(
@@ -4010,6 +4546,9 @@ fn draw_compact_goal_approval(
         Line::from(message),
     ];
     let mut panel = theme::modal_block(" Approve Goal ", ACCENT_GREEN).title_bottom(actions);
+    if aiboard_rsi::adlc::approval::enforced() {
+        panel = panel.title_top(" ADLC evidence required ");
+    }
     if Span::raw(limits.as_str()).width() + 17 <= usize::from(area.width) {
         panel = panel.title_top(quota_title(limits));
     }
@@ -6230,5 +6769,85 @@ mod tests {
         let wide_promoted = render_to_string(&app, 120, 40);
         assert!(wide_promoted.contains("Rollback Harness"));
         assert!(wide_promoted.contains("Promoted"));
+    }
+
+    #[test]
+    fn subtasks_manager_modal_add_reorder_and_parent_badge_render() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let parent = Task::new("Build Auth System", "Full auth flow", "codex", "reviewer");
+        db.insert_task(&parent).expect("parent");
+
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        // Open Sub-tasks Manager (`T`)
+        app.handle_key(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT));
+        assert_eq!(app.input_mode, InputMode::SubtasksManager);
+
+        // Add sub-task 1 (`a` -> title -> Enter -> Enter)
+        app.handle_key(KeyEvent::from(KeyCode::Char('a')));
+        for ch in "DB Schema".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+
+        // Add sub-task 2
+        app.handle_key(KeyEvent::from(KeyCode::Char('a')));
+        for ch in "Login API".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+
+        assert_eq!(app.subtasks_for(&parent.id).len(), 2);
+        // Sub-tasks stay hidden from top-level Kanban column clutter
+        assert_eq!(app.tasks_in_col(0).len(), 1);
+
+        // Reorder #2 up (`K`)
+        app.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT));
+        let ordered: Vec<&str> = app
+            .subtasks_for(&parent.id)
+            .into_iter()
+            .map(|t| t.title.as_str())
+            .collect();
+        assert_eq!(ordered, vec!["Login API", "DB Schema"]);
+
+        let modal_wide = render_to_string(&app, 120, 40);
+        let modal_small = render_to_string(&app, 80, 24);
+        assert!(modal_wide.contains("Sub-tasks"));
+        assert!(modal_wide.contains("SEQUENTIAL"));
+        assert!(modal_wide.contains("Login API"));
+        assert!(modal_wide.contains("DB Schema"));
+        assert!(modal_small.contains("Sub-tasks"));
+
+        // Close modal -> Board card shows ↳ 0/2 progress badge
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        let board_view = render_to_string(&app, 120, 40);
+        assert!(board_view.contains("↳ 0/2"));
+    }
+
+    #[test]
+    fn mouse_drag_selects_pane_bounded_text_without_sidebar_noise() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        let task = Task::new(
+            "Copyable Task Title",
+            "Detailed brief text",
+            "agy",
+            "implementer",
+        );
+        app.db.insert_task(&task).expect("task");
+        app.reload().expect("reload");
+
+        // Drag across header row 1 where PILOTBOARD title is rendered
+        app.mouse_selection = Some(((1, 1), (30, 1)));
+        let _ = render_to_string(&app, 100, 30);
+        let extracted = app.selected_screen_text.borrow().clone();
+        assert!(
+            extracted.contains("PILOTBOARD"),
+            "expected PILOTBOARD in selection, got: {extracted:?}"
+        );
     }
 }

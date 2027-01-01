@@ -192,6 +192,8 @@ pub fn run_retrospective_for_project(
             attachments: Vec::new(),
             role: "reviewer".to_string(),
             proposal_id: Some(proposal.id.clone()),
+            parent_task_id: None,
+            subtask_order: 0,
             created_at: now,
             updated_at: now,
         };

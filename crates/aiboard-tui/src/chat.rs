@@ -700,6 +700,8 @@ pub fn build_chat_prompt(
          exact action lines at the end of your reply (as plain lines, NOT inside code fences) so AI Board executes them automatically:\n\
          ```text\n\
          [ACTION:CREATE_TASK] <concise task title> | <optional skill_name> | <optional agent: claude/codex/agy> | <optional model> | <optional comma-separated attached file paths needed for this task> | <one-line task brief with goal, agreed constraints, and completion checks>\n\
+         [ACTION:CREATE_SUBTASK] <parent_task_id or exact parent title> | <sub-task title> | <optional agent: claude/codex/agy> | <optional model> | <one-line sub-task brief>\n\
+         [ACTION:ATTACH_SUBTASK] <parent_task_id or exact parent title> | <existing_task_id> | <optional 0-based order>\n\
          [ACTION:CREATE_GOAL] <concise goal title> | <verify_cmd e.g. cargo test> | <optional agent: claude/codex/agy> | <optional model>\n\
          [ACTION:SPAWN_SUBAGENT] <short role/label> | <prompt> | <optional agent: claude/codex/agy> | <optional model>\n\
          [ACTION:RUN_TERM] <shell command to ask user confirmation before running>\n\
@@ -961,6 +963,79 @@ pub fn execute_agent_actions(
                     extras.join(", ")
                 ));
             }
+        } else if let Some(payload) = line.strip_prefix("[ACTION:CREATE_SUBTASK]") {
+            let parts: Vec<&str> = payload.splitn(5, '|').map(str::trim).collect();
+            let parent_ref = parts.first().copied().unwrap_or("");
+            let title = parts.get(1).copied().unwrap_or("");
+            if parent_ref.is_empty()
+                || title.is_empty()
+                || is_template_placeholder(parent_ref)
+                || is_template_placeholder(title)
+            {
+                continue;
+            }
+            let Some(parent) = resolve_parent_task(db, active_project_id, parent_ref) else {
+                executed.push(format!(
+                    "Skipped sub-task `{title}`: parent `{parent_ref}` not found"
+                ));
+                continue;
+            };
+            let agent = parts
+                .get(2)
+                .copied()
+                .filter(|a| !a.is_empty() && !is_template_placeholder(a))
+                .map(|a| sanitize_agent_name(a, parent.assigned_agent.as_str()))
+                .unwrap_or(parent.assigned_agent.as_str());
+            let model = parts
+                .get(3)
+                .copied()
+                .filter(|m| !is_template_placeholder(m))
+                .unwrap_or(parent.model.as_str());
+            let brief = parts
+                .get(4)
+                .copied()
+                .filter(|b| !is_template_placeholder(b))
+                .unwrap_or("");
+            let order = db.next_subtask_order(&parent.id).unwrap_or(0);
+            let mut sub = Task::new_subtask(&parent, title, brief, order);
+            sub.assigned_agent = agent.to_string();
+            sub.model = model.to_string();
+            db.insert_task(&sub)?;
+            executed.push(format!(
+                "Created sub-task #{} `{}` under `{}`",
+                order + 1,
+                sub.title,
+                parent.title
+            ));
+        } else if let Some(payload) = line.strip_prefix("[ACTION:ATTACH_SUBTASK]") {
+            let parts: Vec<&str> = payload.splitn(3, '|').map(str::trim).collect();
+            let parent_ref = parts.first().copied().unwrap_or("");
+            let child_id = parts.get(1).copied().unwrap_or("");
+            if parent_ref.is_empty()
+                || child_id.is_empty()
+                || is_template_placeholder(parent_ref)
+                || is_template_placeholder(child_id)
+            {
+                continue;
+            }
+            let Some(parent) = resolve_parent_task(db, active_project_id, parent_ref) else {
+                executed.push(format!(
+                    "Skipped attach `{child_id}`: parent `{parent_ref}` not found"
+                ));
+                continue;
+            };
+            let order = parts.get(2).and_then(|o| o.parse::<i64>().ok());
+            if db.attach_subtask(&parent.id, child_id, order)? {
+                executed.push(format!(
+                    "Attached `{child_id}` as sub-task under `{}`",
+                    parent.title
+                ));
+            } else {
+                executed.push(format!(
+                    "Could not attach `{child_id}` under `{}` (missing, cross-project, or nested)",
+                    parent.title
+                ));
+            }
         } else if let Some(payload) = line.strip_prefix("[ACTION:CREATE_GOAL]") {
             let parts: Vec<&str> = payload.split('|').map(str::trim).collect();
             let title = parts.first().copied().unwrap_or("");
@@ -1098,6 +1173,20 @@ pub fn parse_chat_job_actions(agent_output: &str, default_agent: &str) -> ChatJo
         }
     }
     actions
+}
+
+fn resolve_parent_task(db: &Database, project_id: &str, parent_ref: &str) -> Option<Task> {
+    if let Ok(Some(task)) = db.get_task(parent_ref)
+        && task.project_id == project_id
+        && task.parent_task_id.is_none()
+    {
+        return Some(task);
+    }
+    let tasks = db.list_tasks_for_project(project_id).ok()?;
+    tasks
+        .into_iter()
+        .rev()
+        .find(|t| t.parent_task_id.is_none() && t.title.eq_ignore_ascii_case(parent_ref))
 }
 
 #[cfg(test)]
@@ -1524,5 +1613,44 @@ And here is a real task:\n\
         // Non-code / research folders must NOT default to silent `true`
         let docs_dir = TempDir::new().expect("docs");
         assert_eq!(detect_default_verify_cmd(docs_dir.path()), None);
+    }
+
+    #[test]
+    fn executes_create_subtask_and_attach_subtask_actions() {
+        let tmp = TempDir::new().expect("tmp");
+        let db = Database::open_in_memory().expect("db");
+        db.ensure_default_project("default", &tmp.path().to_string_lossy())
+            .expect("proj");
+
+        let existing = Task::new(
+            "Existing Backlog Task",
+            "already queued",
+            "agy",
+            "implementer",
+        );
+        db.insert_task(&existing).expect("existing");
+
+        let reply = format!(
+            "Grouped your work:\n\
+             [ACTION:CREATE_TASK] Study Arena Epic | | codex | | | Supervise study arena upgrades\n\
+             [ACTION:ATTACH_SUBTASK] Study Arena Epic | {} | 0\n\
+             [ACTION:CREATE_SUBTASK] Study Arena Epic | Add Speaking Mode | agy | | Implement STT recall\n",
+            existing.id
+        );
+
+        let log = execute_agent_actions(tmp.path(), &db, DEFAULT_PROJECT_ID, &reply)
+            .expect("execute actions");
+        assert_eq!(log.len(), 3);
+
+        let all = db.list_tasks_for_project(DEFAULT_PROJECT_ID).expect("list");
+        let parent = all
+            .iter()
+            .find(|t| t.title == "Study Arena Epic")
+            .expect("parent created");
+        let subs = db.list_subtasks(&parent.id).expect("subs");
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].id, existing.id);
+        assert_eq!(subs[1].title, "Add Speaking Mode");
+        assert_eq!(subs[1].assigned_agent, "agy");
     }
 }

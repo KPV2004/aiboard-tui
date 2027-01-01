@@ -153,6 +153,8 @@ mod tests {
             attachments: vec![],
             role: "implementer".into(),
             proposal_id: None,
+            parent_task_id: None,
+            subtask_order: 0,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

@@ -318,6 +318,21 @@ pub fn draw_goal_banner(frame: &mut Frame<'_>, view: &GoalBannerView<'_>, area: 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+fn adlc_stage(goal: &Goal, phase: Option<&str>) -> &'static str {
+    match goal.status {
+        GoalStatus::Pending if goal.objective.trim().is_empty() => "1 Spec",
+        GoalStatus::Pending => "2 Plan",
+        GoalStatus::Active if phase.is_some_and(|s| s.contains("worker")) => "3 Build",
+        GoalStatus::Active => "4 Verify",
+        GoalStatus::AwaitingFinalSignOff | GoalStatus::PendingMerge => "5 Review",
+        GoalStatus::VerifiedComplete => "6 Feedback",
+        GoalStatus::AwaitingClarification => "Clarify",
+        GoalStatus::Cancelled => "Cancelled",
+        GoalStatus::Failed => "Failed",
+        GoalStatus::PausedBudget | GoalStatus::PausedStuck | GoalStatus::PausedUser => "Paused",
+    }
+}
+
 pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView<'_>, area: Rect) {
     frame.render_widget(Clear, area);
 
@@ -422,6 +437,16 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
         .wrap(Wrap { trim: false })
         .block(
             Block::default()
+                .title(format!(
+                    " ADLC {} · Rev {}{} ",
+                    adlc_stage(view.goal, view.live_phase),
+                    view.goal.goal_revision,
+                    if aiboard_rsi::adlc::approval::enforced() {
+                        " · Evidence required"
+                    } else {
+                        ""
+                    }
+                ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(accent))
@@ -936,4 +961,25 @@ pub fn draw_goal_list_modal(
         ),
     ]);
     frame.render_widget(Paragraph::new(footer), rows[2]);
+}
+
+#[cfg(test)]
+mod adlc_tests {
+    use super::*;
+    #[test]
+    fn inspector_distinguishes_work_from_verification_and_review() {
+        let mut goal = Goal::new("project", "title", "outcome", "manual", "agy", "");
+        assert_eq!(adlc_stage(&goal, None), "2 Plan");
+        goal.status = GoalStatus::Active;
+        assert_eq!(
+            adlc_stage(&goal, Some("Phase 3/4: Iteration 1 worker")),
+            "3 Build"
+        );
+        assert_eq!(
+            adlc_stage(&goal, Some("Phase 5b: Verification gate")),
+            "4 Verify"
+        );
+        goal.status = GoalStatus::AwaitingFinalSignOff;
+        assert_eq!(adlc_stage(&goal, None), "5 Review");
+    }
 }

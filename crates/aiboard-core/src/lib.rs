@@ -418,6 +418,10 @@ pub struct Task {
     pub attachments: Vec<String>,
     pub role: String,
     pub proposal_id: Option<String>,
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    #[serde(default)]
+    pub subtask_order: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -443,9 +447,30 @@ impl Task {
             attachments: Vec::new(),
             role: role.into(),
             proposal_id: None,
+            parent_task_id: None,
+            subtask_order: 0,
             created_at: now,
             updated_at: now,
         }
+    }
+
+    pub fn new_subtask(
+        parent: &Task,
+        title: impl Into<String>,
+        description: impl Into<String>,
+        order: i64,
+    ) -> Self {
+        let mut sub = Self::new(
+            title,
+            description,
+            parent.assigned_agent.clone(),
+            "implementer",
+        );
+        sub.project_id = parent.project_id.clone();
+        sub.model = parent.model.clone();
+        sub.parent_task_id = Some(parent.id.clone());
+        sub.subtask_order = order;
+        sub
     }
 }
 

@@ -264,6 +264,13 @@ impl Database {
         Ok(db)
     }
 
+    /// Open an existing database for reporting without creating or migrating it.
+    pub fn open_read_only(path: &Path) -> Result<Self, DbError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        Ok(Self { conn })
+    }
+
     pub fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
         let db = Self { conn };
@@ -307,6 +314,20 @@ impl Database {
             "tasks",
             "project_id",
             "ALTER TABLE tasks ADD COLUMN project_id TEXT NOT NULL DEFAULT 'proj-default'",
+        )?;
+        self.ensure_column(
+            "tasks",
+            "parent_task_id",
+            "ALTER TABLE tasks ADD COLUMN parent_task_id TEXT",
+        )?;
+        self.ensure_column(
+            "tasks",
+            "subtask_order",
+            "ALTER TABLE tasks ADD COLUMN subtask_order INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id, subtask_order)",
+            [],
         )?;
         self.ensure_column(
             "runs",
@@ -386,8 +407,8 @@ impl Database {
     pub fn insert_task(&self, task: &Task) -> Result<(), DbError> {
         let attachments_json = serde_json::to_string(&task.attachments)?;
         self.conn.execute(
-            "INSERT INTO tasks (id, project_id, title, description, kind, status, assigned_agent, model, skill, attachments, role, proposal_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO tasks (id, project_id, title, description, kind, status, assigned_agent, model, skill, attachments, role, proposal_id, parent_task_id, subtask_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 task.id,
                 task.project_id,
@@ -401,6 +422,8 @@ impl Database {
                 attachments_json,
                 task.role,
                 task.proposal_id,
+                task.parent_task_id,
+                task.subtask_order,
                 task.created_at.to_rfc3339(),
                 task.updated_at.to_rfc3339(),
             ],
@@ -410,7 +433,7 @@ impl Database {
 
     pub fn list_tasks(&self) -> Result<Vec<Task>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, title, description, kind, status, assigned_agent, model, skill, attachments, role, proposal_id, created_at, updated_at
+            "SELECT id, project_id, title, description, kind, status, assigned_agent, model, skill, attachments, role, proposal_id, parent_task_id, subtask_order, created_at, updated_at
              FROM tasks
              ORDER BY created_at ASC",
         )?;
@@ -424,10 +447,10 @@ impl Database {
 
     pub fn list_tasks_for_project(&self, project_id: &str) -> Result<Vec<Task>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, title, description, kind, status, assigned_agent, model, skill, attachments, role, proposal_id, created_at, updated_at
+            "SELECT id, project_id, title, description, kind, status, assigned_agent, model, skill, attachments, role, proposal_id, parent_task_id, subtask_order, created_at, updated_at
              FROM tasks
              WHERE project_id = ?1
-             ORDER BY created_at ASC",
+             ORDER BY subtask_order ASC, created_at ASC",
         )?;
         let rows = stmt.query_map(params![project_id], row_to_task)?;
         let mut out = Vec::new();
@@ -437,9 +460,109 @@ impl Database {
         Ok(out)
     }
 
+    pub fn list_subtasks(&self, parent_task_id: &str) -> Result<Vec<Task>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, title, description, kind, status, assigned_agent, model, skill, attachments, role, proposal_id, parent_task_id, subtask_order, created_at, updated_at
+             FROM tasks
+             WHERE parent_task_id = ?1
+             ORDER BY subtask_order ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![parent_task_id], row_to_task)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    pub fn next_subtask_order(&self, parent_task_id: &str) -> Result<i64, DbError> {
+        let next: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(subtask_order) + 1, 0) FROM tasks WHERE parent_task_id = ?1",
+            params![parent_task_id],
+            |row| row.get(0),
+        )?;
+        Ok(next)
+    }
+
+    /// Attaches an existing task as an ordered sub-task under `parent_task_id`.
+    /// Rejects self-attachment, cross-project attachment, or nesting deeper than 1 level.
+    pub fn attach_subtask(
+        &self,
+        parent_task_id: &str,
+        subtask_id: &str,
+        order: Option<i64>,
+    ) -> Result<bool, DbError> {
+        if parent_task_id == subtask_id {
+            return Ok(false);
+        }
+        let Some(parent) = self.get_task(parent_task_id)? else {
+            return Ok(false);
+        };
+        let Some(child) = self.get_task(subtask_id)? else {
+            return Ok(false);
+        };
+        if parent.project_id != child.project_id || parent.parent_task_id.is_some() {
+            return Ok(false);
+        }
+        if !self.list_subtasks(subtask_id)?.is_empty() {
+            return Ok(false);
+        }
+        let target_order = match order {
+            Some(o) if o >= 0 => o,
+            _ => self.next_subtask_order(parent_task_id)?,
+        };
+        let changed = self.conn.execute(
+            "UPDATE tasks SET parent_task_id = ?1, subtask_order = ?2, updated_at = ?3 WHERE id = ?4",
+            params![
+                parent_task_id,
+                target_order,
+                Utc::now().to_rfc3339(),
+                subtask_id
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn reorder_subtask(
+        &self,
+        parent_task_id: &str,
+        subtask_id: &str,
+        move_up: bool,
+    ) -> Result<bool, DbError> {
+        let mut siblings = self.list_subtasks(parent_task_id)?;
+        let Some(pos) = siblings.iter().position(|t| t.id == subtask_id) else {
+            return Ok(false);
+        };
+        let target = if move_up {
+            if pos == 0 {
+                return Ok(false);
+            }
+            pos - 1
+        } else {
+            if pos + 1 >= siblings.len() {
+                return Ok(false);
+            }
+            pos + 1
+        };
+        siblings.swap(pos, target);
+        let now = Utc::now().to_rfc3339();
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        for (idx, sub) in siblings.iter().enumerate() {
+            tx.execute(
+                "UPDATE tasks SET subtask_order = ?1, updated_at = ?2 WHERE id = ?3",
+                params![i64::try_from(idx).unwrap_or(0), &now, &sub.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn get_task(&self, id: &str) -> Result<Option<Task>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, title, description, kind, status, assigned_agent, model, skill, attachments, role, proposal_id, created_at, updated_at
+            "SELECT id, project_id, title, description, kind, status, assigned_agent, model, skill, attachments, role, proposal_id, parent_task_id, subtask_order, created_at, updated_at
              FROM tasks WHERE id = ?1",
         )?;
         let row = stmt.query_row(params![id], row_to_task).optional()?;
@@ -598,8 +721,13 @@ impl Database {
     }
 
     pub fn delete_task(&self, id: &str) -> Result<(), DbError> {
-        self.conn
-            .execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        tx.execute("DELETE FROM tasks WHERE parent_task_id = ?1", params![id])?;
+        tx.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1356,8 +1484,10 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Task, DbError
     let attachments_raw: String = row.get(9)?;
     let role: String = row.get(10)?;
     let proposal_id: Option<String> = row.get(11)?;
-    let created_raw: String = row.get(12)?;
-    let updated_raw: String = row.get(13)?;
+    let parent_task_id: Option<String> = row.get(12)?;
+    let subtask_order: i64 = row.get(13)?;
+    let created_raw: String = row.get(14)?;
+    let updated_raw: String = row.get(15)?;
 
     Ok((|| {
         let attachments: Vec<String> = serde_json::from_str(&attachments_raw).unwrap_or_default();
@@ -1374,6 +1504,8 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Task, DbError
             attachments,
             role,
             proposal_id,
+            parent_task_id,
+            subtask_order,
             created_at: parse_utc(&created_raw)?,
             updated_at: parse_utc(&updated_raw)?,
         })
@@ -2025,5 +2157,41 @@ mod tests {
         assert!(!active.quarantined);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subtasks_crud_reordering_and_cascade_delete() {
+        let db = Database::open_in_memory().expect("db");
+        let parent = Task::new("Build Auth Epic", "End-to-end auth", "codex", "reviewer");
+        db.insert_task(&parent).expect("insert parent");
+
+        let s1 = Task::new_subtask(&parent, "Create users table", "schema", 0);
+        let s2 = Task::new_subtask(&parent, "Add login endpoint", "api", 1);
+        let s3 = Task::new_subtask(&parent, "Build login UI", "ui", 2);
+        db.insert_task(&s1).expect("s1");
+        db.insert_task(&s2).expect("s2");
+        db.insert_task(&s3).expect("s3");
+
+        assert_eq!(db.next_subtask_order(&parent.id).expect("next"), 3);
+        let list = db.list_subtasks(&parent.id).expect("list");
+        let titles: Vec<&str> = list.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["Create users table", "Add login endpoint", "Build login UI"]
+        );
+
+        // Move #3 up -> becomes #2
+        assert!(db.reorder_subtask(&parent.id, &s3.id, true).expect("up"));
+        let list2 = db.list_subtasks(&parent.id).expect("list2");
+        let titles2: Vec<&str> = list2.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles2,
+            vec!["Create users table", "Build login UI", "Add login endpoint"]
+        );
+
+        // Deleting parent cascades to all sub-tasks
+        db.delete_task(&parent.id).expect("delete parent");
+        assert!(db.list_subtasks(&parent.id).expect("after del").is_empty());
+        assert!(db.get_task(&s1.id).expect("s1 gone").is_none());
     }
 }

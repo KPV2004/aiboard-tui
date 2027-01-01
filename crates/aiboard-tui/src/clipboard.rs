@@ -219,6 +219,50 @@ fn try_read_os_text() -> Option<String> {
     }
 }
 
+/// Copies plain text to the OS clipboard (macOS: `pbcopy`, Windows: `clip`,
+/// Linux: `wl-copy` / `xclip` / `xsel`).
+pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(target_os = "windows")]
+    let candidates: &[(&str, &[&str])] = &[("clip", &[])];
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+
+    let mut last_err = "no clipboard utility found".to_string();
+    for (prog, args) in candidates {
+        match Command::new(prog)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take()
+                    && let Err(err) = stdin.write_all(text.as_bytes())
+                {
+                    last_err = err.to_string();
+                    continue;
+                }
+                match child.wait() {
+                    Ok(status) if status.success() => return Ok(()),
+                    Ok(status) => last_err = format!("{prog} exited with {status}"),
+                    Err(err) => last_err = err.to_string(),
+                }
+            }
+            Err(err) => last_err = err.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

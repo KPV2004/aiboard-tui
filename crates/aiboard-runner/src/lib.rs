@@ -463,6 +463,7 @@ impl AgentRunner for SubprocessRunner {
             .env_remove("GIT_SSH_COMMAND")
             .env_remove("GIT_ASKPASS")
             .env_remove("SSH_ASKPASS")
+            .env_remove("AIBOARD_ADLC_EVIDENCE_DIR")
             .env("AIBOARD_WORKER_SUBPROCESS", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -519,7 +520,13 @@ impl AgentRunner for SubprocessRunner {
                 break RunStatus::Cancelled;
             }
 
-            if !req.timeout.is_zero() && last_activity.elapsed() >= req.timeout {
+            // Goal verification has a wall-clock budget even when the command keeps printing.
+            let elapsed = if req.role == "verifier" {
+                started.elapsed()
+            } else {
+                last_activity.elapsed()
+            };
+            if !req.timeout.is_zero() && elapsed >= req.timeout {
                 kill_process_group(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
@@ -586,6 +593,9 @@ pub struct StreamJsonDecoder {
     line_buf: String,
     emitted_delta: bool,
     started: Instant,
+    pending_tool_name: Option<String>,
+    pending_tool_json: String,
+    seen_active_steps: std::collections::HashSet<i64>,
 }
 
 impl StreamJsonDecoder {
@@ -595,6 +605,9 @@ impl StreamJsonDecoder {
             line_buf: String::new(),
             emitted_delta: false,
             started: Instant::now(),
+            pending_tool_name: None,
+            pending_tool_json: String::new(),
+            seen_active_steps: std::collections::HashSet::new(),
         }
     }
 
@@ -611,11 +624,37 @@ impl StreamJsonDecoder {
     }
 
     pub fn finish(&mut self, emit: &mut dyn FnMut(&str)) {
-        if !self.enabled || self.line_buf.is_empty() {
+        if !self.enabled {
             return;
         }
-        let leftover = std::mem::take(&mut self.line_buf);
-        self.process_line(&leftover, emit);
+        if !self.line_buf.is_empty() {
+            let leftover = std::mem::take(&mut self.line_buf);
+            self.process_line(&leftover, emit);
+        }
+        self.flush_pending_tool(emit);
+    }
+
+    fn emit_activity(&self, label: &str, detail: Option<String>, emit: &mut dyn FnMut(&str)) {
+        let secs = self.started.elapsed().as_secs();
+        match detail.filter(|d| !d.is_empty()) {
+            Some(detail) => emit(&format!("\n[activity +{secs}s] {label} · {detail}\n")),
+            None => emit(&format!("\n[activity +{secs}s] {label}\n")),
+        }
+    }
+
+    fn flush_pending_tool(&mut self, emit: &mut dyn FnMut(&str)) {
+        let Some(tool_name) = self.pending_tool_name.take() else {
+            return;
+        };
+        let raw_json = std::mem::take(&mut self.pending_tool_json);
+        let Some(label) = timeline_label(&tool_name) else {
+            return;
+        };
+        let parsed = serde_json::from_str::<serde_json::Value>(&raw_json).ok();
+        let detail = parsed
+            .as_ref()
+            .and_then(|v| extract_tool_detail(label, None, v));
+        self.emit_activity(label, detail, emit);
     }
 
     fn process_line(&mut self, raw_line: &str, emit: &mut dyn FnMut(&str)) {
@@ -629,23 +668,105 @@ impl StreamJsonDecoder {
             return;
         };
 
-        // Emit only fixed labels, never tool arguments or command contents.
-        let tool = match (val["type"].as_str(), val["event"].as_str()) {
-            (Some("stream_event"), _)
-                if val["event"]["type"] == "content_block_start"
-                    && val["event"]["content_block"]["type"] == "tool_use" =>
-            {
-                val["event"]["content_block"]["name"].as_str()
+        let is_input_delta = val["type"].as_str() == Some("stream_event")
+            && val["event"]["type"].as_str() == Some("content_block_delta")
+            && val["event"]["delta"]["type"].as_str() == Some("input_json_delta");
+        if self.pending_tool_name.is_some() && !is_input_delta {
+            self.flush_pending_tool(emit);
+        }
+
+        // Track Claude streaming tool_use blocks across start -> input_json_delta -> stop
+        // so we can show the sanitized target file or command instead of a bare verb.
+        if val["type"].as_str() == Some("stream_event") {
+            match val["event"]["type"].as_str() {
+                Some("content_block_start")
+                    if val["event"]["content_block"]["type"] == "tool_use" =>
+                {
+                    self.flush_pending_tool(emit);
+                    if let Some(name) = val["event"]["content_block"]["name"].as_str() {
+                        let input = &val["event"]["content_block"]["input"];
+                        let has_input = input.as_object().is_some_and(|m| !m.is_empty());
+                        if has_input {
+                            if let Some(label) = timeline_label(name) {
+                                let detail = extract_tool_detail(label, None, input);
+                                self.emit_activity(label, detail, emit);
+                            }
+                        } else {
+                            self.pending_tool_name = Some(name.to_string());
+                            self.pending_tool_json.clear();
+                        }
+                    }
+                }
+                Some("content_block_delta")
+                    if val["event"]["delta"]["type"] == "input_json_delta" =>
+                {
+                    if self.pending_tool_name.is_some()
+                        && self.pending_tool_json.len() < 4096
+                        && let Some(part) = val["event"]["delta"]["partial_json"].as_str()
+                    {
+                        let remaining = 4096usize.saturating_sub(self.pending_tool_json.len());
+                        let take: String = part.chars().take(remaining).collect();
+                        self.pending_tool_json.push_str(&take);
+                    }
+                }
+                Some("content_block_stop") => {
+                    self.flush_pending_tool(emit);
+                }
+                _ => {}
             }
-            (_, Some("step_update")) => val["step_update"]["tool_name"].as_str(),
-            (_, Some("tool_call")) => val["tool_call"]["name"].as_str(),
-            _ => None,
-        };
-        if let Some(label) = tool.and_then(timeline_label) {
-            emit(&format!(
-                "\n[activity +{}s] {label}\n",
-                self.started.elapsed().as_secs()
-            ));
+        }
+
+        // Antigravity (`agy`) tool events (`step_update` / `tool_call`).
+        match val["event"].as_str() {
+            Some("step_update") => {
+                let step = &val["step_update"];
+                if let Some(name) = step["tool_name"].as_str()
+                    && let Some(label) = timeline_label(name)
+                {
+                    let state = step["state"].as_str();
+                    let step_idx = step["step_index"].as_i64();
+                    let detail = extract_agy_step_detail(label, step);
+                    match (state, step_idx) {
+                        (Some("ACTIVE"), Some(idx)) => {
+                            if self.seen_active_steps.insert(idx) {
+                                self.emit_activity(label, detail, emit);
+                            }
+                        }
+                        (Some("DONE" | "ERROR" | "FAILED"), Some(idx)) => {
+                            let had_active = self.seen_active_steps.remove(&idx);
+                            if !had_active {
+                                self.emit_activity(label, detail, emit);
+                            } else if label == "Run" {
+                                let dur = step["duration_seconds"].as_f64().unwrap_or(0.0);
+                                let output = step["tool_info"]["output"].as_str().unwrap_or("");
+                                let failed = state != Some("DONE")
+                                    || (output.contains("Command exited with code ")
+                                        && !output.contains("Command exited with code 0."));
+                                if failed || dur >= 1.5 {
+                                    let kind = if failed { "Failed" } else { "Done" };
+                                    let suffix = match detail {
+                                        Some(d) => format!("{d} ({dur:.1}s)"),
+                                        None => format!("{dur:.1}s"),
+                                    };
+                                    self.emit_activity(kind, Some(suffix), emit);
+                                }
+                            }
+                        }
+                        _ => {
+                            self.emit_activity(label, detail, emit);
+                        }
+                    }
+                }
+            }
+            Some("tool_call") => {
+                if let Some(name) = val["tool_call"]["name"].as_str()
+                    && let Some(label) = timeline_label(name)
+                {
+                    let detail = extract_agy_step_detail(label, &val["tool_call"]);
+                    self.emit_activity(label, detail, emit);
+                }
+            }
+            _ => {}
         }
 
         // 1. Antigravity CLI (`agy --output-format stream-json`)
@@ -721,14 +842,173 @@ impl StreamJsonDecoder {
 
 fn timeline_label(tool: &str) -> Option<&'static str> {
     match tool {
-        "Read" | "read_file" | "view_file" => Some("Read"),
-        "Grep" | "Glob" | "grep_search" | "find_by_name" | "search" => Some("Search"),
-        "Edit" | "MultiEdit" | "replace_file_content" | "multi_replace_file_content" => {
-            Some("Edit")
+        "Read" | "read_file" | "view_file" | "list_dir" => Some("Read"),
+        "Grep" | "Glob" | "grep_search" | "find_by_name" | "search" | "search_web" => {
+            Some("Search")
         }
+        "Edit"
+        | "MultiEdit"
+        | "edit_file"
+        | "replace_file_content"
+        | "multi_replace_file_content" => Some("Edit"),
         "Write" | "write_to_file" | "write_file" => Some("Write"),
-        "Bash" | "run_command" | "execute_command" => Some("Run"),
+        "Bash" | "run_command" | "execute_command" | "manage_task" => Some("Run"),
+        "Task" | "Agent" | "invoke_subagent" => Some("Agent"),
         _ => None,
+    }
+}
+
+fn extract_agy_step_detail(label: &str, obj: &serde_json::Value) -> Option<String> {
+    let tool_info = obj.get("tool_info");
+    let summary = first_non_empty_str(obj, &["tool_summary", "toolSummary", "summary", "title"])
+        .or_else(|| {
+            tool_info.and_then(|ti| {
+                first_non_empty_str(ti, &["tool_summary", "toolSummary", "summary", "title"])
+            })
+        });
+    let args_val = tool_info
+        .and_then(|ti| {
+            ti.get("parameters")
+                .or_else(|| ti.get("args"))
+                .or_else(|| ti.get("input"))
+        })
+        .or_else(|| obj.get("parameters"))
+        .or_else(|| obj.get("args"))
+        .or_else(|| obj.get("tool_args"))
+        .or_else(|| obj.get("arguments"))
+        .or_else(|| obj.get("input"));
+    let parsed_str_args = args_val
+        .and_then(|v| v.as_str())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    let args_ref = parsed_str_args.as_ref().or(args_val).unwrap_or(obj);
+    extract_tool_detail(label, summary, args_ref)
+        .or_else(|| extract_tool_detail(label, summary, obj))
+}
+
+fn first_non_empty_str<'a>(obj: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()).map(str::trim))
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_tool_detail(
+    label: &str,
+    explicit_summary: Option<&str>,
+    args: &serde_json::Value,
+) -> Option<String> {
+    let raw = match label {
+        "Run" => {
+            let cmd = first_non_empty_str(args, &["CommandLine", "command", "cmd"]);
+            let desc = explicit_summary
+                .or_else(|| first_non_empty_str(args, &["toolSummary", "description", "Action"]));
+            match (desc, cmd) {
+                (Some(d), Some(c)) if !c.eq_ignore_ascii_case(d) => format!("{d}: {c}"),
+                (_, Some(c)) => c.to_string(),
+                (Some(d), None) => d.to_string(),
+                (None, None) => return None,
+            }
+        }
+        "Read" | "Write" | "Edit" => {
+            let path = first_non_empty_str(
+                args,
+                &[
+                    "Path",
+                    "TargetFile",
+                    "AbsolutePath",
+                    "file_path",
+                    "path",
+                    "DirectoryPath",
+                ],
+            );
+            match path {
+                Some(p) => shorten_activity_path(p),
+                None => explicit_summary?.to_string(),
+            }
+        }
+        "Search" => {
+            let query = first_non_empty_str(args, &["Query", "query", "pattern", "Pattern"]);
+            let path = first_non_empty_str(args, &["SearchPath", "SearchDirectory", "path"]);
+            match (query, path) {
+                (Some(q), Some(p)) => format!("{q} in {}", shorten_activity_path(p)),
+                (Some(q), None) => q.to_string(),
+                (None, Some(p)) => shorten_activity_path(p),
+                (None, None) => explicit_summary?.to_string(),
+            }
+        }
+        "Agent" => {
+            let role = first_non_empty_str(args, &["Role", "subagent_type", "description"]);
+            role.or(explicit_summary)?.to_string()
+        }
+        _ => explicit_summary?.to_string(),
+    };
+    let clean = sanitize_activity_detail(&raw);
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn shorten_activity_path(path: &str) -> String {
+    let trimmed = path.trim();
+    let parts: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if parts.len() <= 3 {
+        trimmed.to_string()
+    } else {
+        let tail = &parts[parts.len() - 3..];
+        format!("…/{}", tail.join("/"))
+    }
+}
+
+fn sanitize_activity_detail(raw: &str) -> String {
+    let collapsed: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for tok in collapsed.split_whitespace() {
+        if redact_next {
+            tokens.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("bearer") {
+            tokens.push(tok.to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some((k, _)) = tok.split_once('=') {
+            let k_upper = k.to_ascii_uppercase();
+            if k_upper.contains("KEY")
+                || k_upper.contains("TOKEN")
+                || k_upper.contains("SECRET")
+                || k_upper.contains("PASSWORD")
+                || k_upper.contains("PASSWD")
+            {
+                tokens.push(format!("{k}=[REDACTED]"));
+                continue;
+            }
+        }
+        if tok.starts_with("sk-")
+            || tok.starts_with("ghp_")
+            || tok.starts_with("gho_")
+            || tok.starts_with("AIza")
+            || tok.starts_with("xoxb-")
+            || tok.starts_with("xoxp-")
+        {
+            tokens.push("[REDACTED]".to_string());
+            continue;
+        }
+        tokens.push(tok.to_string());
+    }
+    let joined = tokens.join(" ");
+    let mut chars = joined.chars();
+    let prefix: String = chars.by_ref().take(96).collect();
+    if chars.next().is_some() {
+        let cut: String = prefix.chars().take(95).collect();
+        format!("{cut}…")
+    } else {
+        prefix
     }
 }
 
@@ -1145,5 +1425,42 @@ mod timeline_tests {
         let mut raw = String::new();
         plain.push("Read and Write", &mut |s| raw.push_str(s));
         assert_eq!(raw, "Read and Write");
+    }
+
+    #[test]
+    fn timeline_extracts_sanitized_command_and_path_details() {
+        let mut decoder = StreamJsonDecoder::new(true);
+        let mut result = String::new();
+        decoder.push(
+            concat!(
+                r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Bash","input":{}}}}"#, "\n",
+                r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"command\":\"API_KEY=secret123 npm run db:push\"}"}}}"#, "\n",
+                r#"{"type":"stream_event","event":{"type":"content_block_stop"}}"#, "\n",
+                r#"{"event":"step_update","step_update":{"tool_name":"write_file","args":{"Path":"/Users/kong/Documents/Project/learn-language-system/src/db/schema.ts"}}}"#, "\n",
+                r#"{"event":"step_update","step_update":{"tool_name":"run_command","tool_summary":"Run Drizzle migration","args":{"CommandLine":"npx drizzle-kit push"}}}"#, "\n"
+            ),
+            &mut |s| result.push_str(s),
+        );
+        decoder.finish(&mut |s| result.push_str(s));
+        assert!(result.contains("Run · API_KEY=[REDACTED] npm run db:push"));
+        assert!(!result.contains("secret123"));
+        assert!(result.contains("Write · …/src/db/schema.ts"));
+        assert!(result.contains("Run · Run Drizzle migration: npx drizzle-kit push"));
+
+        // Verify real `agy` `tool_info.parameters` schema and ACTIVE/DONE deduplication
+        let mut agy_dec = StreamJsonDecoder::new(true);
+        let mut agy_out = String::new();
+        agy_dec.push(
+            concat!(
+                r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"npm run build"}}}}"#, "\n",
+                r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":2.4,"tool_info":{"name":"run_command","parameters":{"CommandLine":"npm run build"},"output":"Command exited with code 0."}}}"#, "\n",
+                r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/repo/src/app/page.tsx"}}}}"#, "\n",
+                r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.1,"tool_info":{"name":"read_file","parameters":{"Path":"/repo/src/app/page.tsx"}}}}"#, "\n"
+            ),
+            &mut |s| agy_out.push_str(s),
+        );
+        assert!(agy_out.contains("Run · npm run build"));
+        assert!(agy_out.contains("Done · npm run build (2.4s)"));
+        assert_eq!(agy_out.matches("Read · …/src/app/page.tsx").count(), 1);
     }
 }
