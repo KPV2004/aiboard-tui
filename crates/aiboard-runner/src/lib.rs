@@ -454,17 +454,19 @@ impl AgentRunner for SubprocessRunner {
         cmd.args(&req.command.args)
             .current_dir(&req.cwd)
             .env_remove("LD_PRELOAD")
+            .env_remove("LD_LIBRARY_PATH")
             .env_remove("DYLD_INSERT_LIBRARIES")
+            .env_remove("DYLD_LIBRARY_PATH")
             .env_remove("BASH_ENV")
             .env_remove("ENV")
+            .env_remove("PROMPT_COMMAND")
+            .env_remove("GIT_SSH_COMMAND")
+            .env_remove("GIT_ASKPASS")
+            .env_remove("SSH_ASKPASS")
+            .env("AIBOARD_WORKER_SUBPROCESS", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if req.role == "verifier" {
-            cmd.env_remove("AIBOARD_WORKER_SUBPROCESS");
-        } else {
-            cmd.env("AIBOARD_WORKER_SUBPROCESS", "1");
-        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

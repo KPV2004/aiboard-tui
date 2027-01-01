@@ -18,6 +18,53 @@ pub struct VerifyOutcome {
     pub error_sig: String,
     pub summary: String,
     pub output: String,
+    pub tests_run: Option<i64>,
+    pub tests_failed: Option<i64>,
+}
+
+/// Aggregate Cargo summaries, or use the last pytest/vitest summary.
+pub fn parse_test_counts(output: &str) -> (Option<i64>, Option<i64>) {
+    fn counts(line: &str) -> (Option<i64>, Option<i64>) {
+        let mut passed = None;
+        let mut failed = None;
+        let mut previous = None;
+        for word in line.split_whitespace() {
+            match word.trim_end_matches([';', ',']) {
+                "passed" if previous.is_some() => passed = previous,
+                "failed" if previous.is_some() => failed = previous,
+                _ => {}
+            }
+            previous = word.parse::<i64>().ok().filter(|n| *n >= 0);
+        }
+        (passed, failed)
+    }
+    let mut cargo = None;
+    for line in output
+        .lines()
+        .filter(|s| s.trim_start().starts_with("test result:"))
+    {
+        if let (Some(p), Some(f)) = counts(line) {
+            let (total, failures) = cargo.unwrap_or((0_i64, 0_i64));
+            cargo = Some((
+                total.saturating_add(p).saturating_add(f),
+                failures.saturating_add(f),
+            ));
+        }
+    }
+    if let Some((total, failures)) = cargo {
+        return (Some(total), Some(failures));
+    }
+    for line in output.lines().rev() {
+        let (p, f) = counts(line);
+        if p.is_some() || f.is_some() {
+            let failures = f.unwrap_or(0);
+            return (
+                Some(p.unwrap_or(0).saturating_add(failures)),
+                Some(failures),
+            );
+        }
+    }
+    (None, None)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,6 +444,7 @@ impl VerificationRunner {
             cancel_flag,
         };
         let outcome = SubprocessRunner.execute(&req, &mut |_| {})?;
+        let (tests_run, tests_failed) = parse_test_counts(&outcome.output);
         let passed = outcome.status == RunStatus::Passed;
         let error_sig = if passed {
             String::new()
@@ -433,6 +481,8 @@ impl VerificationRunner {
             } else {
                 outcome.output
             },
+            tests_run,
+            tests_failed,
         })
     }
 }
@@ -440,6 +490,20 @@ impl VerificationRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heldout_cargo_test_counts_include_every_crate_without_exposing_output() {
+        let output = "test result: ok. 12 passed; 0 failed; 1 ignored;\ntest result: FAILED. 4 passed; 2 failed; 0 ignored;\n";
+        assert_eq!(parse_test_counts(output), (Some(18), Some(2)));
+    }
+
+    #[test]
+    fn pytest_summary_counts_remain_available_when_output_is_suppressed() {
+        assert_eq!(
+            parse_test_counts("5 passed, 2 failed in 0.42s"),
+            (Some(7), Some(2))
+        );
+    }
 
     fn init_temp_git_repo() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -513,6 +577,44 @@ mod tests {
                 .violations
                 .iter()
                 .any(|v| v.contains("CONSTRAINTS.md"))
+        );
+    }
+
+    #[test]
+    fn verifier_and_heldout_always_inherit_worker_subprocess_restriction() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let check_cmd = if cfg!(windows) {
+            "if \"%AIBOARD_WORKER_SUBPROCESS%\"==\"1\" (exit 0) else (exit 1)"
+        } else {
+            "test \"$AIBOARD_WORKER_SUBPROCESS\" = \"1\""
+        };
+        let regular = VerificationRunner::run_verify_cmd(
+            tmp.path(),
+            "verify",
+            check_cmd,
+            Duration::from_secs(10),
+            false,
+            cancel.clone(),
+        )
+        .expect("verify");
+        assert!(
+            regular.passed,
+            "verifier must run with AIBOARD_WORKER_SUBPROCESS=1"
+        );
+
+        let heldout = VerificationRunner::run_verify_cmd(
+            tmp.path(),
+            "heldout",
+            check_cmd,
+            Duration::from_secs(10),
+            true,
+            cancel,
+        )
+        .expect("heldout");
+        assert!(
+            heldout.passed,
+            "heldout verifier must run with AIBOARD_WORKER_SUBPROCESS=1"
         );
     }
 }
