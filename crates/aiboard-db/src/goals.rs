@@ -1,7 +1,8 @@
 use std::str::FromStr;
 
 use aiboard_core::{
-    A2aVerdict, Goal, GoalAuditEvent, GoalStatus, GoalVerification, LoopBudgetPolicy,
+    A2aVerdict, CriterionVerifyMethod, Goal, GoalAuditEvent, GoalCriterion, GoalRevision,
+    GoalStatus, GoalVerification, LoopBudgetPolicy,
 };
 use chrono::Utc;
 use rusqlite::{OptionalExtension, Row, params};
@@ -63,10 +64,46 @@ CREATE TABLE IF NOT EXISTS goal_audit_events (
     created_at    TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS goal_revisions (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    goal_id      TEXT NOT NULL REFERENCES rsi_goals(id) ON DELETE CASCADE,
+    revision     INTEGER NOT NULL,
+    objective    TEXT NOT NULL DEFAULT '',
+    scope        TEXT NOT NULL DEFAULT '',
+    out_of_scope TEXT NOT NULL DEFAULT '',
+    verify_cmd   TEXT NOT NULL DEFAULT '',
+    reason       TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL,
+    UNIQUE(goal_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS goal_criteria (
+    id            TEXT PRIMARY KEY,
+    goal_id       TEXT NOT NULL REFERENCES rsi_goals(id) ON DELETE CASCADE,
+    revision      INTEGER NOT NULL,
+    title         TEXT NOT NULL,
+    verify_method TEXT NOT NULL DEFAULT 'automated',
+    required      INTEGER NOT NULL DEFAULT 1,
+    evidence_hint TEXT NOT NULL DEFAULT '',
+    position      INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE INDEX IF NOT EXISTS idx_rsi_goals_project ON rsi_goals(project_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_goal_verifications_goal ON goal_verifications(goal_id, resume_epoch, iteration_index);
 CREATE INDEX IF NOT EXISTS idx_goal_audit_goal ON goal_audit_events(goal_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_goal_revisions_goal ON goal_revisions(goal_id, revision DESC);
+CREATE INDEX IF NOT EXISTS idx_goal_criteria_goal_rev ON goal_criteria(goal_id, revision, position ASC);
 "#;
+
+pub struct GoalSpecUpdate<'a> {
+    pub goal_id: &'a str,
+    pub title: &'a str,
+    pub objective: &'a str,
+    pub scope: &'a str,
+    pub out_of_scope: &'a str,
+    pub verify_cmd: &'a str,
+    pub reason: &'a str,
+}
 
 pub struct GoalTransitionRequest<'a> {
     pub goal_id: &'a str,
@@ -171,6 +208,43 @@ impl Database {
             )?;
         }
 
+        // Goal System V2 additive columns (backward-compatible with v0.2.2 DBs)
+        self.ensure_column(
+            "rsi_goals",
+            "goal_revision",
+            "ALTER TABLE rsi_goals ADD COLUMN goal_revision INTEGER NOT NULL DEFAULT 1",
+        )?;
+        self.ensure_column(
+            "rsi_goals",
+            "scope",
+            "ALTER TABLE rsi_goals ADD COLUMN scope TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "rsi_goals",
+            "out_of_scope",
+            "ALTER TABLE rsi_goals ADD COLUMN out_of_scope TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "goal_verifications",
+            "goal_revision",
+            "ALTER TABLE goal_verifications ADD COLUMN goal_revision INTEGER NOT NULL DEFAULT 1",
+        )?;
+        self.ensure_column(
+            "goal_verifications",
+            "stale",
+            "ALTER TABLE goal_verifications ADD COLUMN stale INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column(
+            "goal_verifications",
+            "tests_run",
+            "ALTER TABLE goal_verifications ADD COLUMN tests_run INTEGER",
+        )?;
+        self.ensure_column(
+            "goal_verifications",
+            "tests_failed",
+            "ALTER TABLE goal_verifications ADD COLUMN tests_failed INTEGER",
+        )?;
+
         Ok(())
     }
 
@@ -248,15 +322,270 @@ impl Database {
         objective: &str,
         verify_cmd: &str,
     ) -> Result<(), DbError> {
-        let now = Utc::now().to_rfc3339();
-        self.conn.execute(
-            "UPDATE rsi_goals SET title = ?2, objective = ?3, verify_cmd = ?4, updated_at = ?5 WHERE id = ?1",
-            params![goal_id, title, objective, verify_cmd, now],
-        )?;
+        let current = self.get_goal(goal_id)?;
+        let (scope, out_of_scope) = current
+            .as_ref()
+            .map(|g| (g.scope.clone(), g.out_of_scope.clone()))
+            .unwrap_or_default();
+        self.update_goal_spec(&GoalSpecUpdate {
+            goal_id,
+            title,
+            objective,
+            scope: &scope,
+            out_of_scope: &out_of_scope,
+            verify_cmd,
+            reason: "edit_details",
+        })?;
         Ok(())
     }
 
+    pub fn update_goal_spec(&self, req: &GoalSpecUpdate<'_>) -> Result<Option<Goal>, DbError> {
+        let Some(current) = self.get_goal(req.goal_id)? else {
+            return Ok(None);
+        };
+        let now = Utc::now().to_rfc3339();
+        let spec_changed = current.objective != req.objective
+            || current.scope != req.scope
+            || current.out_of_scope != req.out_of_scope
+            || current.verify_cmd != req.verify_cmd;
+
+        if !spec_changed {
+            self.conn.execute(
+                "UPDATE rsi_goals SET title = ?2, updated_at = ?3 WHERE id = ?1",
+                params![req.goal_id, req.title, now],
+            )?;
+            return self.get_goal(req.goal_id);
+        }
+
+        let next_rev = current.goal_revision + 1;
+        let next_status = if matches!(
+            current.status,
+            GoalStatus::AwaitingFinalSignOff | GoalStatus::PendingMerge
+        ) {
+            GoalStatus::Pending
+        } else {
+            current.status
+        };
+        let existing_criteria = self.list_goal_criteria(req.goal_id, current.goal_revision)?;
+        self.conn.execute(
+            "UPDATE rsi_goals
+             SET title = ?2,
+                 objective = ?3,
+                 scope = ?4,
+                 out_of_scope = ?5,
+                 verify_cmd = ?6,
+                 goal_revision = ?7,
+                 state_version = state_version + 1,
+                 status = ?8,
+                 verified_tree_hash = NULL,
+                 updated_at = ?9
+             WHERE id = ?1",
+            params![
+                req.goal_id,
+                req.title,
+                req.objective,
+                req.scope,
+                req.out_of_scope,
+                req.verify_cmd,
+                next_rev,
+                next_status.as_str(),
+                now
+            ],
+        )?;
+        self.conn.execute(
+            "UPDATE goal_verifications SET stale = 1 WHERE goal_id = ?1",
+            params![req.goal_id],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO goal_revisions (
+                goal_id, revision, objective, scope, out_of_scope, verify_cmd, reason, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                req.goal_id,
+                next_rev,
+                req.objective,
+                req.scope,
+                req.out_of_scope,
+                req.verify_cmd,
+                req.reason,
+                now
+            ],
+        )?;
+        for (idx, c) in existing_criteria.iter().enumerate() {
+            let cid = aiboard_core::new_id("crit");
+            self.conn.execute(
+                "INSERT INTO goal_criteria (
+                    id, goal_id, revision, title, verify_method, required, evidence_hint, position
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    cid,
+                    req.goal_id,
+                    next_rev,
+                    c.title,
+                    c.verify_method.as_str(),
+                    i64::from(c.required),
+                    c.evidence_hint,
+                    idx as i64,
+                ],
+            )?;
+        }
+        self.get_goal(req.goal_id)
+    }
+
+    pub fn list_goal_revisions(&self, goal_id: &str) -> Result<Vec<GoalRevision>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, goal_id, revision, objective, scope, out_of_scope, verify_cmd, reason, created_at
+             FROM goal_revisions WHERE goal_id = ?1 ORDER BY revision DESC",
+        )?;
+        let rows = stmt.query_map(params![goal_id], |row| {
+            let id: i64 = row.get(0)?;
+            let goal_id: String = row.get(1)?;
+            let revision: i64 = row.get(2)?;
+            let objective: String = row.get(3)?;
+            let scope: String = row.get(4)?;
+            let out_of_scope: String = row.get(5)?;
+            let verify_cmd: String = row.get(6)?;
+            let reason: String = row.get(7)?;
+            let created_raw: String = row.get(8)?;
+            Ok((|| -> Result<GoalRevision, DbError> {
+                Ok(GoalRevision {
+                    id,
+                    goal_id,
+                    revision,
+                    objective,
+                    scope,
+                    out_of_scope,
+                    verify_cmd,
+                    reason,
+                    created_at: parse_utc(&created_raw)?,
+                })
+            })())
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r??);
+        }
+        Ok(out)
+    }
+
+    pub fn list_goal_criteria(
+        &self,
+        goal_id: &str,
+        revision: i64,
+    ) -> Result<Vec<GoalCriterion>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, goal_id, revision, title, verify_method, required, evidence_hint, position
+             FROM goal_criteria
+             WHERE goal_id = ?1 AND revision = ?2
+             ORDER BY position ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![goal_id, revision], |row| {
+            let id: String = row.get(0)?;
+            let goal_id: String = row.get(1)?;
+            let revision: i64 = row.get(2)?;
+            let title: String = row.get(3)?;
+            let method_raw: String = row.get(4)?;
+            let required: i64 = row.get(5)?;
+            let evidence_hint: String = row.get(6)?;
+            let position: i64 = row.get(7)?;
+            Ok((|| -> Result<GoalCriterion, DbError> {
+                Ok(GoalCriterion {
+                    id,
+                    goal_id,
+                    revision,
+                    title,
+                    verify_method: CriterionVerifyMethod::from_str(&method_raw)?,
+                    required: required != 0,
+                    evidence_hint,
+                    position,
+                })
+            })())
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r??);
+        }
+        Ok(out)
+    }
+
+    pub fn replace_goal_criteria(
+        &self,
+        goal_id: &str,
+        criteria: &[GoalCriterion],
+        reason: &str,
+    ) -> Result<Option<Goal>, DbError> {
+        let Some(current) = self.get_goal(goal_id)? else {
+            return Ok(None);
+        };
+        let now = Utc::now().to_rfc3339();
+        let next_rev = current.goal_revision + 1;
+        let next_status = if matches!(
+            current.status,
+            GoalStatus::AwaitingFinalSignOff | GoalStatus::PendingMerge
+        ) {
+            GoalStatus::Pending
+        } else {
+            current.status
+        };
+        self.conn.execute(
+            "UPDATE rsi_goals
+             SET goal_revision = ?2,
+                 state_version = state_version + 1,
+                 status = ?3,
+                 verified_tree_hash = NULL,
+                 updated_at = ?4
+             WHERE id = ?1",
+            params![goal_id, next_rev, next_status.as_str(), now],
+        )?;
+        self.conn.execute(
+            "UPDATE goal_verifications SET stale = 1 WHERE goal_id = ?1",
+            params![goal_id],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO goal_revisions (
+                goal_id, revision, objective, scope, out_of_scope, verify_cmd, reason, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                goal_id,
+                next_rev,
+                current.objective,
+                current.scope,
+                current.out_of_scope,
+                current.verify_cmd,
+                reason,
+                now
+            ],
+        )?;
+        for (idx, c) in criteria.iter().enumerate() {
+            let cid = aiboard_core::new_id("crit");
+            self.conn.execute(
+                "INSERT INTO goal_criteria (
+                    id, goal_id, revision, title, verify_method, required, evidence_hint, position
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    cid,
+                    goal_id,
+                    next_rev,
+                    c.title.trim(),
+                    c.verify_method.as_str(),
+                    i64::from(c.required),
+                    c.evidence_hint.trim(),
+                    idx as i64,
+                ],
+            )?;
+        }
+        self.get_goal(goal_id)
+    }
+
     pub fn delete_goal(&self, goal_id: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "DELETE FROM goal_criteria WHERE goal_id = ?1",
+            params![goal_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM goal_revisions WHERE goal_id = ?1",
+            params![goal_id],
+        )?;
         self.conn.execute(
             "DELETE FROM goal_verifications WHERE goal_id = ?1",
             params![goal_id],
@@ -274,29 +603,32 @@ impl Database {
         let budget_json = serde_json::to_string(&goal.budget)?;
         self.conn.execute(
             "INSERT INTO rsi_goals (
-                id, project_id, title, objective, verify_cmd, heldout_verify_cmd,
-                agent, model, status, budget_json, state_version, resume_epoch,
+                id, project_id, title, objective, scope, out_of_scope, verify_cmd, heldout_verify_cmd,
+                agent, model, status, budget_json, goal_revision, state_version, resume_epoch,
                 current_iteration, consecutive_failures, heldout_failures,
                 lease_owner, worktree_path, pre_run_base_sha, verified_tree_hash,
                 protected_manifest_json, pending_question, stop_reason, created_at, updated_at
              ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6,
-                ?7, ?8, ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19,
-                ?20, ?21, ?22, ?23, ?24
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22,
+                ?23, ?24, ?25, ?26, ?27
              )",
             params![
                 goal.id,
                 goal.project_id,
                 goal.title,
                 goal.objective,
+                goal.scope,
+                goal.out_of_scope,
                 goal.verify_cmd,
                 goal.heldout_verify_cmd,
                 goal.agent,
                 goal.model,
                 goal.status.as_str(),
                 budget_json,
+                goal.goal_revision,
                 goal.state_version,
                 goal.resume_epoch,
                 i64::from(goal.current_iteration),
@@ -311,6 +643,20 @@ impl Database {
                 goal.stop_reason,
                 goal.created_at.to_rfc3339(),
                 goal.updated_at.to_rfc3339(),
+            ],
+        )?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO goal_revisions (
+                goal_id, revision, objective, scope, out_of_scope, verify_cmd, reason, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'initial', ?7)",
+            params![
+                goal.id,
+                goal.goal_revision,
+                goal.objective,
+                goal.scope,
+                goal.out_of_scope,
+                goal.verify_cmd,
+                goal.created_at.to_rfc3339(),
             ],
         )?;
         self.insert_goal_audit_event(&GoalAuditInput {
@@ -331,7 +677,8 @@ impl Database {
                     agent, model, status, budget_json, state_version, resume_epoch,
                     current_iteration, consecutive_failures, heldout_failures,
                     lease_owner, worktree_path, pre_run_base_sha, verified_tree_hash,
-                    protected_manifest_json, pending_question, stop_reason, created_at, updated_at
+                    protected_manifest_json, pending_question, stop_reason, created_at, updated_at,
+                    goal_revision, scope, out_of_scope
              FROM rsi_goals WHERE id = ?1",
         )?;
         let row = stmt.query_row(params![id], goal_from_row).optional()?;
@@ -347,7 +694,8 @@ impl Database {
                     agent, model, status, budget_json, state_version, resume_epoch,
                     current_iteration, consecutive_failures, heldout_failures,
                     lease_owner, worktree_path, pre_run_base_sha, verified_tree_hash,
-                    protected_manifest_json, pending_question, stop_reason, created_at, updated_at
+                    protected_manifest_json, pending_question, stop_reason, created_at, updated_at,
+                    goal_revision, scope, out_of_scope
              FROM rsi_goals WHERE project_id = ?1 ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map(params![project_id], goal_from_row)?;
@@ -440,7 +788,12 @@ impl Database {
         if current.state_version != req.expected_state_version {
             return Ok(None);
         }
-        if req.new_status == GoalStatus::VerifiedComplete && !current.status.can_approve() {
+        if req.new_status == GoalStatus::VerifiedComplete
+            && !(current.status.can_approve() || current.status.can_complete_merge())
+        {
+            return Ok(None);
+        }
+        if req.new_status == GoalStatus::PendingMerge && !current.status.can_approve() {
             return Ok(None);
         }
         if let Some(exp_hash) = req.expected_tree_hash
@@ -531,11 +884,12 @@ impl Database {
     pub fn insert_goal_verification(&self, v: &GoalVerification) -> Result<i64, DbError> {
         self.conn.execute(
             "INSERT INTO goal_verifications (
-                goal_id, resume_epoch, iteration_index, verify_passed, heldout_passed,
-                a2a_verdict, tree_hash, error_sig, summary, duration_ms, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                goal_id, goal_revision, resume_epoch, iteration_index, verify_passed, heldout_passed,
+                a2a_verdict, tree_hash, error_sig, summary, duration_ms, stale, tests_run, tests_failed, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 v.goal_id,
+                v.goal_revision,
                 v.resume_epoch,
                 i64::from(v.iteration_index),
                 i64::from(v.verify_passed),
@@ -545,6 +899,9 @@ impl Database {
                 v.error_sig,
                 v.summary,
                 v.duration_ms,
+                i64::from(v.stale),
+                v.tests_run,
+                v.tests_failed,
                 v.created_at.to_rfc3339(),
             ],
         )?;
@@ -558,7 +915,8 @@ impl Database {
     ) -> Result<Vec<GoalVerification>, DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, goal_id, resume_epoch, iteration_index, verify_passed, heldout_passed,
-                    a2a_verdict, tree_hash, error_sig, summary, duration_ms, created_at
+                    a2a_verdict, tree_hash, error_sig, summary, duration_ms, created_at,
+                    goal_revision, stale, tests_run, tests_failed
              FROM goal_verifications
              WHERE goal_id = ?1 AND resume_epoch = ?2
              ORDER BY iteration_index ASC, id ASC",
@@ -576,10 +934,15 @@ impl Database {
             let summary: String = row.get(9)?;
             let duration_ms: i64 = row.get(10)?;
             let created_raw: String = row.get(11)?;
+            let goal_revision: i64 = row.get(12)?;
+            let stale: i64 = row.get(13)?;
+            let tests_run: Option<i64> = row.get(14)?;
+            let tests_failed: Option<i64> = row.get(15)?;
             Ok((|| -> Result<GoalVerification, DbError> {
                 Ok(GoalVerification {
                     id,
                     goal_id,
+                    goal_revision,
                     resume_epoch,
                     iteration_index: u32::try_from(iteration_index).unwrap_or(0),
                     verify_passed: verify_passed != 0,
@@ -589,6 +952,9 @@ impl Database {
                     error_sig,
                     summary,
                     duration_ms,
+                    stale: stale != 0,
+                    tests_run,
+                    tests_failed,
                     created_at: parse_utc(&created_raw)?,
                 })
             })())
@@ -690,6 +1056,9 @@ fn goal_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Goal, DbError>> {
     let stop_reason: Option<String> = row.get(21)?;
     let created_raw: String = row.get(22)?;
     let updated_raw: String = row.get(23)?;
+    let goal_revision: i64 = row.get(24)?;
+    let scope: String = row.get(25)?;
+    let out_of_scope: String = row.get(26)?;
 
     Ok((|| {
         let budget: LoopBudgetPolicy = serde_json::from_str(&budget_raw).unwrap_or_default();
@@ -698,12 +1067,15 @@ fn goal_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Goal, DbError>> {
             project_id,
             title,
             objective,
+            scope,
+            out_of_scope,
             verify_cmd,
             heldout_verify_cmd,
             agent,
             model,
             status: GoalStatus::from_str(&status_raw)?,
             budget,
+            goal_revision,
             state_version,
             resume_epoch,
             current_iteration: u32::try_from(current_iteration).unwrap_or(0),
@@ -837,5 +1209,104 @@ mod tests {
             "agy"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goal_spec_revision_marks_verifications_stale_and_title_edit_preserves_objective() {
+        let db = Database::open_in_memory().expect("db");
+        let mut goal = Goal::new(
+            "proj-1",
+            "Google Login",
+            "Allow users to sign in with Google OAuth",
+            "cargo test",
+            "agy",
+            "",
+        );
+        goal.status = GoalStatus::AwaitingFinalSignOff;
+        goal.verified_tree_hash = Some("tree-abc".into());
+        db.insert_goal(&goal).expect("insert");
+
+        db.insert_goal_verification(&GoalVerification {
+            id: 0,
+            goal_id: goal.id.clone(),
+            goal_revision: 1,
+            resume_epoch: 0,
+            iteration_index: 1,
+            verify_passed: true,
+            heldout_passed: None,
+            a2a_verdict: A2aVerdict::Skipped,
+            tree_hash: "tree-abc".into(),
+            error_sig: String::new(),
+            summary: "ok".into(),
+            duration_ms: 100,
+            stale: false,
+            tests_run: Some(12),
+            tests_failed: Some(0),
+            created_at: Utc::now(),
+        })
+        .expect("insert verification");
+
+        // Editing title ONLY does not bump revision, does not overwrite objective, does not stale verification
+        let renamed = db
+            .update_goal_spec(&GoalSpecUpdate {
+                goal_id: &goal.id,
+                title: "Google OAuth Login",
+                objective: "Allow users to sign in with Google OAuth",
+                scope: "",
+                out_of_scope: "",
+                verify_cmd: "cargo test",
+                reason: "rename",
+            })
+            .expect("rename")
+            .expect("exists");
+        assert_eq!(renamed.title, "Google OAuth Login");
+        assert_eq!(
+            renamed.objective,
+            "Allow users to sign in with Google OAuth"
+        );
+        assert_eq!(renamed.goal_revision, 1);
+        assert_eq!(renamed.verified_tree_hash.as_deref(), Some("tree-abc"));
+
+        // Editing verify_cmd bumps goal_revision, clears verified_tree_hash, marks verification stale, exits AwaitingFinalSignOff
+        let revised = db
+            .update_goal_spec(&GoalSpecUpdate {
+                goal_id: &goal.id,
+                title: "Google OAuth Login",
+                objective: "Allow users to sign in with Google OAuth",
+                scope: "auth/",
+                out_of_scope: "billing/",
+                verify_cmd: "cargo test --workspace",
+                reason: "expand_verify",
+            })
+            .expect("revise")
+            .expect("exists");
+        assert_eq!(revised.goal_revision, 2);
+        assert_eq!(revised.status, GoalStatus::Pending);
+        assert_eq!(revised.verified_tree_hash, None);
+        let verifs = db.list_goal_verifications(&goal.id, 0).expect("verifs");
+        assert!(verifs[0].stale);
+        assert_eq!(db.list_goal_revisions(&goal.id).expect("revs").len(), 2);
+
+        // Replacing criteria bumps revision to 3
+        let c1 = GoalCriterion::new(
+            &goal.id,
+            3,
+            "OAuth callback signs user in",
+            CriterionVerifyMethod::Integration,
+            true,
+            "callback test",
+            0,
+        );
+        let after_crit = db
+            .replace_goal_criteria(&goal.id, &[c1], "add_criteria")
+            .expect("replace")
+            .expect("exists");
+        assert_eq!(after_crit.goal_revision, 3);
+        let loaded_crit = db.list_goal_criteria(&goal.id, 3).expect("crit");
+        assert_eq!(loaded_crit.len(), 1);
+        assert_eq!(
+            loaded_crit[0].verify_method,
+            CriterionVerifyMethod::Integration
+        );
     }
 }

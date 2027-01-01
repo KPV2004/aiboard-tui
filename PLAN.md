@@ -42,6 +42,11 @@ Spec: `SPEC.md` (status: proposed)
 | S36 | AC27 | Smart Verify Command Auto-Detect (`detect_default_verify_cmd`) for Board New Goal & Chat `/goal` | `aiboard-tui` | low | `cargo test --offline -p aiboard-tui detect_default_verify_cmd` | [x] |
 | S37 | AC28 | Pure-Rust Syntax Highlighting + `Ctrl+F` In-File Find (`n`/`N`) + `G` Project-Wide Grep jump-to-line in `6 Files` | `aiboard-tui` | medium | `cargo test --offline -p aiboard-tui files_search` | [x] |
 | S38 | AC29 | Code → Chat (`@`) and Code → New Task (`T`) handoff from `6 Files` preserving `file:line` + attachment | `aiboard-tui` | low | `cargo fmt --all -- --check && cargo clippy --offline --workspace --all-targets -- -D warnings && cargo test --offline --workspace` | [x] |
+| S46 | AC37 | Phase 1a: Remove silent `true` verify fallback; `Not configured` / Manual verify mode in Board & Chat | `aiboard-core`, `aiboard-tui` | low | `cargo test --offline -p aiboard-tui detect_default_verify_cmd` | [x] |
+| S47 | AC38 | Phase 1b: Additive `goal_revisions` & `goal_criteria` SQLite tables + stale invalidation + live fingerprint check on approve | `aiboard-core`, `aiboard-db`, `aiboard-rsi` | high | `cargo test --offline -p aiboard-db goal_` | [x] |
+| S48 | AC39 | Phase 1c: `GoalStatus::PendingMerge`, checked Git steps, worktree preservation on commit/merge failure, shared TUI/CLI approval path | `aiboard-core`, `aiboard-db`, `aiboard-rsi`, `aiboard-tui` | high | `cargo test --offline -p aiboard-rsi approve_and_merge` | [x] |
+| S49 | AC40 | Phase 2: Separate Title/Objective/Scope/OutOfScope + editable Criteria editor + Save Draft vs Start + cross-project answer routing | `aiboard-tui`, `aiboard-db` | medium | `cargo test --offline -p aiboard-tui goal_v2_authoring` | [x] |
+| S50 | AC41, AC42 | Phase 4A: `GoalPreflightReport` (blocking errors vs warnings) + baseline verification test-count capture + migration & end-to-end tests | `aiboard-runner`, `aiboard-rsi`, `aiboard-tui` | medium | `cargo fmt --all -- --check && cargo clippy --offline --workspace --all-targets -- -D warnings && cargo test --offline --workspace` | [x] |
 
 ## UX redesign S39–S45 — ข้อเสนอสำหรับ PilotBoard 0.2.1
 

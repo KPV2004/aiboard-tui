@@ -186,14 +186,21 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         ),
         InputMode::NewGoalVerifyCmd => {
             let mode_label = if app.new_goal_start_immediately {
-                "Action: [Save & start] (Tab switch to Save only)"
+                "Action: [Save & start] (Tab switch to Save goal)"
             } else {
-                "Action: [Save goal] — does not start yet (Tab switch to Save & start)"
+                "Action: [Save goal] — draft only (Tab switch to Save & start)"
             };
-            let hint = format!(
-                "{mode_label} · Agent: {} · Enter confirm · Esc back",
-                app.chat_agent
-            );
+            let hint = if app.input_buffer.trim().is_empty() {
+                format!(
+                    "Verify: Not configured (type cmd or `manual`) · {mode_label} · Agent: {}",
+                    app.chat_agent
+                )
+            } else {
+                format!(
+                    "{mode_label} · Agent: {} · Enter confirm · Esc back",
+                    app.chat_agent
+                )
+            };
             draw_text_input_modal(
                 frame,
                 app,
@@ -258,6 +265,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
                 crate::goal_ui::draw_goal_inspector_modal(frame, &view, area);
             }
         }
+        InputMode::GoalCriteria => draw_goal_criteria_modal(frame, app),
+        InputMode::GoalCriterionAdd => draw_text_input_modal(
+            frame,
+            app,
+            " Add Acceptance Criterion ",
+            "Describe what must be true for this Goal · Enter add · Esc cancel",
+            ACCENT_CYAN,
+        ),
         InputMode::FilesGrep => draw_files_grep_modal(frame, app),
         InputMode::PlanEditor | InputMode::PlanStepEdit => {
             crate::plan_ui::draw_plan_editor_modal(frame, app);
@@ -2846,6 +2861,61 @@ fn draw_files_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), editor_area);
 }
 
+fn draw_goal_criteria_modal(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(76, 70, frame.area());
+    frame.render_widget(Clear, area);
+    let block = theme::modal_block(
+        format!(
+            " Goal Acceptance Criteria ({}) ",
+            app.goal_criteria_draft.len()
+        ),
+        ACCENT_CYAN,
+    )
+    .title_bottom(" a Add · Space Required/Optional · m Method · d Del · s/Enter Save · Esc Back ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let lines: Vec<Line<'static>> = if app.goal_criteria_draft.is_empty() {
+        vec![Line::from(Span::styled(
+            "No acceptance criteria yet. Press [a] to add a criterion (Required/Optional + verify method).",
+            Style::default().fg(TEXT_MUTED),
+        ))]
+    } else {
+        app.goal_criteria_draft
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let sel = idx == app.goal_criteria_selected;
+                let bg = if sel {
+                    SURFACE_CARD_ACTIVE
+                } else {
+                    Color::Reset
+                };
+                let req_tag = if c.required { "[REQ]" } else { "[OPT]" };
+                Line::from(vec![
+                    Span::styled(
+                        if sel { "▸ " } else { "  " },
+                        Style::default().fg(ACCENT_CYAN).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{req_tag} "),
+                        Style::default()
+                            .fg(if c.required { ACCENT_AMBER } else { TEXT_MUTED })
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("[{}] ", c.verify_method.label()),
+                        Style::default().fg(ACCENT_CYAN).bg(bg),
+                    ),
+                    Span::styled(c.title.clone(), Style::default().fg(TEXT_PRIMARY).bg(bg)),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
 fn draw_files_grep_modal(frame: &mut Frame<'_>, app: &App) {
     let area = centered_rect(82, 76, frame.area());
     frame.render_widget(Clear, area);
@@ -5302,5 +5372,48 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Tab));
         assert_eq!(app.input_buffer, "/plan @src/auth.rs ");
         assert!(app.chat_attachments.contains(&"src/auth.rs".to_string()));
+    }
+
+    #[test]
+    fn s46_to_s50_goal_v2_no_true_preflight_criteria_and_separate_objective() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+
+        // S46: Non-code folder leaves verify_cmd empty (`Not configured`), NOT `"true"`,
+        // and allows saving as a draft without starting!
+        app.handle_key(KeyEvent::from(KeyCode::Char('G')));
+        app.handle_paste("Add Google Login");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::NewGoalVerifyCmd);
+        assert!(app.input_buffer.is_empty());
+        let modal_view = render_to_string(&app, 100, 30);
+        assert!(modal_view.contains("Not configured"));
+
+        // Save draft succeeds even when verify_cmd is empty
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.goals.len(), 1);
+        assert!(app.goals[0].verify_cmd.is_empty());
+        assert!(!app.is_goal_running());
+
+        // S49: Open Goal Inspector (`V`) -> open Criteria editor (`c`) -> add criterion -> toggle method -> save
+        app.handle_key(KeyEvent::from(KeyCode::Char('V')));
+        assert_eq!(app.input_mode, InputMode::GoalDecision);
+        app.handle_key(KeyEvent::from(KeyCode::Char('c')));
+        assert_eq!(app.input_mode, InputMode::GoalCriteria);
+        app.handle_key(KeyEvent::from(KeyCode::Char('a')));
+        assert_eq!(app.input_mode, InputMode::GoalCriterionAdd);
+        app.handle_paste("Session persists after page refresh");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_key(KeyEvent::from(KeyCode::Char('m'))); // Automated -> Integration
+        let crit_small = render_to_string(&app, 80, 24);
+        let crit_wide = render_to_string(&app, 120, 40);
+        assert!(crit_small.contains("Session persists"));
+        assert!(crit_wide.contains("Session persists after page refresh"));
+        assert!(crit_wide.contains("[Integration]"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('s')));
+        assert_eq!(app.input_mode, InputMode::GoalDecision);
+        assert_eq!(app.goals[0].goal_revision, 2);
     }
 }

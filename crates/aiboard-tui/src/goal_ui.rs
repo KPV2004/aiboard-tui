@@ -87,6 +87,12 @@ fn plain_status_summary(view: &GoalInspectorView<'_>) -> (String, String, ratatu
                 .to_string(),
             ACCENT_GREEN,
         ),
+        GoalStatus::PendingMerge => (
+            " ⚠ PENDING MERGE ".to_string(),
+            "Verified work is safely saved on branch goal/<id>. Clean main checkout & press [a] to complete merge."
+                .to_string(),
+            ACCENT_AMBER,
+        ),
         GoalStatus::AwaitingClarification => (
             " ? NEEDS YOUR INPUT ".to_string(),
             view.goal
@@ -221,6 +227,11 @@ pub fn draw_goal_banner(frame: &mut Frame<'_>, view: &GoalBannerView<'_>, area: 
             " ✓ READY TO APPROVE ".to_string(),
             ACCENT_GREEN,
             "[V] Review & Approve",
+        ),
+        GoalStatus::PendingMerge => (
+            " ⚠ PENDING MERGE ".to_string(),
+            ACCENT_AMBER,
+            "[V] Complete Merge",
         ),
         GoalStatus::VerifiedComplete => (
             " ✓ DONE & MERGED ".to_string(),
@@ -685,6 +696,14 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
                 .bg(ACCENT_RED)
                 .add_modifier(Modifier::BOLD),
         ));
+    } else if view.goal.status == GoalStatus::PendingMerge {
+        actions.push(Span::styled(
+            " [a] Complete Merge ",
+            Style::default()
+                .fg(SURFACE_MODAL)
+                .bg(ACCENT_AMBER)
+                .add_modifier(Modifier::BOLD),
+        ));
     } else if view.goal.status == GoalStatus::VerifiedComplete {
         actions.push(Span::styled(
             " [Esc] Done — Close ",
@@ -727,7 +746,7 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
             .add_modifier(Modifier::BOLD),
     ));
     actions.push(Span::styled(
-        "  [l] All Goals  [n] New  [e] Edit  [D] Del  [A] Agent  [T] Run Task  [[]/[]] Switch  [Esc] Close",
+        "  [c] Criteria  [l] All Goals  [n] New  [e] Edit  [D] Del  [A] Agent  [T] Run Task  [[]/[]] Switch  [Esc] Close",
         Style::default().fg(TEXT_MUTED),
     ));
     frame.render_widget(Paragraph::new(Line::from(actions)), rows[2]);
@@ -767,6 +786,7 @@ pub fn draw_goal_list_modal(
         } else {
             match g.status {
                 GoalStatus::AwaitingFinalSignOff => ("✓ READY  ", ACCENT_GREEN),
+                GoalStatus::PendingMerge => ("⚠ MERGE  ", ACCENT_AMBER),
                 GoalStatus::VerifiedComplete => ("✓ DONE   ", ACCENT_GREEN),
                 GoalStatus::AwaitingClarification => ("? INPUT  ", ACCENT_AMBER),
                 GoalStatus::PausedStuck | GoalStatus::PausedBudget | GoalStatus::PausedUser => {

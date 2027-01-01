@@ -5,7 +5,7 @@ mod plan_mode;
 mod task_queue;
 pub use agent_review::{AgentReviewAttempt, AgentReviewSettings};
 pub use chat_threads::{ChatThread, SavedChatDraft};
-pub use goals::{GoalAuditInput, GoalTransitionRequest};
+pub use goals::{GoalAuditInput, GoalSpecUpdate, GoalTransitionRequest};
 pub use plan_mode::{PlanDraft, PlanTask};
 
 use std::fs;

@@ -31,8 +31,8 @@ use aiboard_memory::GraphMemory;
 use aiboard_rsi::eval::run_shadow_eval;
 use aiboard_rsi::harness::{init_harness, rollback_harness};
 use aiboard_rsi::loop_engine::{
-    GoalControlFlags, GoalLoopEngine, approve_and_merge_goal, ensure_not_worker_subprocess,
-    transition_goal_human,
+    GoalControlFlags, GoalLoopEngine, approve_and_merge_goal, complete_pending_merge_goal,
+    ensure_not_worker_subprocess, transition_goal_human,
 };
 use aiboard_rsi::retro::run_retrospective;
 use aiboard_runner::SubprocessRunner;
@@ -530,15 +530,27 @@ fn handle_goal_cli(
             tree_hash,
             note,
         } => {
-            let outcome = approve_and_merge_goal(
-                project_root,
-                db,
-                &goal_id,
-                version,
-                &tree_hash,
-                "human",
-                &note,
-            )?;
+            let existing = db
+                .get_goal(&goal_id)?
+                .ok_or_else(|| anyhow::anyhow!("goal not found: {goal_id}"))?;
+            let resolved_root = db
+                .get_project(&existing.project_id)?
+                .map(|p| PathBuf::from(p.root_path))
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| project_root.to_path_buf());
+            let outcome = if existing.status.can_complete_merge() {
+                complete_pending_merge_goal(&resolved_root, db, &goal_id, version, "human", &note)?
+            } else {
+                approve_and_merge_goal(
+                    &resolved_root,
+                    db,
+                    &goal_id,
+                    version,
+                    &tree_hash,
+                    "human",
+                    &note,
+                )?
+            };
             println!(
                 "Approved {} -> {} (v{}) — {}",
                 outcome.goal.id,

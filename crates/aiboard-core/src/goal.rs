@@ -9,6 +9,145 @@ use serde::{Deserialize, Serialize};
 use crate::guardrails::GuardrailError;
 use crate::{DEFAULT_PROJECT_ID, ParseEnumError, new_id};
 
+/// Explicit sentinel stored in `verify_cmd` when a Goal uses human/manual verification.
+pub const MANUAL_VERIFY_CMD: &str = "manual";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalVerifyConfig {
+    NotConfigured,
+    Manual,
+    Command(String),
+}
+
+impl GoalVerifyConfig {
+    pub fn from_verify_cmd(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Self::NotConfigured
+        } else if trimmed.eq_ignore_ascii_case(MANUAL_VERIFY_CMD) {
+            Self::Manual
+        } else {
+            Self::Command(trimmed.to_string())
+        }
+    }
+
+    pub const fn is_configured(&self) -> bool {
+        !matches!(self, Self::NotConfigured)
+    }
+
+    pub const fn is_manual(&self) -> bool {
+        matches!(self, Self::Manual)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriterionVerifyMethod {
+    Automated,
+    Integration,
+    Behavioral,
+    Manual,
+    Regression,
+}
+
+impl CriterionVerifyMethod {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Automated => "automated",
+            Self::Integration => "integration",
+            Self::Behavioral => "behavioral",
+            Self::Manual => "manual",
+            Self::Regression => "regression",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Automated => "Automated",
+            Self::Integration => "Integration",
+            Self::Behavioral => "Behavioral",
+            Self::Manual => "Manual",
+            Self::Regression => "Regression",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Automated => Self::Integration,
+            Self::Integration => Self::Behavioral,
+            Self::Behavioral => Self::Manual,
+            Self::Manual => Self::Regression,
+            Self::Regression => Self::Automated,
+        }
+    }
+}
+
+impl FromStr for CriterionVerifyMethod {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "automated" => Ok(Self::Automated),
+            "integration" => Ok(Self::Integration),
+            "behavioral" => Ok(Self::Behavioral),
+            "manual" => Ok(Self::Manual),
+            "regression" => Ok(Self::Regression),
+            other => Err(ParseEnumError::InvalidValue {
+                kind: "criterion_verify_method",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalRevision {
+    pub id: i64,
+    pub goal_id: String,
+    pub revision: i64,
+    pub objective: String,
+    pub scope: String,
+    pub out_of_scope: String,
+    pub verify_cmd: String,
+    pub reason: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalCriterion {
+    pub id: String,
+    pub goal_id: String,
+    pub revision: i64,
+    pub title: String,
+    pub verify_method: CriterionVerifyMethod,
+    pub required: bool,
+    pub evidence_hint: String,
+    pub position: i64,
+}
+
+impl GoalCriterion {
+    pub fn new(
+        goal_id: impl Into<String>,
+        revision: i64,
+        title: impl Into<String>,
+        verify_method: CriterionVerifyMethod,
+        required: bool,
+        evidence_hint: impl Into<String>,
+        position: i64,
+    ) -> Self {
+        Self {
+            id: new_id("crit"),
+            goal_id: goal_id.into(),
+            revision,
+            title: title.into(),
+            verify_method,
+            required,
+            evidence_hint: evidence_hint.into(),
+            position,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalStatus {
@@ -19,6 +158,7 @@ pub enum GoalStatus {
     PausedStuck,
     AwaitingClarification,
     AwaitingFinalSignOff,
+    PendingMerge,
     VerifiedComplete,
     Failed,
     Cancelled,
@@ -34,6 +174,7 @@ impl GoalStatus {
             Self::PausedStuck => "paused_stuck",
             Self::AwaitingClarification => "awaiting_clarification",
             Self::AwaitingFinalSignOff => "awaiting_final_sign_off",
+            Self::PendingMerge => "pending_merge",
             Self::VerifiedComplete => "verified_complete",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -50,6 +191,10 @@ impl GoalStatus {
     /// Approval is strictly legal ONLY from `AwaitingFinalSignOff` (never from `AwaitingClarification`).
     pub const fn can_approve(self) -> bool {
         matches!(self, Self::AwaitingFinalSignOff)
+    }
+
+    pub const fn can_complete_merge(self) -> bool {
+        matches!(self, Self::PendingMerge)
     }
 }
 
@@ -71,6 +216,7 @@ impl FromStr for GoalStatus {
             "paused_stuck" => Ok(Self::PausedStuck),
             "awaiting_clarification" => Ok(Self::AwaitingClarification),
             "awaiting_final_sign_off" => Ok(Self::AwaitingFinalSignOff),
+            "pending_merge" => Ok(Self::PendingMerge),
             "verified_complete" => Ok(Self::VerifiedComplete),
             "failed" => Ok(Self::Failed),
             "cancelled" => Ok(Self::Cancelled),
@@ -212,12 +358,15 @@ pub struct Goal {
     pub project_id: String,
     pub title: String,
     pub objective: String,
+    pub scope: String,
+    pub out_of_scope: String,
     pub verify_cmd: String,
     pub heldout_verify_cmd: Option<String>,
     pub agent: String,
     pub model: String,
     pub status: GoalStatus,
     pub budget: LoopBudgetPolicy,
+    pub goal_revision: i64,
     pub state_version: i64,
     pub resume_epoch: i64,
     pub current_iteration: u32,
@@ -254,12 +403,15 @@ impl Goal {
             },
             title: title.into(),
             objective: objective.into(),
+            scope: String::new(),
+            out_of_scope: String::new(),
             verify_cmd: verify_cmd.into(),
             heldout_verify_cmd: None,
             agent: agent.into(),
             model: model.into(),
             status: GoalStatus::Pending,
             budget: LoopBudgetPolicy::default(),
+            goal_revision: 1,
             state_version: 1,
             resume_epoch: 0,
             current_iteration: 0,
@@ -276,12 +428,17 @@ impl Goal {
             updated_at: now,
         }
     }
+
+    pub fn verify_config(&self) -> GoalVerifyConfig {
+        GoalVerifyConfig::from_verify_cmd(&self.verify_cmd)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalVerification {
     pub id: i64,
     pub goal_id: String,
+    pub goal_revision: i64,
     pub resume_epoch: i64,
     pub iteration_index: u32,
     pub verify_passed: bool,
@@ -291,6 +448,9 @@ pub struct GoalVerification {
     pub error_sig: String,
     pub summary: String,
     pub duration_ms: i64,
+    pub stale: bool,
+    pub tests_run: Option<i64>,
+    pub tests_failed: Option<i64>,
     pub created_at: DateTime<Utc>,
 }
 

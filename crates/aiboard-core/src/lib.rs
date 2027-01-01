@@ -2,9 +2,9 @@ pub mod goal;
 pub mod guardrails;
 
 pub use goal::{
-    A2aVerdict, FollowUpProposalInput, Goal, GoalAuditEvent, GoalStatus, GoalVerification,
-    LoopBudgetPolicy, LoopGuardInput, LoopStopReason, evaluate_loop_guards,
-    validate_follow_up_proposal,
+    A2aVerdict, CriterionVerifyMethod, FollowUpProposalInput, Goal, GoalAuditEvent, GoalCriterion,
+    GoalRevision, GoalStatus, GoalVerification, GoalVerifyConfig, LoopBudgetPolicy, LoopGuardInput,
+    LoopStopReason, MANUAL_VERIFY_CMD, evaluate_loop_guards, validate_follow_up_proposal,
 };
 
 use std::collections::BTreeMap;

@@ -235,6 +235,12 @@ impl GoalLoopEngine {
     where
         F: FnMut(GoalLoopEvent),
     {
+        if !goal.verify_config().is_configured() {
+            return Err(RsiError::GoalTransitionRejected(
+                "Verify command is Not configured — set a verification command or `manual` before starting"
+                    .to_string(),
+            ));
+        }
         let pause_flag = flags.pause.clone();
         let cancel_flag = flags.cancel.clone();
         let started = Instant::now();
@@ -546,6 +552,7 @@ impl GoalLoopEngine {
                 let rec = GoalVerification {
                     id: 0,
                     goal_id: goal.id.clone(),
+                    goal_revision: goal.goal_revision,
                     resume_epoch: goal.resume_epoch,
                     iteration_index: iter,
                     verify_passed: false,
@@ -555,6 +562,9 @@ impl GoalLoopEngine {
                     error_sig: err_sig.clone(),
                     summary: summary.clone(),
                     duration_ms: i64::try_from(outcome.duration_ms).unwrap_or(i64::MAX),
+                    stale: false,
+                    tests_run: None,
+                    tests_failed: None,
                     created_at: Utc::now(),
                 };
                 db.insert_goal_verification(&rec)?;
@@ -662,6 +672,38 @@ impl GoalLoopEngine {
         cancel_flag: Arc<AtomicBool>,
         db: &Database,
     ) -> Result<(bool, Option<bool>, String, String, String), RsiError> {
+        if goal.verify_config().is_manual() {
+            let tree_hash = git_workspace_fingerprint(worktree)
+                .map_err(|e| RsiError::Git(format!("fingerprint error: {e}")))?;
+            let summary = if iteration_index == 0 {
+                "Manual verification configured — baseline recorded; worker will run before human review"
+                    .to_string()
+            } else {
+                "Manual verification required — inspect diff & evidence before approving"
+                    .to_string()
+            };
+            let passed = iteration_index > 0;
+            let rec = GoalVerification {
+                id: 0,
+                goal_id: goal.id.clone(),
+                goal_revision: goal.goal_revision,
+                resume_epoch: goal.resume_epoch,
+                iteration_index,
+                verify_passed: passed,
+                heldout_passed: None,
+                a2a_verdict: A2aVerdict::Skipped,
+                tree_hash: tree_hash.clone(),
+                error_sig: String::new(),
+                summary: summary.clone(),
+                duration_ms: 0,
+                stale: false,
+                tests_run: None,
+                tests_failed: None,
+                created_at: Utc::now(),
+            };
+            db.insert_goal_verification(&rec)?;
+            return Ok((passed, None, tree_hash, String::new(), summary));
+        }
         let remaining_secs = goal
             .budget
             .max_wall_clock_secs
@@ -716,9 +758,11 @@ impl GoalLoopEngine {
         let tree_hash = git_workspace_fingerprint(worktree)
             .map_err(|e| RsiError::Git(format!("fingerprint error: {e}")))?;
 
+        let (tests_run, tests_failed) = parse_test_counts(&final_summary);
         let rec = GoalVerification {
             id: 0,
             goal_id: goal.id.clone(),
+            goal_revision: goal.goal_revision,
             resume_epoch: goal.resume_epoch,
             iteration_index,
             verify_passed: v_main.passed,
@@ -728,6 +772,9 @@ impl GoalLoopEngine {
             error_sig: final_err_sig.clone(),
             summary: final_summary.clone(),
             duration_ms: total_ms,
+            stale: false,
+            tests_run,
+            tests_failed,
             created_at: Utc::now(),
         };
         db.insert_goal_verification(&rec)?;
@@ -781,16 +828,132 @@ pub fn approve_goal(
     Ok(updated)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalPreflightReport {
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub is_git: bool,
+}
+
+impl GoalPreflightReport {
+    pub fn can_start(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Phase 4A deterministic preflight check separating blocking errors from warnings.
+pub fn run_goal_preflight(
+    project_root: &Path,
+    goal: &Goal,
+    known_quota_label: Option<&str>,
+) -> GoalPreflightReport {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    if !project_root.is_dir() {
+        errors.push(format!(
+            "Project directory does not exist: {}",
+            project_root.display()
+        ));
+    }
+    let is_git = aiboard_runner::verify::is_git_repo_with_head(project_root);
+    if !is_git {
+        warnings.push(
+            "Non-git project folder: worker edits files directly with no isolated worktree or merge step."
+                .to_string(),
+        );
+    }
+
+    match goal.verify_config() {
+        aiboard_core::GoalVerifyConfig::NotConfigured => {
+            errors.push(
+                "Verify command is Not configured — set a verification command or choose `manual` verification before starting."
+                    .to_string(),
+            );
+        }
+        aiboard_core::GoalVerifyConfig::Manual => {
+            warnings.push(
+                "Manual verification selected: human inspection is required before approval."
+                    .to_string(),
+            );
+        }
+        aiboard_core::GoalVerifyConfig::Command(_) => {}
+    }
+
+    if goal.agent.trim().is_empty() {
+        errors.push("No agent selected for this Goal.".to_string());
+    } else {
+        let program = aiboard_runner::AgentCommandSpec::for_agent(&goal.agent, "").program;
+        let on_path = std::env::var_os("PATH")
+            .map(|paths| {
+                std::env::split_paths(&paths).any(|dir| {
+                    let cand = dir.join(&program);
+                    cand.is_file() || dir.join(format!("{program}.exe")).is_file()
+                })
+            })
+            .unwrap_or(false);
+        if !on_path {
+            warnings.push(format!(
+                "Agent CLI `{program}` for `{}` was not found on PATH.",
+                goal.agent
+            ));
+        }
+    }
+
+    match known_quota_label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(q) => {
+            if q.to_ascii_lowercase().contains("unknown") {
+                warnings.push(format!("Provider quota for `{}` is Unknown.", goal.agent));
+            }
+        }
+        None => {
+            warnings.push(format!("Provider quota for `{}` is Unknown.", goal.agent));
+        }
+    }
+
+    GoalPreflightReport {
+        errors,
+        warnings,
+        is_git,
+    }
+}
+
+/// Parses test counts `(tests_run, tests_failed)` from common Cargo/pytest/vitest summaries.
+pub fn parse_test_counts(output: &str) -> (Option<i64>, Option<i64>) {
+    // Cargo format: `test result: ok. 12 passed; 0 failed;`
+    let lower = output.to_ascii_lowercase();
+    let extract_before = |keyword: &str| -> Option<i64> {
+        let idx = lower.find(keyword)?;
+        let prefix = lower[..idx].trim_end();
+        let num_str = prefix.rsplit(|c: char| !c.is_ascii_digit()).next()?;
+        if num_str.is_empty() {
+            None
+        } else {
+            num_str.parse::<i64>().ok()
+        }
+    };
+    let passed = extract_before(" passed");
+    let failed = extract_before(" failed");
+    match (passed, failed) {
+        (Some(p), Some(f)) => (Some(p + f), Some(f)),
+        (Some(p), None) => (Some(p), Some(0)),
+        (None, Some(f)) => (Some(f), Some(f)),
+        (None, None) => (None, None),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GoalApproveOutcome {
     pub goal: Goal,
     pub merge_summary: String,
+    pub pending_merge_branch: Option<String>,
 }
 
-/// Approves a Goal (CAS-verified) AND merges its worktree changes back into `project_root`.
-/// - If `project_root` is clean, cherry-picks the worktree commit(s) directly and removes the worktree.
-/// - If `project_root` has uncommitted edits or a cherry-pick conflict, saves the work safely on
-///   branch `goal/<goal_id>` without overwriting human work.
+/// Approves a Goal (CAS + revision + live-fingerprint verified) AND merges its worktree changes
+/// into `project_root` **before** marking `VerifiedComplete`.
+/// - Checks every Git step (`add`, `commit`, `branch`, `cherry-pick`) and preserves the worktree on failure.
+/// - If `project_root` has uncommitted edits or a cherry-pick conflict, saves work on `goal/<goal_id>`
+///   and transitions to `GoalStatus::PendingMerge` (NOT `VerifiedComplete`, no success memory admission).
 pub fn approve_and_merge_goal(
     project_root: &Path,
     db: &Database,
@@ -800,85 +963,219 @@ pub fn approve_and_merge_goal(
     actor: &str,
     note: &str,
 ) -> Result<GoalApproveOutcome, RsiError> {
-    let updated = approve_goal(
-        db,
-        goal_id,
-        expected_state_version,
-        expected_tree_hash,
-        actor,
-        note,
-    )?;
+    ensure_not_worker_subprocess()?;
 
-    let Some(wt_str) = updated.worktree_path.as_deref() else {
+    // 1. Re-read fresh Goal from DB & verify CAS + non-stale verification BEFORE touching Git or DB!
+    let current = db
+        .get_goal(goal_id)?
+        .ok_or_else(|| RsiError::GoalNotFound(goal_id.to_string()))?;
+    if !current.status.can_approve() {
+        return Err(RsiError::GoalTransitionRejected(format!(
+            "goal `{goal_id}` status is `{}` (must be awaiting_final_sign_off)",
+            current.status.as_str()
+        )));
+    }
+    if current.state_version != expected_state_version {
+        return Err(RsiError::GoalTransitionRejected(format!(
+            "goal `{goal_id}` CAS mismatch (expected v{}, current v{})",
+            expected_state_version, current.state_version
+        )));
+    }
+    if current.verified_tree_hash.as_deref() != Some(expected_tree_hash) {
+        return Err(RsiError::GoalTransitionRejected(format!(
+            "goal `{goal_id}` verified_tree_hash changed or was invalidated — re-verify before approving"
+        )));
+    }
+    let verifs = db.list_goal_verifications(goal_id, current.resume_epoch)?;
+    match verifs.last() {
+        Some(latest)
+            if latest.verify_passed
+                && !latest.stale
+                && latest.goal_revision == current.goal_revision => {}
+        Some(latest) => {
+            return Err(RsiError::GoalTransitionRejected(format!(
+                "goal `{goal_id}` latest verification is invalid/stale (passed={}, stale={}, verified rev {}, current rev {}) — re-run verification before approving",
+                latest.verify_passed, latest.stale, latest.goal_revision, current.goal_revision
+            )));
+        }
+        None => {
+            return Err(RsiError::GoalTransitionRejected(format!(
+                "goal `{goal_id}` has no recorded verification for epoch {} — re-verify before approving",
+                current.resume_epoch
+            )));
+        }
+    }
+
+    // 2. Non-git or no-worktree path -> verify live fingerprint (if folder exists) then approve directly
+    let Some(wt_str) = current.worktree_path.as_deref() else {
+        let updated = approve_goal(
+            db,
+            goal_id,
+            expected_state_version,
+            expected_tree_hash,
+            actor,
+            note,
+        )?;
         return Ok(GoalApproveOutcome {
             goal: updated,
             merge_summary: "Approved (no worktree attached)".to_string(),
+            pending_merge_branch: None,
         });
     };
     let wt_path = PathBuf::from(wt_str);
-    if updated.pre_run_base_sha.as_deref() == Some("non-git") || wt_path == project_root {
+    if current.pre_run_base_sha.as_deref() == Some("non-git") || wt_path == project_root {
+        if wt_path.is_dir() {
+            let live_fp = git_workspace_fingerprint(&wt_path)
+                .map_err(|e| RsiError::Git(format!("fingerprint error: {e}")))?;
+            if live_fp != expected_tree_hash {
+                return Err(RsiError::GoalTransitionRejected(format!(
+                    "files in `{}` changed after verification (expected {}, got {}) — re-verify before approving",
+                    wt_path.display(),
+                    expected_tree_hash,
+                    live_fp
+                )));
+            }
+        }
+        let updated = approve_goal(
+            db,
+            goal_id,
+            expected_state_version,
+            expected_tree_hash,
+            actor,
+            note,
+        )?;
         return Ok(GoalApproveOutcome {
             goal: updated,
             merge_summary: "Approved (changes already saved in non-git project folder)".to_string(),
+            pending_merge_branch: None,
         });
     }
     if !wt_path.is_dir() {
-        return Ok(GoalApproveOutcome {
-            goal: updated,
-            merge_summary: "Approved (worktree already removed)".to_string(),
-        });
+        return Err(RsiError::Git(format!(
+            "worktree `{}` is missing — cannot verify live files before merge",
+            wt_path.display()
+        )));
     }
 
-    // 1. Stage and commit any uncommitted edits inside the goal worktree
-    let _ = run_git(&wt_path, &["add", "-A"]);
+    // 3. Recompute live fingerprint of worktree to block approving post-verify file edits!
+    let live_fp = git_workspace_fingerprint(&wt_path)
+        .map_err(|e| RsiError::Git(format!("fingerprint error: {e}")))?;
+    if live_fp != expected_tree_hash {
+        return Err(RsiError::GoalTransitionRejected(format!(
+            "worktree `{}` changed after verification (expected {}, got {}) — re-verify before approving",
+            wt_path.display(),
+            expected_tree_hash,
+            live_fp
+        )));
+    }
+
+    // 4. Checked Git staging & commit inside worktree (preserve worktree on ANY failure!)
+    run_git(&wt_path, &["add", "-A"]).map_err(|e| {
+        RsiError::Git(format!(
+            "git add failed in worktree `{wt_str}` (worktree preserved): {e}"
+        ))
+    })?;
     let wt_dirty = !run_git(&wt_path, &["status", "--porcelain"])
-        .unwrap_or_default()
+        .map_err(|e| {
+            RsiError::Git(format!(
+                "git status failed in worktree `{wt_str}` (worktree preserved): {e}"
+            ))
+        })?
         .is_empty();
     if wt_dirty {
-        let msg = format!("goal({}): {}", updated.id, updated.title);
-        let _ = run_git(&wt_path, &["commit", "-m", &msg]);
+        let msg = format!("goal({}): {}", current.id, current.title);
+        run_git(&wt_path, &["commit", "-m", &msg]).map_err(|e| {
+            RsiError::Git(format!(
+                "git commit failed in worktree `{wt_str}` (worktree preserved; fix git config/hooks and retry Approve): {e}"
+            ))
+        })?;
     }
 
-    let wt_head = run_git(&wt_path, &["rev-parse", "HEAD"])?;
-    let base_sha = updated.pre_run_base_sha.as_deref().unwrap_or("");
+    let wt_head = run_git(&wt_path, &["rev-parse", "HEAD"]).map_err(|e| {
+        RsiError::Git(format!(
+            "git rev-parse failed in worktree `{wt_str}` (worktree preserved): {e}"
+        ))
+    })?;
+    let base_sha = current.pre_run_base_sha.as_deref().unwrap_or("");
     if !base_sha.is_empty() && wt_head == base_sha {
+        let updated = approve_goal(
+            db,
+            goal_id,
+            expected_state_version,
+            expected_tree_hash,
+            actor,
+            note,
+        )?;
         let _ = run_git(project_root, &["worktree", "remove", "--force", wt_str]);
         let _ = run_git(project_root, &["worktree", "prune"]);
         return Ok(GoalApproveOutcome {
             goal: updated,
             merge_summary: "No file changes to merge; worktree cleaned up".to_string(),
+            pending_merge_branch: None,
         });
     }
 
-    let branch_name = format!("goal/{}", updated.id);
+    let branch_name = format!("goal/{}", current.id);
     let root_dirty = run_git(project_root, &["status", "--porcelain"])
-        .unwrap_or_default()
+        .map_err(|e| {
+            RsiError::Git(format!(
+                "git status failed in main checkout (worktree `{wt_str}` preserved): {e}"
+            ))
+        })?
         .lines()
         .any(|line| {
             let path = line.get(3..).unwrap_or(line).trim();
             !path.is_empty() && path != ".aiboard/" && !path.starts_with(".aiboard/")
         });
     if root_dirty {
-        let _ = run_git(project_root, &["branch", "-f", &branch_name, &wt_head]);
-        let _ = run_git(project_root, &["worktree", "remove", "--force", wt_str]);
-        let _ = run_git(project_root, &["worktree", "prune"]);
+        run_git(project_root, &["branch", "-f", &branch_name, &wt_head]).map_err(|e| {
+            RsiError::Git(format!(
+                "failed to create branch `{branch_name}` (worktree `{wt_str}` preserved): {e}"
+            ))
+        })?;
+        let pending = db
+            .transition_goal_cas(&GoalTransitionRequest {
+                goal_id,
+                expected_state_version,
+                expected_tree_hash: Some(expected_tree_hash),
+                new_status: GoalStatus::PendingMerge,
+                bump_resume_epoch: false,
+                actor,
+                action: "pending_merge",
+                detail: &format!(
+                    "Main checkout dirty; saved verified commits on `{branch_name}` (worktree `{wt_str}` kept)"
+                ),
+            })?
+            .ok_or_else(|| {
+                RsiError::GoalTransitionRejected(format!(
+                    "goal `{goal_id}` state changed concurrently while creating branch `{branch_name}`"
+                ))
+            })?;
         return Ok(GoalApproveOutcome {
-            goal: updated,
+            goal: pending,
             merge_summary: format!(
-                "Main checkout has uncommitted edits — saved approved work on branch `{branch_name}` (run: git merge {branch_name})"
+                "Pending merge: main checkout has uncommitted edits — verified work saved on branch `{branch_name}` (worktree `{wt_str}` preserved; clean main & Approve again or run `git merge {branch_name}`)"
             ),
+            pending_merge_branch: Some(branch_name),
         });
     }
 
-    // 2. Main checkout is clean -> cherry-pick range (base_sha..wt_head) or single commit wt_head
+    // 5. Main checkout is clean -> cherry-pick range (base_sha..wt_head) or single commit wt_head
     let range = if !base_sha.is_empty() {
         format!("{base_sha}..{wt_head}")
     } else {
         wt_head.clone()
     };
-    let cherry = run_git(project_root, &["cherry-pick", &range]);
-    match cherry {
+    match run_git(project_root, &["cherry-pick", &range]) {
         Ok(_) => {
+            let updated = approve_goal(
+                db,
+                goal_id,
+                expected_state_version,
+                expected_tree_hash,
+                actor,
+                note,
+            )?;
             let _ = run_git(project_root, &["worktree", "remove", "--force", wt_str]);
             let _ = run_git(project_root, &["worktree", "prune"]);
             let short_sha: String = wt_head.chars().take(7).collect();
@@ -887,19 +1184,152 @@ pub fn approve_and_merge_goal(
                 merge_summary: format!(
                     "Merged worktree ({short_sha}) into main checkout & cleaned up worktree"
                 ),
+                pending_merge_branch: None,
             })
         }
-        Err(_) => {
+        Err(err) => {
             let _ = run_git(project_root, &["cherry-pick", "--abort"]);
-            let _ = run_git(project_root, &["branch", "-f", &branch_name, &wt_head]);
+            run_git(project_root, &["branch", "-f", &branch_name, &wt_head]).map_err(|be| {
+                RsiError::Git(format!(
+                    "cherry-pick failed ({err}) and branch save failed ({be}); worktree `{wt_str}` preserved"
+                ))
+            })?;
+            let pending = db
+                .transition_goal_cas(&GoalTransitionRequest {
+                    goal_id,
+                    expected_state_version,
+                    expected_tree_hash: Some(expected_tree_hash),
+                    new_status: GoalStatus::PendingMerge,
+                    bump_resume_epoch: false,
+                    actor,
+                    action: "pending_merge",
+                    detail: &format!(
+                        "Merge conflict; saved verified work on `{branch_name}` (worktree `{wt_str}` preserved): {err}"
+                    ),
+                })?
+                .ok_or_else(|| {
+                    RsiError::GoalTransitionRejected(format!(
+                        "goal `{goal_id}` state changed concurrently after merge conflict"
+                    ))
+                })?;
             Ok(GoalApproveOutcome {
-                goal: updated,
+                goal: pending,
                 merge_summary: format!(
-                    "Cherry-pick conflict — saved approved work on branch `{branch_name}`"
+                    "Pending merge (conflict): verified work saved on branch `{branch_name}` and worktree `{wt_str}` preserved — resolve conflict or run `git merge {branch_name}`"
                 ),
+                pending_merge_branch: Some(branch_name),
             })
         }
     }
+}
+
+/// Resumes and completes a `GoalStatus::PendingMerge` goal once `project_root` is clean.
+pub fn complete_pending_merge_goal(
+    project_root: &Path,
+    db: &Database,
+    goal_id: &str,
+    expected_state_version: i64,
+    actor: &str,
+    note: &str,
+) -> Result<GoalApproveOutcome, RsiError> {
+    ensure_not_worker_subprocess()?;
+    let current = db
+        .get_goal(goal_id)?
+        .ok_or_else(|| RsiError::GoalNotFound(goal_id.to_string()))?;
+    if !current.status.can_complete_merge() {
+        return Err(RsiError::GoalTransitionRejected(format!(
+            "goal `{goal_id}` is `{}` (expected pending_merge)",
+            current.status.as_str()
+        )));
+    }
+    if current.state_version != expected_state_version {
+        return Err(RsiError::GoalTransitionRejected(format!(
+            "goal `{goal_id}` CAS mismatch (expected v{}, current v{})",
+            expected_state_version, current.state_version
+        )));
+    }
+    if current.verified_tree_hash.is_none() {
+        return Err(RsiError::GoalTransitionRejected(format!(
+            "goal `{goal_id}` verification was invalidated — re-verify before completing merge"
+        )));
+    }
+    let verifs = db.list_goal_verifications(goal_id, current.resume_epoch)?;
+    if let Some(latest) = verifs.last()
+        && (!latest.verify_passed || latest.stale || latest.goal_revision != current.goal_revision)
+    {
+        return Err(RsiError::GoalTransitionRejected(format!(
+            "goal `{goal_id}` verification is stale or failed — re-verify before completing merge"
+        )));
+    }
+    let branch_name = format!("goal/{}", current.id);
+    let already_merged = run_git(
+        project_root,
+        &["merge-base", "--is-ancestor", &branch_name, "HEAD"],
+    )
+    .is_ok();
+    if !already_merged {
+        let root_dirty = run_git(project_root, &["status", "--porcelain"])
+            .map_err(|e| RsiError::Git(format!("git status failed: {e}")))?
+            .lines()
+            .any(|line| {
+                let path = line.get(3..).unwrap_or(line).trim();
+                !path.is_empty() && path != ".aiboard/" && !path.starts_with(".aiboard/")
+            });
+        if root_dirty {
+            return Err(RsiError::Git(format!(
+                "Main checkout still has uncommitted edits — commit or stash them before merging `{branch_name}`"
+            )));
+        }
+        let base_sha = current.pre_run_base_sha.as_deref().unwrap_or("");
+        let range = if !base_sha.is_empty() {
+            format!("{base_sha}..{branch_name}")
+        } else {
+            branch_name.clone()
+        };
+        if let Err(err) = run_git(project_root, &["cherry-pick", &range]) {
+            let _ = run_git(project_root, &["cherry-pick", "--abort"]);
+            return Err(RsiError::Git(format!(
+                "Merge conflict retrying `{branch_name}` (branch preserved): {err}"
+            )));
+        }
+    }
+    let updated = db
+        .transition_goal_cas(&GoalTransitionRequest {
+            goal_id,
+            expected_state_version,
+            expected_tree_hash: None,
+            new_status: GoalStatus::VerifiedComplete,
+            bump_resume_epoch: false,
+            actor,
+            action: "complete_merge",
+            detail: note,
+        })?
+        .ok_or_else(|| {
+            RsiError::GoalTransitionRejected(format!(
+                "goal `{goal_id}` CAS mismatch completing merge"
+            ))
+        })?;
+    if !note.trim().is_empty() {
+        let _ = MemoryAdmissionGate::admit_goal_lesson(
+            db,
+            &updated.project_id,
+            &updated.id,
+            updated.status,
+            note,
+        );
+    }
+    if let Some(wt_str) = updated.worktree_path.as_deref() {
+        let _ = run_git(project_root, &["worktree", "remove", "--force", wt_str]);
+        let _ = run_git(project_root, &["worktree", "prune"]);
+    }
+    let _ = run_git(project_root, &["branch", "-D", &branch_name]);
+    Ok(GoalApproveOutcome {
+        goal: updated,
+        merge_summary: format!(
+            "Merged `{branch_name}` into main checkout & marked VerifiedComplete"
+        ),
+        pending_merge_branch: None,
+    })
 }
 
 pub fn transition_goal_human(
@@ -1271,5 +1701,122 @@ mod tests {
         assert_eq!(outcome.goal.status, GoalStatus::VerifiedComplete);
         assert!(outcome.merge_summary.contains("non-git"));
         assert!(dir.path().join("report.md").is_file());
+    }
+
+    #[test]
+    fn approve_and_merge_rejects_post_verify_edit_and_uses_pending_merge_when_main_dirty() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        run_git(dir.path(), &["init"]).expect("git init");
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]).expect("email");
+        run_git(dir.path(), &["config", "user.name", "Test User"]).expect("name");
+        std::fs::write(dir.path().join("app.txt"), "v1\n").expect("write");
+        run_git(dir.path(), &["add", "-A"]).expect("add");
+        run_git(dir.path(), &["commit", "-m", "init"]).expect("commit");
+
+        let db = Database::open_in_memory().expect("db");
+        let goal = Goal::new(
+            "proj-default",
+            "Add feature",
+            "Create feature.txt",
+            "test -f feature.txt",
+            "agy",
+            "",
+        );
+        db.insert_goal(&goal).expect("insert");
+
+        let runner = ScriptedRunner {
+            action: Box::new(|req| {
+                std::fs::write(req.cwd.join("feature.txt"), "ok\n").expect("write feature");
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 10,
+                    output: "done".into(),
+                })
+            }),
+        };
+
+        let after = GoalLoopEngine::run_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            &runner,
+            GoalControlFlags::default(),
+            |_| {},
+        )
+        .expect("run");
+        assert_eq!(after.status, GoalStatus::AwaitingFinalSignOff);
+        let wt = PathBuf::from(after.worktree_path.as_deref().expect("wt"));
+        let tree_hash = after.verified_tree_hash.as_deref().expect("tree");
+
+        // 1. Editing a file inside worktree after verification blocks Approve!
+        std::fs::write(wt.join("tampered.txt"), "oops\n").expect("tamper");
+        assert!(
+            approve_and_merge_goal(
+                dir.path(),
+                &db,
+                &goal.id,
+                after.state_version,
+                tree_hash,
+                "human",
+                "LGTM",
+            )
+            .is_err()
+        );
+        std::fs::remove_file(wt.join("tampered.txt")).expect("restore");
+
+        // 2. Dirty main checkout transitions to PendingMerge (NOT VerifiedComplete) and preserves branch!
+        std::fs::write(dir.path().join("app.txt"), "human edit\n").expect("dirty main");
+        let pending = approve_and_merge_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            after.state_version,
+            tree_hash,
+            "human",
+            "Lesson should not admit yet",
+        )
+        .expect("pending merge");
+        assert_eq!(pending.goal.status, GoalStatus::PendingMerge);
+        assert!(pending.pending_merge_branch.is_some());
+        assert!(
+            db.list_memory_nodes(Some("proj-default"))
+                .expect("mem")
+                .is_empty()
+        );
+
+        // 3. Clean main checkout and resume merge via complete_pending_merge_goal -> VerifiedComplete!
+        std::fs::write(dir.path().join("app.txt"), "v1\n").expect("clean main");
+        let merged = complete_pending_merge_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            pending.goal.state_version,
+            "human",
+            "Verified lesson after merge",
+        )
+        .expect("complete merge");
+        assert_eq!(merged.goal.status, GoalStatus::VerifiedComplete);
+        assert!(dir.path().join("feature.txt").is_file());
+    }
+
+    #[test]
+    fn preflight_blocks_unconfigured_verify_and_parses_test_counts() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let goal = Goal::new("proj-default", "No verify", "Obj", "", "agy", "");
+        let report = run_goal_preflight(dir.path(), &goal, None);
+        assert!(!report.can_start());
+        assert!(report.errors.iter().any(|e| e.contains("Not configured")));
+        assert!(report.warnings.iter().any(|w| w.contains("Non-git")));
+        assert!(report.warnings.iter().any(|w| w.contains("Unknown")));
+
+        assert_eq!(
+            parse_test_counts("test result: ok. 14 passed; 0 failed; 0 ignored"),
+            (Some(14), Some(0))
+        );
+        assert_eq!(
+            parse_test_counts("3 failed, 7 passed in 0.42s"),
+            (Some(10), Some(3))
+        );
     }
 }
