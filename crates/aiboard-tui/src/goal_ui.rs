@@ -81,6 +81,11 @@ fn plain_status_summary(view: &GoalInspectorView<'_>) -> (String, String, ratatu
                 .to_string(),
             ACCENT_GREEN,
         ),
+        GoalStatus::AwaitingFinalSignOff if view.goal.verify_config().is_manual() => (
+            " MANUAL REVIEW ".into(),
+            "Inspect the changes. Press [a] only after checking the acceptance criteria.".into(),
+            ACCENT_AMBER,
+        ),
         GoalStatus::AwaitingFinalSignOff => (
             " ✓ READY TO APPROVE ".to_string(),
             "Verification PASSED! Review the report & files below, then press [a] Approve & Merge."
@@ -451,7 +456,16 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
             )));
         } else {
             for v in view.verifications {
-                let (icon, color) = if v.verify_passed && v.heldout_passed.unwrap_or(true) {
+                let (icon, color) = if v.stale || v.goal_revision != view.goal.goal_revision {
+                    ("STALE", TEXT_MUTED)
+                } else if v.manual_pending {
+                    ("MANUAL", ACCENT_AMBER)
+                } else if v.iteration_index == 0
+                    && view.goal.verify_config().is_manual()
+                    && v.heldout_passed != Some(false)
+                {
+                    ("BASELINE", TEXT_MUTED)
+                } else if v.verify_passed && v.heldout_passed.unwrap_or(true) {
                     ("✓ PASS", ACCENT_GREEN)
                 } else {
                     ("✖ FAIL", ACCENT_RED)
@@ -477,10 +491,19 @@ pub fn draw_goal_inspector_modal(frame: &mut Frame<'_>, view: &GoalInspectorView
                         Style::default().fg(TEXT_MUTED),
                     ),
                 ]));
-                if !v.verify_passed {
+                if let Some(count) = v.tests_run {
+                    let failed = v
+                        .tests_failed
+                        .map_or_else(|| "?".to_string(), |n| n.to_string());
+                    timeline_lines.push(Line::styled(
+                        format!("  {count} tests · {failed} failed"),
+                        Style::default().fg(TEXT_MUTED),
+                    ));
+                }
+                if !v.verify_passed || v.heldout_passed == Some(false) {
                     timeline_lines.push(Line::from(Span::styled(
                         format!("  {}", v.summary),
-                        Style::default().fg(ACCENT_RED),
+                        Style::default().fg(color),
                     )));
                 }
             }

@@ -126,7 +126,24 @@ pub struct GoalAuditInput<'a> {
     pub detail: &'a str,
 }
 
+/// Reserves the SQLite writer while Git applies an approved snapshot.
+/// Dropping the guard rolls back any uncommitted state or audit writes.
+pub struct GoalApprovalLock<'a>(rusqlite::Transaction<'a>);
+impl GoalApprovalLock<'_> {
+    pub fn commit(self) -> Result<(), DbError> {
+        self.0.commit()?;
+        Ok(())
+    }
+}
+
 impl Database {
+    pub fn begin_goal_approval(&self) -> Result<GoalApprovalLock<'_>, DbError> {
+        Ok(GoalApprovalLock(rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?))
+    }
+
     pub(crate) fn init_goal_migrations(&self) -> Result<(), DbError> {
         self.conn.execute_batch(GOAL_SCHEMA_SQL)?;
 
@@ -236,6 +253,11 @@ impl Database {
         )?;
         self.ensure_column(
             "goal_verifications",
+            "manual_pending",
+            "ALTER TABLE goal_verifications ADD COLUMN manual_pending INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column(
+            "goal_verifications",
             "tests_run",
             "ALTER TABLE goal_verifications ADD COLUMN tests_run INTEGER",
         )?;
@@ -245,6 +267,14 @@ impl Database {
             "ALTER TABLE goal_verifications ADD COLUMN tests_failed INTEGER",
         )?;
 
+        self.conn.execute(
+            "INSERT OR IGNORE INTO goal_revisions
+                (goal_id, revision, objective, scope, out_of_scope, verify_cmd, reason, created_at)
+             SELECT id, goal_revision, objective, scope, out_of_scope, verify_cmd, 'migration', created_at
+             FROM rsi_goals WHERE NOT EXISTS
+             (SELECT 1 FROM goal_revisions WHERE goal_id=rsi_goals.id AND revision=rsi_goals.goal_revision)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -322,20 +352,21 @@ impl Database {
         objective: &str,
         verify_cmd: &str,
     ) -> Result<(), DbError> {
-        let current = self.get_goal(goal_id)?;
-        let (scope, out_of_scope) = current
-            .as_ref()
-            .map(|g| (g.scope.clone(), g.out_of_scope.clone()))
-            .unwrap_or_default();
-        self.update_goal_spec(&GoalSpecUpdate {
-            goal_id,
-            title,
-            objective,
-            scope: &scope,
-            out_of_scope: &out_of_scope,
-            verify_cmd,
-            reason: "edit_details",
-        })?;
+        let Some(current) = self.get_goal(goal_id)? else {
+            return Ok(());
+        };
+        self.update_goal_spec_at_version(
+            &GoalSpecUpdate {
+                goal_id,
+                title,
+                objective,
+                scope: &current.scope,
+                out_of_scope: &current.out_of_scope,
+                verify_cmd,
+                reason: "edit_details",
+            },
+            current.state_version,
+        )?;
         Ok(())
     }
 
@@ -343,18 +374,45 @@ impl Database {
         let Some(current) = self.get_goal(req.goal_id)? else {
             return Ok(None);
         };
+        self.update_goal_spec_at_version(req, current.state_version)
+    }
+
+    pub fn update_goal_spec_at_version(
+        &self,
+        req: &GoalSpecUpdate<'_>,
+        expected_state_version: i64,
+    ) -> Result<Option<Goal>, DbError> {
+        self.write_goal_revision(req, None, expected_state_version)
+    }
+
+    fn write_goal_revision(
+        &self,
+        req: &GoalSpecUpdate<'_>,
+        criteria: Option<&[GoalCriterion]>,
+        expected_state_version: i64,
+    ) -> Result<Option<Goal>, DbError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let Some(current) = self.get_goal(req.goal_id)? else {
+            return Ok(None);
+        };
+        if current.state_version != expected_state_version || current.lease_owner.is_some() {
+            return Err(DbError::GoalEditConflict);
+        }
         let now = Utc::now().to_rfc3339();
-        let spec_changed = current.objective != req.objective
+        let spec_changed = criteria.is_some()
+            || current.objective != req.objective
             || current.scope != req.scope
             || current.out_of_scope != req.out_of_scope
             || current.verify_cmd != req.verify_cmd;
 
         if !spec_changed {
             self.conn.execute(
-                "UPDATE rsi_goals SET title = ?2, updated_at = ?3 WHERE id = ?1",
+                "UPDATE rsi_goals SET title = ?2, updated_at = ?3, state_version = state_version + 1 WHERE id = ?1",
                 params![req.goal_id, req.title, now],
             )?;
-            return self.get_goal(req.goal_id);
+            let updated = self.get_goal(req.goal_id)?;
+            tx.commit()?;
+            return Ok(updated);
         }
 
         let next_rev = current.goal_revision + 1;
@@ -366,7 +424,14 @@ impl Database {
         } else {
             current.status
         };
-        let existing_criteria = self.list_goal_criteria(req.goal_id, current.goal_revision)?;
+        let existing;
+        let criteria = match criteria {
+            Some(c) => c,
+            None => {
+                existing = self.list_goal_criteria(req.goal_id, current.goal_revision)?;
+                &existing
+            }
+        };
         self.conn.execute(
             "UPDATE rsi_goals
              SET title = ?2,
@@ -397,7 +462,7 @@ impl Database {
             params![req.goal_id],
         )?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO goal_revisions (
+            "INSERT INTO goal_revisions (
                 goal_id, revision, objective, scope, out_of_scope, verify_cmd, reason, created_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
@@ -411,7 +476,7 @@ impl Database {
                 now
             ],
         )?;
-        for (idx, c) in existing_criteria.iter().enumerate() {
+        for (idx, c) in criteria.iter().enumerate() {
             let cid = aiboard_core::new_id("crit");
             self.conn.execute(
                 "INSERT INTO goal_criteria (
@@ -429,7 +494,9 @@ impl Database {
                 ],
             )?;
         }
-        self.get_goal(req.goal_id)
+        let updated = self.get_goal(req.goal_id)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn list_goal_revisions(&self, goal_id: &str) -> Result<Vec<GoalRevision>, DbError> {
@@ -517,64 +584,32 @@ impl Database {
         let Some(current) = self.get_goal(goal_id)? else {
             return Ok(None);
         };
-        let now = Utc::now().to_rfc3339();
-        let next_rev = current.goal_revision + 1;
-        let next_status = if matches!(
-            current.status,
-            GoalStatus::AwaitingFinalSignOff | GoalStatus::PendingMerge
-        ) {
-            GoalStatus::Pending
-        } else {
-            current.status
+        self.replace_goal_criteria_at_version(goal_id, criteria, reason, current.state_version)
+    }
+
+    pub fn replace_goal_criteria_at_version(
+        &self,
+        goal_id: &str,
+        criteria: &[GoalCriterion],
+        reason: &str,
+        expected_state_version: i64,
+    ) -> Result<Option<Goal>, DbError> {
+        let Some(current) = self.get_goal(goal_id)? else {
+            return Ok(None);
         };
-        self.conn.execute(
-            "UPDATE rsi_goals
-             SET goal_revision = ?2,
-                 state_version = state_version + 1,
-                 status = ?3,
-                 verified_tree_hash = NULL,
-                 updated_at = ?4
-             WHERE id = ?1",
-            params![goal_id, next_rev, next_status.as_str(), now],
-        )?;
-        self.conn.execute(
-            "UPDATE goal_verifications SET stale = 1 WHERE goal_id = ?1",
-            params![goal_id],
-        )?;
-        self.conn.execute(
-            "INSERT OR REPLACE INTO goal_revisions (
-                goal_id, revision, objective, scope, out_of_scope, verify_cmd, reason, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
+        self.write_goal_revision(
+            &GoalSpecUpdate {
                 goal_id,
-                next_rev,
-                current.objective,
-                current.scope,
-                current.out_of_scope,
-                current.verify_cmd,
+                title: &current.title,
+                objective: &current.objective,
+                scope: &current.scope,
+                out_of_scope: &current.out_of_scope,
+                verify_cmd: &current.verify_cmd,
                 reason,
-                now
-            ],
-        )?;
-        for (idx, c) in criteria.iter().enumerate() {
-            let cid = aiboard_core::new_id("crit");
-            self.conn.execute(
-                "INSERT INTO goal_criteria (
-                    id, goal_id, revision, title, verify_method, required, evidence_hint, position
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    cid,
-                    goal_id,
-                    next_rev,
-                    c.title.trim(),
-                    c.verify_method.as_str(),
-                    i64::from(c.required),
-                    c.evidence_hint.trim(),
-                    idx as i64,
-                ],
-            )?;
-        }
-        self.get_goal(goal_id)
+            },
+            Some(criteria),
+            expected_state_version,
+        )
     }
 
     pub fn delete_goal(&self, goal_id: &str) -> Result<(), DbError> {
@@ -600,6 +635,7 @@ impl Database {
     }
 
     pub fn insert_goal(&self, goal: &Goal) -> Result<(), DbError> {
+        let tx = self.conn.unchecked_transaction()?;
         let budget_json = serde_json::to_string(&goal.budget)?;
         self.conn.execute(
             "INSERT INTO rsi_goals (
@@ -668,6 +704,7 @@ impl Database {
             state_version: goal.state_version,
             detail: &goal.title,
         })?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -782,6 +819,12 @@ impl Database {
         &self,
         req: &GoalTransitionRequest<'_>,
     ) -> Result<Option<Goal>, DbError> {
+        // Approval may already own an immediate transaction across Git and CAS.
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
         let Some(current) = self.get_goal(req.goal_id)? else {
             return Ok(None);
         };
@@ -869,6 +912,27 @@ impl Database {
         if affected != 1 {
             return Ok(None);
         }
+        // The human confirmation and its audit event must be committed together.
+        if req.new_status == GoalStatus::VerifiedComplete && current.verify_config().is_manual() {
+            let signed = self.conn.execute(
+                "UPDATE goal_verifications SET verify_passed = 1, manual_pending = 0,
+                    summary = 'Manually approved'
+                 WHERE id = (SELECT id FROM goal_verifications WHERE goal_id=?1
+                 AND resume_epoch=?2 AND goal_revision=?3 AND stale=0
+                 ORDER BY iteration_index DESC, id DESC LIMIT 1)
+                 AND manual_pending=1 AND tree_hash=?4 AND iteration_index>0
+                 AND COALESCE(heldout_passed, 1)=1",
+                params![
+                    current.id,
+                    current.resume_epoch,
+                    current.goal_revision,
+                    current.verified_tree_hash
+                ],
+            )?;
+            if signed != 1 {
+                return Ok(None);
+            }
+        }
         self.insert_goal_audit_event(&GoalAuditInput {
             goal_id: req.goal_id,
             actor: req.actor,
@@ -878,15 +942,19 @@ impl Database {
             state_version: next_version,
             detail: req.detail,
         })?;
-        self.get_goal(req.goal_id)
+        let updated = self.get_goal(req.goal_id)?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(updated)
     }
 
     pub fn insert_goal_verification(&self, v: &GoalVerification) -> Result<i64, DbError> {
         self.conn.execute(
             "INSERT INTO goal_verifications (
                 goal_id, goal_revision, resume_epoch, iteration_index, verify_passed, heldout_passed,
-                a2a_verdict, tree_hash, error_sig, summary, duration_ms, stale, tests_run, tests_failed, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                a2a_verdict, tree_hash, error_sig, summary, duration_ms, stale, tests_run, tests_failed, created_at, manual_pending
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 v.goal_id,
                 v.goal_revision,
@@ -903,6 +971,7 @@ impl Database {
                 v.tests_run,
                 v.tests_failed,
                 v.created_at.to_rfc3339(),
+                v.manual_pending,
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -916,7 +985,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT id, goal_id, resume_epoch, iteration_index, verify_passed, heldout_passed,
                     a2a_verdict, tree_hash, error_sig, summary, duration_ms, created_at,
-                    goal_revision, stale, tests_run, tests_failed
+                    goal_revision, stale, tests_run, tests_failed, manual_pending
              FROM goal_verifications
              WHERE goal_id = ?1 AND resume_epoch = ?2
              ORDER BY iteration_index ASC, id ASC",
@@ -938,6 +1007,7 @@ impl Database {
             let stale: i64 = row.get(13)?;
             let tests_run: Option<i64> = row.get(14)?;
             let tests_failed: Option<i64> = row.get(15)?;
+            let manual_pending = row.get(16)?;
             Ok((|| -> Result<GoalVerification, DbError> {
                 Ok(GoalVerification {
                     id,
@@ -946,6 +1016,7 @@ impl Database {
                     resume_epoch,
                     iteration_index: u32::try_from(iteration_index).unwrap_or(0),
                     verify_passed: verify_passed != 0,
+                    manual_pending,
                     heldout_passed: heldout_passed.map(|n| n != 0),
                     a2a_verdict: A2aVerdict::from_str(&a2a_raw)?,
                     tree_hash,
@@ -1233,6 +1304,7 @@ mod tests {
             resume_epoch: 0,
             iteration_index: 1,
             verify_passed: true,
+            manual_pending: false,
             heldout_passed: None,
             a2a_verdict: A2aVerdict::Skipped,
             tree_hash: "tree-abc".into(),
@@ -1307,6 +1379,88 @@ mod tests {
         assert_eq!(
             loaded_crit[0].verify_method,
             CriterionVerifyMethod::Integration
+        );
+    }
+
+    #[test]
+    fn migrates_v022_goal_and_preserves_history_on_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy.db");
+        let old = rusqlite::Connection::open(&path).expect("legacy db");
+        old.execute_batch(include_str!("../tests/fixtures/goals-v022.sql"))
+            .expect("legacy schema");
+        let now = Utc::now().to_rfc3339();
+        old.execute("INSERT INTO rsi_goals (id,title,objective,verify_cmd,budget_json,created_at,updated_at) VALUES ('legacy','title','objective','cargo test',?1,?2,?2)",params![serde_json::to_string(&LoopBudgetPolicy::default()).expect("json"),now]).expect("legacy goal");
+        old.execute("INSERT INTO goal_verifications (goal_id,summary,created_at) VALUES ('legacy','old failure',?1)",params![now]).expect("legacy result");
+        drop(old);
+        for _ in 0..2 {
+            let db = Database::open(&path).expect("migrate");
+            let goal = db.get_goal("legacy").expect("goal").expect("present");
+            assert_eq!(goal.goal_revision, 1);
+            let revisions = db.list_goal_revisions("legacy").expect("history");
+            assert_eq!(revisions.len(), 1);
+            assert_eq!(revisions[0].objective, "objective");
+            let results = db.list_goal_verifications("legacy", 0).expect("results");
+            assert_eq!(results[0].summary, "old failure");
+            assert_eq!(results[0].tests_run, None);
+        }
+    }
+
+    #[test]
+    fn failed_revision_write_rolls_back_entire_goal() {
+        let db = Database::open_in_memory().expect("db");
+        let goal = Goal::new("p", "title", "old", "cargo test", "agy", "");
+        db.insert_goal(&goal).expect("insert");
+        db.conn.execute_batch("CREATE TRIGGER fail_revision BEFORE INSERT ON goal_revisions BEGIN SELECT RAISE(ABORT, 'injected'); END;").expect("trigger");
+        assert!(
+            db.update_goal_details(&goal.id, "updated", "new", "cargo check")
+                .is_err()
+        );
+        let after = db.get_goal(&goal.id).expect("read").expect("present");
+        assert_eq!(after.objective, "old");
+        assert_eq!(after.goal_revision, goal.goal_revision);
+        assert_eq!(after.state_version, goal.state_version);
+    }
+
+    #[test]
+    fn stale_criteria_editor_cannot_replace_newer_revision() {
+        let db = Database::open_in_memory().expect("db");
+        let goal = Goal::new("p", "title", "objective", "cargo test", "agy", "");
+        db.insert_goal(&goal).expect("insert");
+        db.update_goal_details(&goal.id, "title", "new", "cargo test")
+            .expect("edit");
+        assert!(matches!(
+            db.replace_goal_criteria_at_version(&goal.id, &[], "stale", goal.state_version),
+            Err(DbError::GoalEditConflict)
+        ));
+        assert_eq!(db.list_goal_revisions(&goal.id).expect("history").len(), 2);
+    }
+
+    #[test]
+    fn approval_serializes_concurrent_edits_and_releases_lock_on_failure() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join("approval.db");
+        let db = Database::open(&path).expect("db");
+        let editor = Database::open(&path).expect("editor");
+        editor
+            .conn
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("timeout");
+        let goal = Goal::new("p", "title", "old", "cargo test", "agy", "");
+        db.insert_goal(&goal).expect("insert");
+        let lock = db.begin_goal_approval().expect("approval");
+        let edit = || editor.update_goal_details(&goal.id, "title", "new", "cargo test");
+        assert!(
+            matches!(edit(),Err(DbError::Sqlite(rusqlite::Error::SqliteFailure(e,_))) if e.code==rusqlite::ErrorCode::DatabaseBusy)
+        );
+        drop(lock);
+        edit().expect("retry");
+        assert_eq!(
+            db.get_goal(&goal.id)
+                .expect("read")
+                .expect("present")
+                .objective,
+            "new"
         );
     }
 }

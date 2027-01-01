@@ -211,8 +211,17 @@ CREATE INDEX IF NOT EXISTS idx_memory_edges_to ON memory_edges(to_node_id);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_proj ON chat_messages(project_id, id);
 "#;
 
+#[derive(Debug, Clone)]
+pub struct ProjectRunRow {
+    pub run: RunRecord,
+    pub task_title: String,
+    pub failure_tag: Option<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum DbError {
+    #[error("Goal changed or is being run. Reopen it before editing.")]
+    GoalEditConflict,
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("io error: {0}")]
@@ -676,6 +685,46 @@ impl Database {
         let mut out = Vec::new();
         for row in rows {
             out.push(row??);
+        }
+        Ok(out)
+    }
+
+    pub fn list_recent_runs_for_project(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ProjectRunRow>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.task_id, r.agent, r.model, r.role, r.attempt, r.status, r.first_pass,
+                    r.exit_code, r.duration_ms, r.tokens_in, r.tokens_out, r.cost_usd,
+                    r.harness_version, r.log_excerpt, r.started_at, r.finished_at,
+                    t.title,
+                    (SELECT re.failure_tag FROM run_events re
+                     WHERE re.run_id = r.id AND re.failure_tag != ''
+                     ORDER BY re.id DESC LIMIT 1)
+             FROM runs r
+             INNER JOIN tasks t ON t.id = r.task_id
+             WHERE t.project_id = ?1
+             ORDER BY r.started_at DESC, r.rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![project_id, i64::try_from(limit).unwrap_or(40)],
+            |row| {
+                let run = row_to_run(row)?;
+                let task_title: String = row.get(17)?;
+                let failure_tag: Option<String> = row.get(18)?;
+                Ok((run, task_title, failure_tag))
+            },
+        )?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (run_res, task_title, failure_tag) = item?;
+            out.push(ProjectRunRow {
+                run: run_res?,
+                task_title,
+                failure_tag: failure_tag.filter(|s| !s.trim().is_empty()),
+            });
         }
         Ok(out)
     }

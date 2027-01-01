@@ -180,9 +180,30 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         InputMode::NewGoalTitle => draw_text_input_modal(
             frame,
             app,
-            " New Goal-Driven RSI — Step 1/2: Title ",
-            "Goal title (e.g. 'Fix auth middleware tests') · Enter next · Esc cancel",
+            " New Goal — Title ",
+            "Short label for this Goal · Enter next · Esc cancel",
             ACCENT_MAGENTA,
+        ),
+        InputMode::NewGoalObjective => draw_text_input_modal(
+            frame,
+            app,
+            " New Goal — Objective ",
+            "Describe the outcome this Goal should achieve · Enter next · Esc cancel",
+            ACCENT_MAGENTA,
+        ),
+        InputMode::NewGoalScope => draw_text_input_modal(
+            frame,
+            app,
+            " New Goal — Scope ",
+            "What work is included? Optional · Enter next · Esc back",
+            ACCENT_CYAN,
+        ),
+        InputMode::NewGoalOutOfScope => draw_text_input_modal(
+            frame,
+            app,
+            " New Goal — Out of Scope ",
+            "What work is excluded? Optional · Enter next · Esc back",
+            ACCENT_CYAN,
         ),
         InputMode::NewGoalVerifyCmd => {
             let mode_label = if app.new_goal_start_immediately {
@@ -192,8 +213,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             };
             let hint = if app.input_buffer.trim().is_empty() {
                 format!(
-                    "Verify: Not configured (type cmd or `manual`) · {mode_label} · Agent: {}",
-                    app.chat_agent
+                    "Not configured · manual or cmd · {}",
+                    if app.new_goal_start_immediately {
+                        "Start"
+                    } else {
+                        "Draft"
+                    }
                 )
             } else {
                 format!(
@@ -212,14 +237,35 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         InputMode::EditGoalTitle => draw_text_input_modal(
             frame,
             app,
-            " Edit Goal — Step 1/2: Title / Objective ",
-            "Update Goal title/objective (Ctrl+A select all) · Enter next · Esc cancel",
+            " Edit Goal — Title ",
+            "Short label for this Goal · Enter next · Esc cancel",
             ACCENT_MAGENTA,
+        ),
+        InputMode::EditGoalObjective => draw_text_input_modal(
+            frame,
+            app,
+            " Edit Goal — Objective ",
+            "Edit the intended outcome · Enter next · Esc cancel",
+            ACCENT_MAGENTA,
+        ),
+        InputMode::EditGoalScope => draw_text_input_modal(
+            frame,
+            app,
+            " Edit Goal — Scope ",
+            "Edit included work · Enter next · Esc back",
+            ACCENT_CYAN,
+        ),
+        InputMode::EditGoalOutOfScope => draw_text_input_modal(
+            frame,
+            app,
+            " Edit Goal — Out of Scope ",
+            "Edit excluded work · Enter next · Esc back",
+            ACCENT_CYAN,
         ),
         InputMode::EditGoalVerifyCmd => draw_text_input_modal(
             frame,
             app,
-            " Edit Goal — Step 2/2: Verify Command ",
+            " Edit Goal — Verify Command ",
             "Update deterministic verify command · Enter save · Esc back",
             ACCENT_CYAN,
         ),
@@ -269,8 +315,16 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         InputMode::GoalCriterionAdd => draw_text_input_modal(
             frame,
             app,
-            " Add Acceptance Criterion ",
-            "Describe what must be true for this Goal · Enter add · Esc cancel",
+            if app.goal_criterion_editing {
+                " Edit Acceptance Criterion "
+            } else {
+                " Add Acceptance Criterion "
+            },
+            if app.goal_criterion_editing {
+                "Edit what must be true · Enter save · Esc cancel"
+            } else {
+                "Describe what must be true · Enter add · Esc cancel"
+            },
             ACCENT_CYAN,
         ),
         InputMode::FilesGrep => draw_files_grep_modal(frame, app),
@@ -850,112 +904,319 @@ fn draw_projects_sidebar(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(sidebar, area);
 }
 
+fn format_human_duration_ms(ms: f64) -> String {
+    let total_ms = ms.max(0.0).round() as u64;
+    if total_ms < 1000 {
+        return format!("{total_ms}ms");
+    }
+    let total_secs = total_ms / 1000;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    if mins >= 60 {
+        let hrs = mins / 60;
+        let rem_mins = mins % 60;
+        format!("{hrs}h {rem_mins:02}m")
+    } else if mins > 0 {
+        format!("{mins}m {secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn mini_bar(ratio: f64, width: usize) -> String {
+    let clamped = ratio.clamp(0.0, 1.0);
+    let filled = (clamped * width as f64).round() as usize;
+    let filled = filled.min(width);
+    format!("{}{}", "▓".repeat(filled), "░".repeat(width - filled))
+}
+
+fn relative_age_label(dt: chrono::DateTime<chrono::Utc>) -> String {
+    let secs = chrono::Utc::now()
+        .signed_duration_since(dt)
+        .num_seconds()
+        .max(0);
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86400)
+    }
+}
+
 fn draw_metrics_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let split = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
+    let wide = area.width >= 96;
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(if wide { 11 } else { 12 }),
+            Constraint::Min(6),
+        ])
         .split(area);
 
-    let header = Row::new([
-        "Agent / Model",
-        "Role",
-        "Runs",
-        "1st-Pass",
-        "Avg Att",
-        "Avg ms",
-        "Avg $",
-    ])
-    .style(
-        Style::default()
-            .fg(ACCENT_AMBER)
-            .add_modifier(Modifier::BOLD),
-    )
-    .bottom_margin(1);
+    // 1. Top KPI Strip
+    let total_runs = app.metrics.total_runs;
+    let overall_first_pass = if total_runs == 0 {
+        0.0
+    } else {
+        let weighted: f64 = app
+            .metrics
+            .by_agent
+            .iter()
+            .map(|r| r.first_pass_rate * r.total_runs as f64)
+            .sum();
+        weighted / total_runs as f64
+    };
+    let pass_color = if total_runs == 0 {
+        TEXT_MUTED
+    } else if overall_first_pass >= 0.7 {
+        ACCENT_GREEN
+    } else if overall_first_pass >= 0.35 {
+        ACCENT_AMBER
+    } else {
+        ACCENT_RED
+    };
+    let retry_color = if app.metrics.avg_retries_per_task <= 1.5 {
+        ACCENT_GREEN
+    } else if app.metrics.avg_retries_per_task <= 3.0 {
+        ACCENT_AMBER
+    } else {
+        ACCENT_RED
+    };
+    let harness_tag = app
+        .active_harness
+        .as_ref()
+        .map(|h| h.version_tag.as_str())
+        .unwrap_or("v1");
+    let quota_summary = app.inline_provider_limits(&app.chat_agent, &app.chat_model);
+    let project_name = app
+        .active_project()
+        .map(|p| p.name.as_str())
+        .unwrap_or("default");
+
+    let kpi_line = Line::from(vec![
+        Span::styled("RUNS ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            format!("{total_runs}"),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("   │   ", Style::default().fg(BORDER_MUTED)),
+        Span::styled("1ST-PASS ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            format!(
+                "{:.0}% {} ",
+                overall_first_pass * 100.0,
+                mini_bar(overall_first_pass, 6)
+            ),
+            Style::default().fg(pass_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  │   ", Style::default().fg(BORDER_MUTED)),
+        Span::styled("AVG RETRIES ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            format!("{:.1}", app.metrics.avg_retries_per_task),
+            Style::default()
+                .fg(retry_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("   │   ", Style::default().fg(BORDER_MUTED)),
+        Span::styled(
+            format!("HARNESS {harness_tag}"),
+            Style::default().fg(ACCENT_CYAN),
+        ),
+        Span::styled("   │   ", Style::default().fg(BORDER_MUTED)),
+        Span::styled(quota_summary, Style::default().fg(TEXT_SECONDARY)),
+    ]);
+    let kpi_bar = Paragraph::new(kpi_line).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(BORDER_MUTED))
+            .padding(Padding::horizontal(1))
+            .title(format!(" Overview · {project_name} "))
+            .title_style(
+                Style::default()
+                    .fg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+    );
+    frame.render_widget(kpi_bar, outer[0]);
+
+    // 2. Middle Row: Agent Performance (left) + Failure Breakdown & Routing (right)
+    let (perf_area, right_area) = if wide {
+        let mid = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(outer[1]);
+        (mid[0], Some(mid[1]))
+    } else {
+        (outer[1], None)
+    };
+
+    let show_cost = app.metrics.by_agent.iter().any(|r| r.avg_cost_usd > 0.0005);
+    let recommended_agents: std::collections::HashSet<(&str, &str)> = app
+        .metrics
+        .routing_scoreboard
+        .iter()
+        .filter(|r| r.recommended)
+        .map(|r| (r.agent.as_str(), r.role.as_str()))
+        .collect();
+
+    let header_cells: Vec<&str> = if show_cost {
+        vec![
+            "Agent", "Role", "Runs", "1st-Pass", "Retries", "Avg Time", "Avg $",
+        ]
+    } else {
+        vec!["Agent", "Role", "Runs", "1st-Pass", "Retries", "Avg Time"]
+    };
+    let header = Row::new(header_cells)
+        .style(
+            Style::default()
+                .fg(ACCENT_AMBER)
+                .add_modifier(Modifier::BOLD),
+        )
+        .bottom_margin(0);
 
     let rows: Vec<Row<'_>> = app
         .metrics
         .by_agent
         .iter()
         .map(|row| {
+            let is_rec = recommended_agents.contains(&(row.agent.as_str(), row.role.as_str()));
+            let star = if is_rec { "★ " } else { "  " };
             let agent_model = if row.model.is_empty() {
-                row.agent.clone()
+                format!("{star}{}", row.agent)
             } else {
-                format!("{}:{}", row.agent, row.model)
+                format!("{star}{}:{}", row.agent, row.model)
             };
-            Row::new([
+            let pass_pct = format!(
+                "{:>3.0}% {}",
+                row.first_pass_rate * 100.0,
+                mini_bar(row.first_pass_rate, 5)
+            );
+            let time_str = format_human_duration_ms(row.avg_duration_ms);
+            let mut cells = vec![
                 Cell::from(agent_model),
                 Cell::from(row.role.as_str()),
                 Cell::from(row.total_runs.to_string()),
-                Cell::from(format!("{:.0}%", row.first_pass_rate * 100.0)),
+                Cell::from(pass_pct),
                 Cell::from(format!("{:.1}", row.avg_attempts)),
-                Cell::from(format!("{:.0}", row.avg_duration_ms)),
-                Cell::from(format!("${:.3}", row.avg_cost_usd)),
-            ])
-            .style(Style::default().fg(TEXT_PRIMARY))
+                Cell::from(time_str),
+            ];
+            if show_cost {
+                cells.push(Cell::from(format!("${:.3}", row.avg_cost_usd)));
+            }
+            Row::new(cells).style(if is_rec {
+                Style::default()
+                    .fg(ACCENT_GREEN)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT_PRIMARY)
+            })
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
+    let widths: Vec<Constraint> = if show_cost {
+        vec![
             Constraint::Percentage(22),
-            Constraint::Percentage(16),
-            Constraint::Percentage(10),
+            Constraint::Percentage(15),
+            Constraint::Percentage(8),
+            Constraint::Percentage(18),
+            Constraint::Percentage(11),
             Constraint::Percentage(14),
             Constraint::Percentage(12),
-            Constraint::Percentage(13),
-            Constraint::Percentage(13),
-        ],
-    )
-    .header(header)
-    .block(theme::panel_block(
-        format!(
-            " Agent / Role Performance · {} runs · {:.2} avg retries/task ",
-            app.metrics.total_runs, app.metrics.avg_retries_per_task
-        ),
-        true,
-    ));
-    frame.render_widget(table, split[0]);
-
-    let right_split = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
-        .split(split[1]);
-
-    let tag_items: Vec<ListItem<'_>> = if app.metrics.top_failures.is_empty() {
-        vec![ListItem::new(Span::styled(
-            "No failure events recorded yet.",
-            Style::default().fg(TEXT_MUTED),
-        ))]
+        ]
     } else {
-        app.metrics
-            .top_failures
-            .iter()
-            .map(|f| {
-                ListItem::new(Line::from(vec![
+        vec![
+            Constraint::Percentage(24),
+            Constraint::Percentage(17),
+            Constraint::Percentage(9),
+            Constraint::Percentage(21),
+            Constraint::Percentage(12),
+            Constraint::Percentage(17),
+        ]
+    };
+
+    let mut perf_block = theme::panel_block(" Agent / Role Performance ", false);
+    if app.metrics.avg_retries_per_task >= 3.0 && total_runs > 0 {
+        perf_block = perf_block.title_bottom(Line::from(Span::styled(
+            " Tip: High retry rate — press [R] Retro to propose harness fixes ",
+            Style::default().fg(ACCENT_AMBER),
+        )));
+    }
+    let table = Table::new(rows, widths).header(header).block(perf_block);
+    frame.render_widget(table, perf_area);
+
+    if let Some(r_area) = right_area {
+        let mut right_lines: Vec<Line<'static>> = Vec::new();
+        right_lines.push(Line::from(Span::styled(
+            "Top Failure Tags",
+            Style::default()
+                .fg(ACCENT_AMBER)
+                .add_modifier(Modifier::BOLD),
+        )));
+        let total_fail_tags: u64 = app.metrics.top_failures.iter().map(|f| f.count).sum();
+        if app.metrics.top_failures.is_empty() {
+            right_lines.push(Line::from(Span::styled(
+                "  No failure tags recorded yet.",
+                Style::default().fg(TEXT_MUTED),
+            )));
+        } else {
+            for f in app.metrics.top_failures.iter().take(3) {
+                let ratio = if total_fail_tags == 0 {
+                    0.0
+                } else {
+                    f.count as f64 / total_fail_tags as f64
+                };
+                right_lines.push(Line::from(vec![
                     Span::styled(
-                        format!("{:<20}", f.failure_tag.as_str()),
+                        format!("  {:<16} ", f.failure_tag.as_str()),
                         Style::default().fg(ACCENT_RED),
                     ),
-                    Span::styled(format!(" {}x", f.count), Style::default().fg(TEXT_PRIMARY)),
-                ]))
-            })
-            .collect()
-    };
-    let tags_list = List::new(tag_items).block(theme::panel_block(" Top Failure Tags ", false));
-    frame.render_widget(tags_list, right_split[0]);
-
-    let routing_items: Vec<ListItem<'_>> = if app.metrics.routing_scoreboard.is_empty() {
-        vec![ListItem::new(Span::styled(
-            "No agent runs yet.",
-            Style::default().fg(TEXT_MUTED),
-        ))]
-    } else {
-        app.metrics
-            .routing_scoreboard
-            .iter()
-            .map(|r| {
+                    Span::styled(
+                        format!("{} ", mini_bar(ratio, 8)),
+                        Style::default().fg(ACCENT_RED),
+                    ),
+                    Span::styled(
+                        format!("{}x ({:.0}%)", f.count, ratio * 100.0),
+                        Style::default().fg(TEXT_PRIMARY),
+                    ),
+                ]));
+            }
+        }
+        right_lines.push(Line::from(""));
+        right_lines.push(Line::from(Span::styled(
+            "Agent Routing Scoreboard",
+            Style::default()
+                .fg(ACCENT_AMBER)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if app.metrics.routing_scoreboard.is_empty() {
+            right_lines.push(Line::from(Span::styled(
+                "  Run tasks to compute agent recommendations.",
+                Style::default().fg(TEXT_MUTED),
+            )));
+        } else {
+            for r in app.metrics.routing_scoreboard.iter().take(3) {
                 let badge = if r.recommended { "★ " } else { "  " };
+                let stat_hint = app
+                    .metrics
+                    .by_agent
+                    .iter()
+                    .find(|a| a.agent == r.agent && a.role == r.role)
+                    .map(|a| {
+                        format!(
+                            "{:.0}% pass · {:.1} retries · {}",
+                            a.first_pass_rate * 100.0,
+                            a.avg_attempts,
+                            format_human_duration_ms(a.avg_duration_ms)
+                        )
+                    })
+                    .unwrap_or_default();
                 let style = if r.recommended {
                     Style::default()
                         .fg(ACCENT_GREEN)
@@ -963,16 +1224,154 @@ fn draw_metrics_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 } else {
                     Style::default().fg(TEXT_SECONDARY)
                 };
-                ListItem::new(Line::from(Span::styled(
-                    format!("{badge}{}: {} (score {:.0})", r.role, r.agent, r.score),
-                    style,
-                )))
+                right_lines.push(Line::from(vec![
+                    Span::styled(format!("  {badge}{}: {}  ", r.role, r.agent), style),
+                    Span::styled(stat_hint, Style::default().fg(TEXT_MUTED)),
+                ]));
+            }
+        }
+        let right_panel = Paragraph::new(right_lines)
+            .wrap(Wrap { trim: false })
+            .block(theme::panel_block(" Failures & Routing ", false));
+        frame.render_widget(right_panel, r_area);
+    }
+
+    // 3. Bottom Row: Interactive Recent Runs list
+    let runs = app.filtered_metrics_runs();
+    let filter_badge = if app.metrics_failed_only {
+        "Failed only"
+    } else {
+        "All"
+    };
+    let runs_block = theme::panel_block(
+        format!(
+            " Recent Runs ({}) · Filter: {filter_badge} (f) · Enter open Task ",
+            runs.len()
+        ),
+        true,
+    );
+    let inner_h = usize::from(runs_block.inner(outer[2]).height).max(1);
+    let scroll = app.metrics_selected_run.saturating_sub(inner_h / 2);
+    let run_lines: Vec<Line<'static>> = if runs.is_empty() {
+        vec![Line::from(Span::styled(
+            if app.metrics_failed_only {
+                "No failed runs in this project (press f to show All)."
+            } else {
+                "No task runs recorded yet for this project."
+            },
+            Style::default().fg(TEXT_MUTED),
+        ))]
+    } else {
+        runs.get(scroll..)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .take(inner_h)
+            .map(|(offset, row)| {
+                let idx = scroll + offset;
+                let sel = idx == app.metrics_selected_run;
+                let bg = if sel {
+                    SURFACE_CARD_ACTIVE
+                } else {
+                    Color::Reset
+                };
+                let (icon, icon_color) = match row.run.status {
+                    aiboard_core::RunStatus::Running => ("●", BORDER_LIVE),
+                    aiboard_core::RunStatus::Passed => ("✓", ACCENT_GREEN),
+                    aiboard_core::RunStatus::Failed => ("✖", ACCENT_RED),
+                    aiboard_core::RunStatus::Timeout => ("⏱", ACCENT_AMBER),
+                    aiboard_core::RunStatus::Cancelled => ("⊘", TEXT_MUTED),
+                    aiboard_core::RunStatus::Unavailable => ("!", ACCENT_RED),
+                };
+                let title: String = row.task_title.chars().take(38).collect();
+                let dur = format_human_duration_ms(row.run.duration_ms as f64);
+                let tag = row.failure_tag.as_deref().unwrap_or("—");
+                let age = relative_age_label(row.run.started_at);
+                Line::from(vec![
+                    Span::styled(
+                        if sel { "▸ " } else { "  " },
+                        Style::default().fg(ACCENT_CYAN).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{icon} "),
+                        Style::default()
+                            .fg(icon_color)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{title:<38} "),
+                        Style::default()
+                            .fg(if sel { ACCENT_CYAN } else { TEXT_PRIMARY })
+                            .bg(bg)
+                            .add_modifier(if sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(
+                        format!("{:<8} ", row.run.agent),
+                        Style::default().fg(ACCENT_PRIMARY).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{dur:>7}  "),
+                        Style::default().fg(TEXT_PRIMARY).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("#{:<2} ", row.run.attempt),
+                        Style::default().fg(TEXT_MUTED).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{tag:<14} "),
+                        Style::default()
+                            .fg(if tag == "—" { TEXT_MUTED } else { ACCENT_RED })
+                            .bg(bg),
+                    ),
+                    Span::styled(age, Style::default().fg(TEXT_MUTED).bg(bg)),
+                ])
             })
             .collect()
     };
-    let routing_list =
-        List::new(routing_items).block(theme::panel_block(" Agent Routing Scoreboard ", false));
-    frame.render_widget(routing_list, right_split[1]);
+    frame.render_widget(Paragraph::new(run_lines).block(runs_block), outer[2]);
+}
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let keep = max_chars.saturating_sub(1);
+        let cut: String = prefix.chars().take(keep).collect();
+        format!("{cut}…")
+    } else {
+        prefix
+    }
+}
+
+fn proposal_status_badge(status: ProposalStatus) -> (&'static str, &'static str, Color) {
+    match status {
+        ProposalStatus::Pending => ("○", "Pending", ACCENT_AMBER),
+        ProposalStatus::Approved => ("✓", "Approved", ACCENT_GREEN),
+        ProposalStatus::Promoted => ("✓", "Promoted", ACCENT_GREEN),
+        ProposalStatus::Rejected => ("✖", "Rejected", ACCENT_RED),
+        ProposalStatus::RolledBack => ("↺", "Rolled Back", ACCENT_CYAN),
+    }
+}
+
+fn diff_change_counts(unified_diff: &str) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in unified_diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    (added, removed)
 }
 
 fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -981,7 +1380,7 @@ fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .constraints([Constraint::Length(3), Constraint::Min(8)])
         .split(area);
 
-    // Top RSI Control & Guardrail Summary Bar
+    // 1. Top RSI Health & Status Strip
     let pending_cnt = app
         .proposals
         .iter()
@@ -1013,7 +1412,9 @@ fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .map(|h| h.version_tag.as_str())
         .unwrap_or("none");
     let quarantined = app.active_harness.as_ref().is_some_and(|h| h.quarantined);
-    let summary_line = Line::from(vec![
+    let golden_len = app.golden_tasks.len();
+
+    let mut summary_spans = vec![
         Span::styled(
             " RSI LOOP ",
             Style::default()
@@ -1022,7 +1423,7 @@ fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
-        Span::styled("Harness: ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("Harness ", Style::default().fg(TEXT_MUTED)),
         Span::styled(
             harness_tag,
             Style::default()
@@ -1043,34 +1444,58 @@ fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         },
         Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)),
         Span::styled(
-            format!("Pending: {pending_cnt}"),
-            Style::default().fg(ACCENT_AMBER),
+            format!("○ {pending_cnt} Pending"),
+            Style::default()
+                .fg(if pending_cnt > 0 {
+                    ACCENT_AMBER
+                } else {
+                    TEXT_MUTED
+                })
+                .add_modifier(if pending_cnt > 0 {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
         ),
-        Span::styled(" / ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("  ", Style::default().fg(TEXT_MUTED)),
         Span::styled(
-            format!("Promoted: {promoted_cnt}"),
+            format!("✓ {promoted_cnt} Promoted"),
             Style::default().fg(ACCENT_GREEN),
         ),
-        Span::styled(" / ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("  ", Style::default().fg(TEXT_MUTED)),
         Span::styled(
-            format!("Rejected: {rejected_cnt}"),
-            Style::default().fg(ACCENT_RED),
+            format!("✖ {rejected_cnt} Rejected"),
+            Style::default().fg(if rejected_cnt > 0 {
+                ACCENT_RED
+            } else {
+                TEXT_MUTED
+            }),
         ),
-        Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            format!("Golden: {}", app.golden_tasks.len()),
-            Style::default().fg(ACCENT_CYAN),
-        ),
-        Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            format!(" Filter: {} (f) ", app.proposal_filter.label()),
-            Style::default()
-                .fg(SURFACE_MODAL)
-                .bg(ACCENT_PRIMARY)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    let summary_bar = Paragraph::new(summary_line).block(
+    ];
+    if area.width >= 96 {
+        summary_spans.push(Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)));
+        if golden_len == 0 {
+            summary_spans.push(Span::styled(
+                "Golden: 0 (g: add)",
+                Style::default().fg(ACCENT_AMBER),
+            ));
+        } else {
+            summary_spans.push(Span::styled(
+                format!("Golden: {golden_len}"),
+                Style::default().fg(ACCENT_CYAN),
+            ));
+        }
+    }
+    summary_spans.push(Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)));
+    summary_spans.push(Span::styled(
+        format!(" Filter: {} (f) ", app.proposal_filter.label()),
+        Style::default()
+            .fg(SURFACE_MODAL)
+            .bg(ACCENT_PRIMARY)
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    let summary_bar = Paragraph::new(Line::from(summary_spans)).block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -1083,12 +1508,41 @@ fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
     frame.render_widget(summary_bar, vertical[0]);
 
-    let split = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
-        .split(vertical[1]);
+    // 2. Responsive main body
+    let wide = area.width >= 96;
+    let (list_area, history_area, right_area) = if wide {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+            .split(vertical[1]);
+        let history_h = if vertical[1].height >= 20 { 10 } else { 7 };
+        let left_rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(8), Constraint::Length(history_h)])
+            .split(cols[0]);
+        (left_rows[0], Some(left_rows[1]), cols[1])
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(vertical[1]);
+        (rows[0], None, rows[1])
+    };
 
+    // 2a. Left-top: Proposals List (scrollable window around selected_proposal)
     let filtered = app.filtered_proposals();
+    let list_inner_w = list_area.width.saturating_sub(4) as usize;
+    let visible_slots = ((list_area.height.saturating_sub(2)) / 2).max(1) as usize;
+    let selected_idx = app.selected_proposal.min(filtered.len().saturating_sub(1));
+    let win_start = if filtered.len() <= visible_slots {
+        0
+    } else {
+        selected_idx
+            .saturating_sub(visible_slots / 2)
+            .min(filtered.len().saturating_sub(visible_slots))
+    };
+    let win_end = (win_start + visible_slots).min(filtered.len());
+
     let items: Vec<ListItem<'_>> = if filtered.is_empty() {
         vec![
             ListItem::new(Span::styled(
@@ -1142,26 +1596,26 @@ fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ]
     } else {
         filtered
+            .get(win_start..win_end)
+            .unwrap_or_default()
             .iter()
             .enumerate()
-            .map(|(idx, prop)| {
-                let is_sel = idx == app.selected_proposal;
+            .map(|(offset, prop)| {
+                let idx = win_start + offset;
+                let is_sel = idx == selected_idx;
                 let bg = if is_sel {
                     SURFACE_CARD_ACTIVE
                 } else {
                     Color::Reset
                 };
-                let status_color = match prop.status {
-                    ProposalStatus::Pending => ACCENT_AMBER,
-                    ProposalStatus::Approved | ProposalStatus::Promoted => ACCENT_GREEN,
-                    ProposalStatus::Rejected => ACCENT_RED,
-                    ProposalStatus::RolledBack => ACCENT_CYAN,
+                let (icon, status_label, status_color) = proposal_status_badge(prop.status);
+                let (eval_label, eval_color) = match prop.eval_status {
+                    EvalStatus::Passed => ("✓ passed", ACCENT_GREEN),
+                    EvalStatus::Regressed => ("✖ regressed", ACCENT_RED),
+                    EvalStatus::NotRun => ("· not run", TEXT_MUTED),
                 };
-                let eval_color = match prop.eval_status {
-                    EvalStatus::Passed => ACCENT_GREEN,
-                    EvalStatus::Regressed => ACCENT_RED,
-                    EvalStatus::NotRun => TEXT_MUTED,
-                };
+                let title_budget = list_inner_w.saturating_sub(status_label.len() + 8).max(12);
+                let title_short = truncate_with_ellipsis(&prop.title, title_budget);
                 ListItem::new(vec![
                     Line::from(vec![
                         Span::styled(
@@ -1169,11 +1623,14 @@ fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
                             Style::default().fg(ACCENT_PRIMARY).bg(bg),
                         ),
                         Span::styled(
-                            format!("[{}] ", prop.status.as_str()),
-                            Style::default().fg(status_color).bg(bg),
+                            format!("{icon} "),
+                            Style::default()
+                                .fg(status_color)
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            prop.title.clone(),
+                            title_short,
                             Style::default()
                                 .fg(TEXT_PRIMARY)
                                 .bg(bg)
@@ -1183,19 +1640,25 @@ fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
                                     Modifier::empty()
                                 }),
                         ),
+                        Span::styled(
+                            format!("  {status_label}"),
+                            Style::default().fg(status_color).bg(bg),
+                        ),
                     ]),
                     Line::from(vec![
-                        Span::styled("  ", Style::default().bg(bg)),
+                        Span::styled("    ", Style::default().bg(bg)),
                         Span::styled(
-                            format!("{} ", prop.category.as_str()),
+                            prop.category.as_str(),
                             Style::default().fg(ACCENT_MAGENTA).bg(bg),
                         ),
+                        Span::styled(" · ", Style::default().fg(TEXT_MUTED).bg(bg)),
+                        Span::styled(eval_label, Style::default().fg(eval_color).bg(bg)),
                         Span::styled(
-                            format!("· eval:{} ", prop.eval_status.as_str()),
-                            Style::default().fg(eval_color).bg(bg),
-                        ),
-                        Span::styled(
-                            format!("· {}x {}", prop.recurrence_count, prop.failure_tag.as_str()),
+                            format!(
+                                " · {}x {}",
+                                prop.recurrence_count,
+                                prop.failure_tag.as_str()
+                            ),
                             Style::default().fg(TEXT_MUTED).bg(bg),
                         ),
                     ]),
@@ -1210,71 +1673,179 @@ fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
         app.proposals.len()
     );
     let list = List::new(items).block(theme::panel_block(list_title, true));
-    frame.render_widget(list, split[0]);
+    frame.render_widget(list, list_area);
 
-    let (right_title, diff_lines): (String, Vec<Line<'_>>) =
-        if let Some(prop) = app.selected_proposal() {
-            let mut lines = vec![
-                Line::from(vec![
+    // 2b. Left-bottom: Harness History & Golden Benchmarks (fills empty bottom-left)
+    if let Some(h_area) = history_area {
+        let h_inner_w = h_area.width.saturating_sub(4) as usize;
+        let mut h_lines: Vec<Line<'_>> = Vec::new();
+        let max_versions = if h_area.height >= 10 { 3 } else { 2 };
+        if app.harness_versions.is_empty() {
+            h_lines.push(Line::from(Span::styled(
+                "No harness versions recorded yet.",
+                Style::default().fg(TEXT_MUTED),
+            )));
+        } else {
+            for ver in app.harness_versions.iter().take(max_versions) {
+                let marker = if ver.active { "▸ " } else { "  " };
+                let short_sha: String = ver.commit_hash.chars().take(7).collect();
+                let q_tag = if ver.quarantined { " [Q]" } else { "" };
+                let sum_budget = h_inner_w.saturating_sub(18).max(10);
+                let summary_short = truncate_with_ellipsis(&ver.summary, sum_budget);
+                h_lines.push(Line::from(vec![
                     Span::styled(
-                        format!(" {} ", prop.category.as_str().to_uppercase()),
+                        format!("{marker}{:<4}", ver.version_tag),
                         Style::default()
-                            .fg(SURFACE_MODAL)
-                            .bg(ACCENT_MAGENTA)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(" "),
-                    Span::styled(
-                        format!(" {} ", prop.status.as_str().to_uppercase()),
-                        Style::default()
-                            .fg(SURFACE_MODAL)
-                            .bg(match prop.status {
-                                ProposalStatus::Pending => ACCENT_AMBER,
-                                ProposalStatus::Approved | ProposalStatus::Promoted => ACCENT_GREEN,
-                                ProposalStatus::Rejected => ACCENT_RED,
-                                ProposalStatus::RolledBack => ACCENT_CYAN,
+                            .fg(if ver.quarantined {
+                                ACCENT_RED
+                            } else if ver.active {
+                                ACCENT_GREEN
+                            } else {
+                                TEXT_SECONDARY
                             })
-                            .add_modifier(Modifier::BOLD),
+                            .add_modifier(if ver.active {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
                     ),
-                    Span::raw("  "),
-                    Span::styled(prop.target_path.as_str(), Style::default().fg(ACCENT_CYAN)),
-                ]),
-                Line::from(""),
-                Line::from(vec![
+                    Span::styled(format!(" {short_sha} "), Style::default().fg(TEXT_MUTED)),
                     Span::styled(
-                        "Rationale: ",
-                        Style::default()
-                            .fg(TEXT_SECONDARY)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(prop.rationale.as_str(), Style::default().fg(TEXT_PRIMARY)),
-                ]),
-                Line::from(vec![
-                    Span::styled(
-                        "Evidence IDs: ",
-                        Style::default()
-                            .fg(TEXT_SECONDARY)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        if prop.evidence_event_ids.is_empty() {
-                            "manual proposal".to_string()
+                        format!("{summary_short}{q_tag}"),
+                        Style::default().fg(if ver.quarantined {
+                            ACCENT_RED
+                        } else if ver.active {
+                            TEXT_PRIMARY
                         } else {
-                            format!("{:?}", prop.evidence_event_ids)
-                        },
-                        Style::default().fg(TEXT_MUTED),
+                            TEXT_SECONDARY
+                        }),
                     ),
-                ]),
-            ];
-            if let Some(eval) = app.latest_evals.get(&prop.id) {
-                let verdict_style = if eval.verdict == EvalStatus::Passed {
+                ]));
+            }
+        }
+        h_lines.push(Line::from(Span::styled(
+            "─".repeat(h_inner_w.min(48)),
+            Style::default().fg(BORDER_MUTED),
+        )));
+        h_lines.push(Line::from(vec![
+            Span::styled(
+                format!("Golden Benchmarks ({golden_len})"),
+                Style::default()
+                    .fg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  [g] add", Style::default().fg(TEXT_MUTED)),
+        ]));
+        if app.golden_tasks.is_empty() {
+            h_lines.push(Line::from(Span::styled(
+                "Add a Golden Benchmark to unlock Shadow A/B Eval.",
+                Style::default().fg(TEXT_MUTED),
+            )));
+        } else {
+            for golden in app.golden_tasks.iter().take(2) {
+                let g_budget = h_inner_w.saturating_sub(4).max(10);
+                h_lines.push(Line::from(Span::styled(
+                    format!("• {}", truncate_with_ellipsis(&golden.title, g_budget)),
+                    Style::default().fg(TEXT_PRIMARY),
+                )));
+            }
+        }
+        let history_panel = Paragraph::new(h_lines).block(theme::panel_block(
+            format!(
+                " Harness Version History ({}) & Golden ",
+                app.harness_versions.len()
+            ),
+            false,
+        ));
+        frame.render_widget(history_panel, h_area);
+    }
+
+    // 2c. Right Pane: Diff & Evidence + Contextual Action Bar
+    let show_action_bar = right_area.height >= 12;
+    let (diff_area, action_area) = if show_action_bar {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(8), Constraint::Length(3)])
+            .split(right_area);
+        (rows[0], Some(rows[1]))
+    } else {
+        (right_area, None)
+    };
+
+    let diff_inner_w = diff_area.width.saturating_sub(4) as usize;
+    let (right_title, diff_lines): (String, Vec<Line<'_>>) = if let Some(prop) =
+        app.selected_proposal()
+    {
+        let (added_cnt, removed_cnt) = diff_change_counts(&prop.unified_diff);
+        let (_, _, status_bg) = proposal_status_badge(prop.status);
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} ", prop.category.as_str().to_uppercase()),
                     Style::default()
-                        .fg(ACCENT_GREEN)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(ACCENT_RED).add_modifier(Modifier::BOLD)
-                };
-                lines.push(Line::from(vec![
+                        .fg(SURFACE_MODAL)
+                        .bg(ACCENT_MAGENTA)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    format!(" {} ", prop.status.as_str().to_uppercase()),
+                    Style::default()
+                        .fg(SURFACE_MODAL)
+                        .bg(status_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    prop.target_path.as_str(),
+                    Style::default()
+                        .fg(ACCENT_CYAN)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(format!("+{added_cnt}"), Style::default().fg(ACCENT_GREEN)),
+                Span::styled(" ", Style::default().fg(TEXT_MUTED)),
+                Span::styled(format!("-{removed_cnt}"), Style::default().fg(ACCENT_RED)),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled(
+                    "Rationale: ",
+                    Style::default()
+                        .fg(TEXT_SECONDARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(prop.rationale.as_str(), Style::default().fg(TEXT_PRIMARY)),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    "Evidence:  ",
+                    Style::default()
+                        .fg(TEXT_SECONDARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    if prop.evidence_event_ids.is_empty() {
+                        "Manual proposal (no failure trace)".to_string()
+                    } else {
+                        format!(
+                            "{} failure traces · IDs {:?}",
+                            prop.evidence_event_ids.len(),
+                            prop.evidence_event_ids
+                        )
+                    },
+                    Style::default().fg(TEXT_MUTED),
+                ),
+            ]),
+        ];
+        if let Some(eval) = app.latest_evals.get(&prop.id) {
+            let verdict_color = if eval.verdict == EvalStatus::Passed {
+                ACCENT_GREEN
+            } else {
+                ACCENT_RED
+            };
+            let bar_b = mini_bar(eval.pass_rate_b, 8);
+            lines.push(Line::from(vec![
                     Span::styled(
                         "Shadow A/B Eval: ",
                         Style::default()
@@ -1283,7 +1854,7 @@ fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     ),
                     Span::styled(
                         format!(
-                            "{} · {} golden · Pass A {:.0}% → B {:.0}% · Retries A {:.1} → B {:.1}",
+                            "{} · {} golden · Pass A {:.0}% → B {:.0}% {bar_b} · Retries A {:.1} → B {:.1}",
                             eval.verdict.as_str(),
                             eval.golden_count,
                             eval.pass_rate_a * 100.0,
@@ -1291,143 +1862,209 @@ fn draw_proposals_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
                             eval.avg_retries_a,
                             eval.avg_retries_b
                         ),
-                        verdict_style,
+                        Style::default()
+                            .fg(verdict_color)
+                            .add_modifier(Modifier::BOLD),
                     ),
                 ]));
-            }
-            lines.push(Line::from(""));
-            for diff_line in prop.unified_diff.lines() {
-                let style = if diff_line.starts_with('+') && !diff_line.starts_with("+++") {
-                    Style::default().fg(ACCENT_GREEN)
-                } else if diff_line.starts_with('-') && !diff_line.starts_with("---") {
-                    Style::default().fg(ACCENT_RED)
-                } else if diff_line.starts_with("@@") {
-                    Style::default().fg(ACCENT_CYAN)
-                } else {
-                    Style::default().fg(TEXT_SECONDARY)
-                };
-                lines.push(Line::from(Span::styled(diff_line.to_string(), style)));
-            }
-            (
-                " Proposal Diff & Trace Evidence (J/K scroll) ".to_string(),
-                lines,
-            )
-        } else {
-            let mut lines = vec![
-                Line::from(Span::styled(
-                    "Closed-Loop RSI Pipeline",
+        } else if prop.status == ProposalStatus::Pending {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "Shadow A/B Eval: ",
                     Style::default()
-                        .fg(ACCENT_CYAN)
+                        .fg(TEXT_SECONDARY)
                         .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    "Trace → Diagnose → Propose → Shadow Eval → Human Approve → Promote / Rollback",
-                    Style::default().fg(TEXT_PRIMARY),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Guardrails Active:",
-                    Style::default()
-                        .fg(ACCENT_AMBER)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    "  • Immutable Eval & Gate (tests / CONSTRAINTS.md cannot be modified)",
-                    Style::default().fg(TEXT_SECONDARY),
-                )),
-                Line::from(Span::styled(
-                    "  • Human Approval Mandatory before promoting to .aiboard/harness/",
-                    Style::default().fg(TEXT_SECONDARY),
-                )),
-                Line::from(Span::styled(
-                    "  • Instant Rollback (`u`) & Auto-Quarantine on gate regression",
-                    Style::default().fg(TEXT_SECONDARY),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    format!("Harness Version History ({})", app.harness_versions.len()),
-                    Style::default()
-                        .fg(ACCENT_GREEN)
-                        .add_modifier(Modifier::BOLD),
-                )),
-            ];
-            if app.harness_versions.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "  (No harness versions recorded yet)",
-                    Style::default().fg(TEXT_MUTED),
-                )));
-            } else {
-                for ver in app.harness_versions.iter().take(6) {
-                    let marker = if ver.active { "▸ " } else { "  " };
-                    let short_sha: String = ver.commit_hash.chars().take(7).collect();
-                    let q_tag = if ver.quarantined {
-                        " [QUARANTINED]"
+                ),
+                Span::styled(
+                    if golden_len == 0 {
+                        "Not run · press [g] to add a Golden Benchmark, then [e] to eval"
                     } else {
-                        ""
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("{marker}{}", ver.version_tag),
-                            Style::default()
-                                .fg(if ver.active {
-                                    ACCENT_GREEN
-                                } else {
-                                    TEXT_SECONDARY
-                                })
-                                .add_modifier(if ver.active {
-                                    Modifier::BOLD
-                                } else {
-                                    Modifier::empty()
-                                }),
-                        ),
-                        Span::styled(
-                            format!("  {short_sha}  {}{q_tag}", ver.summary),
-                            Style::default().fg(if ver.quarantined {
-                                ACCENT_RED
-                            } else {
-                                TEXT_MUTED
-                            }),
-                        ),
-                    ]));
-                }
-            }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                format!("Golden Replay Benchmarks ({})", app.golden_tasks.len()),
+                        "Not run yet · press [e] to run Shadow A/B Replay Eval"
+                    },
+                    Style::default().fg(TEXT_MUTED),
+                ),
+            ]));
+        }
+        lines.push(Line::from(Span::styled(
+            "─".repeat(diff_inner_w.min(72)),
+            Style::default().fg(BORDER_MUTED),
+        )));
+        for diff_line in prop.unified_diff.lines() {
+            let (prefix_style, line_style) =
+                if diff_line.starts_with('+') && !diff_line.starts_with("+++") {
+                    (
+                        Style::default()
+                            .fg(ACCENT_GREEN)
+                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(ACCENT_GREEN),
+                    )
+                } else if diff_line.starts_with('-') && !diff_line.starts_with("---") {
+                    (
+                        Style::default().fg(ACCENT_RED).add_modifier(Modifier::BOLD),
+                        Style::default().fg(ACCENT_RED),
+                    )
+                } else if diff_line.starts_with("@@") {
+                    (
+                        Style::default()
+                            .fg(ACCENT_CYAN)
+                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(ACCENT_CYAN),
+                    )
+                } else if diff_line.starts_with("---") || diff_line.starts_with("+++") {
+                    (
+                        Style::default().fg(TEXT_MUTED),
+                        Style::default().fg(TEXT_MUTED),
+                    )
+                } else {
+                    (
+                        Style::default().fg(TEXT_MUTED),
+                        Style::default().fg(TEXT_SECONDARY),
+                    )
+                };
+            lines.push(Line::from(vec![
+                Span::styled("│ ", prefix_style),
+                Span::styled(diff_line.to_string(), line_style),
+            ]));
+        }
+        (
+            " Proposal Diff & Trace Evidence (J/K scroll) ".to_string(),
+            lines,
+        )
+    } else {
+        let lines = vec![
+            Line::from(Span::styled(
+                "Closed-Loop RSI Pipeline",
                 Style::default()
                     .fg(ACCENT_CYAN)
                     .add_modifier(Modifier::BOLD),
-            )));
-            if app.golden_tasks.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "  Press `g` to register a Golden Benchmark for Shadow A/B Replay Eval.",
-                    Style::default().fg(TEXT_MUTED),
-                )));
-            } else {
-                for golden in app.golden_tasks.iter().take(5) {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("  • {}", golden.title),
-                            Style::default().fg(TEXT_PRIMARY),
-                        ),
-                        Span::styled(
-                            format!("  ({})", golden.verify_cmd),
-                            Style::default().fg(TEXT_MUTED),
-                        ),
-                    ]));
-                }
-            }
-            (
-                " RSI Control Overview & Harness History ".to_string(),
-                lines,
-            )
-        };
+            )),
+            Line::from(Span::styled(
+                "Trace → Diagnose → Propose → Shadow Eval → Human Approve → Promote / Rollback",
+                Style::default().fg(TEXT_PRIMARY),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Guardrails Active:",
+                Style::default()
+                    .fg(ACCENT_AMBER)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "  • Immutable Eval & Gate (tests / CONSTRAINTS.md cannot be modified)",
+                Style::default().fg(TEXT_SECONDARY),
+            )),
+            Line::from(Span::styled(
+                "  • Human Approval Mandatory before promoting to .aiboard/harness/",
+                Style::default().fg(TEXT_SECONDARY),
+            )),
+            Line::from(Span::styled(
+                "  • Instant Rollback (`u`) & Auto-Quarantine on gate regression",
+                Style::default().fg(TEXT_SECONDARY),
+            )),
+        ];
+        (" RSI Control Overview & Guardrails ".to_string(), lines)
+    };
 
     let diff_panel = Paragraph::new(diff_lines)
         .wrap(Wrap { trim: false })
         .scroll((app.proposal_diff_scroll, 0))
         .block(theme::panel_block(right_title, false));
-    frame.render_widget(diff_panel, split[1]);
+    frame.render_widget(diff_panel, diff_area);
+
+    // 2d. Contextual Action Bar at bottom-right
+    if let Some(a_area) = action_area {
+        let action_line = match app.selected_proposal().map(|p| p.status) {
+            Some(ProposalStatus::Pending) => Line::from(vec![
+                Span::styled(
+                    " [e] ",
+                    Style::default()
+                        .fg(SURFACE_MODAL)
+                        .bg(ACCENT_CYAN)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Eval A/B  ", Style::default().fg(TEXT_PRIMARY)),
+                Span::styled(
+                    " [a] ",
+                    Style::default()
+                        .fg(SURFACE_MODAL)
+                        .bg(ACCENT_GREEN)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Approve  ", Style::default().fg(TEXT_PRIMARY)),
+                Span::styled(
+                    " [d] ",
+                    Style::default()
+                        .fg(SURFACE_MODAL)
+                        .bg(ACCENT_RED)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Reject  ", Style::default().fg(TEXT_PRIMARY)),
+                Span::styled(" [n] New · [R] Retro", Style::default().fg(TEXT_MUTED)),
+            ]),
+            Some(ProposalStatus::Approved | ProposalStatus::Promoted) => Line::from(vec![
+                Span::styled(
+                    " [u] ",
+                    Style::default()
+                        .fg(SURFACE_MODAL)
+                        .bg(ACCENT_AMBER)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Rollback Harness  ", Style::default().fg(TEXT_PRIMARY)),
+                Span::styled(
+                    " [n] ",
+                    Style::default()
+                        .fg(SURFACE_MODAL)
+                        .bg(ACCENT_MAGENTA)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" New  ", Style::default().fg(TEXT_PRIMARY)),
+                Span::styled(
+                    " [R] ",
+                    Style::default()
+                        .fg(SURFACE_MODAL)
+                        .bg(ACCENT_CYAN)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Retro  ", Style::default().fg(TEXT_PRIMARY)),
+                Span::styled(" [g] Golden", Style::default().fg(TEXT_MUTED)),
+            ]),
+            _ => Line::from(vec![
+                Span::styled(
+                    " [n] ",
+                    Style::default()
+                        .fg(SURFACE_MODAL)
+                        .bg(ACCENT_MAGENTA)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" New Proposal  ", Style::default().fg(TEXT_PRIMARY)),
+                Span::styled(
+                    " [R] ",
+                    Style::default()
+                        .fg(SURFACE_MODAL)
+                        .bg(ACCENT_CYAN)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Run Retro  ", Style::default().fg(TEXT_PRIMARY)),
+                Span::styled(
+                    " [g] ",
+                    Style::default()
+                        .fg(SURFACE_MODAL)
+                        .bg(ACCENT_GREEN)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Golden  ", Style::default().fg(TEXT_PRIMARY)),
+                Span::styled(" [f] Filter", Style::default().fg(TEXT_MUTED)),
+            ]),
+        };
+        let action_bar = Paragraph::new(action_line).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER_MUTED))
+                .padding(Padding::horizontal(1)),
+        );
+        frame.render_widget(action_bar, a_area);
+    }
 }
 
 fn draw_memory_tab(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -2153,7 +2790,21 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn draw_text_input_modal(frame: &mut Frame<'_>, app: &App, title: &str, hint: &str, accent: Color) {
-    let area = centered_rect(60, 22, frame.area());
+    let goal_form = matches!(
+        app.input_mode,
+        InputMode::NewGoalTitle
+            | InputMode::NewGoalObjective
+            | InputMode::NewGoalScope
+            | InputMode::NewGoalOutOfScope
+            | InputMode::NewGoalVerifyCmd
+            | InputMode::EditGoalTitle
+            | InputMode::EditGoalObjective
+            | InputMode::EditGoalScope
+            | InputMode::EditGoalOutOfScope
+            | InputMode::EditGoalVerifyCmd
+            | InputMode::GoalCriterionAdd
+    );
+    let area = centered_rect(60, if goal_form { 36 } else { 22 }, frame.area());
     frame.render_widget(Clear, area);
     let (text, style) = if app.input_select_all {
         (
@@ -2871,7 +3522,7 @@ fn draw_goal_criteria_modal(frame: &mut Frame<'_>, app: &App) {
         ),
         ACCENT_CYAN,
     )
-    .title_bottom(" a Add · Space Required/Optional · m Method · d Del · s/Enter Save · Esc Back ");
+    .title_bottom(" a Add · e Edit · m Method · s Save · Space Req · d Del ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -3334,7 +3985,12 @@ fn draw_compact_goal_approval(
     );
     frame.render_widget(Clear, area);
     let current = goal_approval_is_current(goal, pinned);
-    let (message, actions) = if current {
+    let (message, actions) = if current && goal.verify_config().is_manual() {
+        (
+            "Manual review required. Approve only after checking the changes.",
+            " a Confirm & approve · d Diff · v Details · Esc close ",
+        )
+    } else if current {
         (
             "Approve to merge the verified changes.",
             " a Approve & merge · d Diff · v Details · Esc close ",
@@ -4730,14 +5386,48 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
         app.handle_paste("Updated Goal Title");
         app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::EditGoalObjective);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_paste("A distinct edited objective");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::EditGoalScope);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_paste("src and tests");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::EditGoalOutOfScope);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_paste("deployment");
+        app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.input_mode, InputMode::EditGoalVerifyCmd);
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
         app.handle_paste("cargo test -p aiboard-core");
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.input_mode, InputMode::GoalDecision);
-        assert!(app.goals.iter().any(
-            |g| g.title == "Updated Goal Title" && g.verify_cmd == "cargo test -p aiboard-core"
-        ));
+        assert!(app.goals.iter().any(|g| g.title == "Updated Goal Title"
+            && g.objective == "A distinct edited objective"
+            && g.scope == "src and tests"
+            && g.out_of_scope == "deployment"
+            && g.verify_cmd == "cargo test -p aiboard-core"));
+
+        // Renaming leaves objective and both boundaries untouched.
+        app.handle_key(key(KeyCode::Char('e')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_paste("Renamed only");
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_paste("cargo test -p aiboard-core");
+        app.handle_key(key(KeyCode::Enter));
+        let renamed = app
+            .goals
+            .iter()
+            .find(|g| g.title == "Renamed only")
+            .expect("renamed goal");
+        assert_eq!(renamed.objective, "A distinct edited objective");
+        assert_eq!(renamed.scope, "src and tests");
+        assert_eq!(renamed.out_of_scope, "deployment");
 
         // Switch between multiple Goals with `]`
         let before_id = app
@@ -5271,11 +5961,25 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('G')));
         app.handle_paste("Harden checkout retries");
         app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::NewGoalObjective);
+        let authoring = render_to_string(&app, 80, 24);
+        assert!(authoring.contains("Objective"));
+        app.handle_paste("Make retries safe and bounded");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::NewGoalScope);
+        app.handle_paste("worker and persistence paths");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::NewGoalOutOfScope);
+        app.handle_paste("UI redesign");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(app.input_mode, InputMode::NewGoalVerifyCmd);
         assert!(!app.new_goal_start_immediately);
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(app.input_mode, InputMode::Normal);
         assert_eq!(app.goals.len(), 1);
+        assert_eq!(app.goals[0].objective, "Make retries safe and bounded");
+        assert_eq!(app.goals[0].scope, "worker and persistence paths");
+        assert_eq!(app.goals[0].out_of_scope, "UI redesign");
         assert!(!app.is_goal_running());
 
         // S45: Memory search (/), kind filter (f), provenance label, and separate Project Wiki note (w)
@@ -5385,9 +6089,13 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('G')));
         app.handle_paste("Add Google Login");
         app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_paste("Users can sign in with Google");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(app.input_mode, InputMode::NewGoalVerifyCmd);
         assert!(app.input_buffer.is_empty());
-        let modal_view = render_to_string(&app, 100, 30);
+        let modal_view = render_to_string(&app, 120, 40);
         assert!(modal_view.contains("Not configured"));
 
         // Save draft succeeds even when verify_cmd is empty
@@ -5412,8 +6120,115 @@ mod tests {
         assert!(crit_small.contains("Session persists"));
         assert!(crit_wide.contains("Session persists after page refresh"));
         assert!(crit_wide.contains("[Integration]"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('e')));
+        assert_eq!(app.input_mode, InputMode::GoalCriterionAdd);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_paste("Session survives a browser refresh");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(render_to_string(&app, 80, 24).contains("Session survives"));
         app.handle_key(KeyEvent::from(KeyCode::Char('s')));
         assert_eq!(app.input_mode, InputMode::GoalDecision);
         assert_eq!(app.goals[0].goal_revision, 2);
+        assert_eq!(
+            app.db
+                .list_goal_criteria(&app.goals[0].id, 2)
+                .expect("criteria")[0]
+                .title,
+            "Session survives a browser refresh"
+        );
+    }
+
+    #[test]
+    fn metrics_tab_redesign_renders_kpi_human_duration_and_jumps_to_task() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let task = Task::new("Fix login redirect loop", "", "codex", "implementer");
+        db.insert_task(&task).expect("task");
+        let now = chrono::Utc::now();
+        let run = aiboard_core::RunRecord {
+            id: aiboard_core::new_id("run"),
+            task_id: task.id.clone(),
+            agent: "codex".into(),
+            model: String::new(),
+            role: "implementer".into(),
+            attempt: 1,
+            status: aiboard_core::RunStatus::Failed,
+            first_pass: false,
+            exit_code: Some(1),
+            duration_ms: 79_000,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
+            harness_version: Some("v1".into()),
+            log_excerpt: "boom".into(),
+            started_at: now,
+            finished_at: Some(now),
+        };
+        db.insert_run(&run).expect("run");
+
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        app.handle_key(KeyEvent::from(KeyCode::Char('2')));
+        assert_eq!(app.active_tab, ActiveTab::RsiMetrics);
+
+        let wide = render_to_string(&app, 120, 40);
+        let small = render_to_string(&app, 80, 24);
+        assert!(wide.contains("Overview"));
+        assert!(wide.contains("1m 19s"));
+        assert!(wide.contains("Fix login redirect loop"));
+        assert!(small.contains("Recent Runs"));
+
+        // `f` toggles Failed only filter, Enter jumps directly to the Task on Board
+        app.handle_key(KeyEvent::from(KeyCode::Char('f')));
+        assert!(app.metrics_failed_only);
+        assert_eq!(app.filtered_metrics_runs().len(), 1);
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.active_tab, ActiveTab::Board);
+        assert_eq!(
+            app.selected_task().map(|t| t.id.as_str()),
+            Some(task.id.as_str())
+        );
+    }
+
+    #[test]
+    fn proposals_tab_redesign_renders_history_golden_and_contextual_actions() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let pending = aiboard_core::RsiProposal {
+            id: aiboard_core::new_id("prop"),
+            category: aiboard_core::ProposalCategory::PromptTuning,
+            title: "Add loop breaker guardrail".into(),
+            rationale: "Detected 2 occurrences of agent_loop".into(),
+            target_path: ".aiboard/harness/prompts/loop-breaker.md".into(),
+            failure_tag: aiboard_core::FailureTag::AgentLoop,
+            recurrence_count: 2,
+            evidence_event_ids: vec![5, 6],
+            proposed_content: "# Loop breaker\n- Stop after 2 identical failures\n".into(),
+            unified_diff: "--- a/loop-breaker.md\n+++ b/loop-breaker.md\n@@ -0,0 +1,2 @@\n+# Loop breaker\n+- Stop after 2 identical failures\n".into(),
+            status: ProposalStatus::Pending,
+            eval_status: EvalStatus::NotRun,
+            decision_note: String::new(),
+            created_at: chrono::Utc::now(),
+            decided_at: None,
+        };
+        db.insert_proposal(&pending).expect("insert pending");
+
+        let mut app = App::new(tmp.path().to_path_buf(), db).expect("app");
+        app.handle_key(KeyEvent::from(KeyCode::Char('3')));
+        assert_eq!(app.active_tab, ActiveTab::Proposals);
+
+        let wide_pending = render_to_string(&app, 120, 40);
+        let small_pending = render_to_string(&app, 80, 24);
+        assert!(wide_pending.contains("Harness Version History"));
+        assert!(wide_pending.contains("Golden Benchmarks"));
+        assert!(wide_pending.contains("Proposal Diff & Trace Evidence"));
+        assert!(wide_pending.contains("Approve"));
+        assert!(wide_pending.contains("+2"));
+        assert!(small_pending.contains("Add loop breaker"));
+
+        // Approve -> status becomes Promoted, contextual bar switches to Rollback Harness
+        app.handle_key(KeyEvent::from(KeyCode::Char('a')));
+        let wide_promoted = render_to_string(&app, 120, 40);
+        assert!(wide_promoted.contains("Rollback Harness"));
+        assert!(wide_promoted.contains("Promoted"));
     }
 }

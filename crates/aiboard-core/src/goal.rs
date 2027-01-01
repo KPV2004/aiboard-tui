@@ -232,6 +232,7 @@ impl FromStr for GoalStatus {
 #[serde(rename_all = "snake_case")]
 pub enum LoopStopReason {
     Verified,
+    ManualReview,
     MaxIterations,
     MaxWallClock,
     MaxConsecutiveFailures,
@@ -249,6 +250,7 @@ impl LoopStopReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Verified => "verified",
+            Self::ManualReview => "manual_review",
             Self::MaxIterations => "max_iterations",
             Self::MaxWallClock => "max_wall_clock",
             Self::MaxConsecutiveFailures => "max_consecutive_failures",
@@ -442,6 +444,8 @@ pub struct GoalVerification {
     pub resume_epoch: i64,
     pub iteration_index: u32,
     pub verify_passed: bool,
+    #[serde(default)]
+    pub manual_pending: bool,
     pub heldout_passed: Option<bool>,
     pub a2a_verdict: A2aVerdict,
     pub tree_hash: String,

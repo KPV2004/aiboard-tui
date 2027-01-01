@@ -336,14 +336,21 @@ impl App {
 
     pub fn form_limits_target(&self) -> Option<(&str, &str)> {
         match self.input_mode {
-            InputMode::NewTaskTitle | InputMode::NewGoalTitle | InputMode::NewGoalVerifyCmd => {
-                Some((&self.chat_agent, &self.chat_model))
-            }
+            InputMode::NewTaskTitle
+            | InputMode::NewGoalTitle
+            | InputMode::NewGoalObjective
+            | InputMode::NewGoalScope
+            | InputMode::NewGoalOutOfScope
+            | InputMode::NewGoalVerifyCmd => Some((&self.chat_agent, &self.chat_model)),
             InputMode::EditTaskTitle | InputMode::EditTaskDescription => self
                 .editing_task
                 .as_ref()
                 .map(|task| (task.assigned_agent.as_str(), task.model.as_str())),
-            InputMode::EditGoalTitle | InputMode::EditGoalVerifyCmd => self
+            InputMode::EditGoalTitle
+            | InputMode::EditGoalObjective
+            | InputMode::EditGoalScope
+            | InputMode::EditGoalOutOfScope
+            | InputMode::EditGoalVerifyCmd => self
                 .inspector_goal()
                 .map(|goal| (goal.agent.as_str(), goal.model.as_str())),
             _ => None,

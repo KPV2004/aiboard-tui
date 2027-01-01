@@ -26,7 +26,25 @@ Create tasks across several projects, run Claude Code, Codex, or Antigravity CLI
 
 ## Get started
 
-Download a prebuilt binary for **macOS** (Apple Silicon / Intel), **Linux** (`x86_64`), or **Windows** (`x86_64`) from [GitHub Releases](https://github.com/KPV2004/aiboard-tui/releases), or build from source with Git and Rust 1.96+:
+### Quick install (macOS & Linux)
+
+Install the latest prebuilt release with automatic SHA-256 verification:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/KPV2004/aiboard-tui/main/install.sh | sh
+```
+
+Optional environment variables: `PILOTBOARD_VERSION=v0.4.0` (pin a specific release), `PILOTBOARD_INSTALL_DIR=/usr/local/bin` (default: `~/.local/bin`).
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/KPV2004/aiboard-tui/main/install.ps1 | iex
+```
+
+### Download or build from source
+
+Or download a prebuilt binary for **macOS** (Apple Silicon / Intel), **Linux** (`x86_64`), or **Windows** (`x86_64`) from [GitHub Releases](https://github.com/KPV2004/aiboard-tui/releases), or build from source with Git and Rust 1.96+:
 
 ```sh
 git clone https://github.com/KPV2004/aiboard-tui.git
@@ -150,8 +168,10 @@ Before a regular Chat or Task dispatch, a fresh balance below 10% in either wind
 3. Add (`a`), duplicate (`c`), reorder (`K`/`J` — dependencies follow steps by stable ID), delete (`d`, blocked if referenced), and edit each step's title, description, and `"Wait for"` checklist (`Enter`).
 4. Press `r` to review counts (`Ready` / `Waiting`), approve (`a`), create tasks atomically in Backlog (`Enter`/`c` — no agent starts yet), and open them on Board (`Enter`/`o`). Revision fencing protects against concurrent edits with a Conflict Compare view. Legacy `/plan` slash commands remain supported.
 
-## Browse & Edit Files (`6 Files`) & Memory (`4 Memory`)
+## Browse & Edit Files (`6 Files`), Metrics (`2`), Proposals (`3`), & Memory (`4`)
 
+- **Metrics & Observability (`2`):** Top KPI overview strip (total runs, 1st-pass rate, avg retries, avg duration, provider quota), **Agent / Role Performance** table with 1st-pass mini-bars and human-readable durations (`1m 19s`), **Failure Breakdown** & **Agent Routing Scoreboard**, plus an interactive **Recent Runs** list (`↑↓` select, `f` All/Failed, `Enter` jump directly to the Task on Board).
+- **RSI Proposals & Harness Control (`3`):** Top RSI health strip (`● Healthy` / `QUARANTINED`, Pending/Promoted/Rejected counters, Golden count), scrollable proposals list with status/eval badges, persistent **Harness Version History & Golden Benchmarks** panel, **Proposal Diff & Trace Evidence** with `+N/-M` diff stats and Shadow A/B Eval progress bar, and status-aware action bar (`Pending`: `e` Eval / `a` Approve / `d` Reject; `Promoted`: `u` Rollback / `n` New / `R` Retro / `g` Golden).
 - **Project File Tree & Hybrid Code Editor (`6`):** Lazy bounded project tree with git status badges (`M`/`A`/`?`/`D`), `/` filename filter, pure-Rust syntax highlighting, `Ctrl+F` in-file search (`n`/`N`), `G` project-wide grep jump-to-line, `i` built-in editor (`Ctrl+S` atomic save, `Ctrl+Z`/`Y` undo/redo), `d` per-file git diff, and `E` external `$EDITOR` handoff. Press `@` to attach and reference `file:line` in Chat, or `T` to create a linked Task.
 - **Graph Memory (`4`):** Search (`/`), filter by kind (`f`), jump to source Task (`g`), write a project-local Wiki note (`w`, atomic & symlink-safe), or promote (`a`) / delete (`d`) with explicit confirmation modals (`Esc` cancels with zero writes).
 

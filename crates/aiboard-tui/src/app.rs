@@ -21,13 +21,13 @@ use aiboard_core::{
     new_id, next_agent,
 };
 use aiboard_db::{AgentReviewAttempt, AgentReviewSettings};
-use aiboard_db::{Database, GoalTransitionRequest};
+use aiboard_db::{Database, GoalSpecUpdate, GoalTransitionRequest};
 use aiboard_memory::{GraphMemory, record_proposal_to_memory, record_run_to_memory};
 use aiboard_rsi::eval::run_shadow_eval;
 use aiboard_rsi::harness::{approve_and_promote, init_harness, reject_proposal, rollback_harness};
 use aiboard_rsi::loop_engine::{
     GoalControlFlags, GoalLoopEngine, GoalLoopEvent, approve_and_merge_goal,
-    complete_pending_merge_goal, run_goal_preflight, transition_goal_human,
+    complete_pending_merge_goal, transition_goal_human,
 };
 use aiboard_rsi::quarantine::evaluate_quarantine;
 use aiboard_rsi::retro::{build_unified_diff, run_retrospective_for_project};
@@ -177,8 +177,14 @@ pub enum InputMode {
     NewGoldenTitle,
     NewGoldenPrompt,
     NewGoalTitle,
+    NewGoalObjective,
+    NewGoalScope,
+    NewGoalOutOfScope,
     NewGoalVerifyCmd,
     EditGoalTitle,
+    EditGoalObjective,
+    EditGoalScope,
+    EditGoalOutOfScope,
     EditGoalVerifyCmd,
     ConfirmDeleteGoal,
     GoalList,
@@ -600,11 +606,15 @@ pub struct App {
     pub show_goal_details: bool,
     pub pinned_goal_decision: Option<PinnedGoalDecision>,
     pub pending_goal_title: String,
+    pub pending_goal_objective: String,
+    pub pending_goal_scope: String,
+    pub pending_goal_out_of_scope: String,
     pub editing_goal_id: Option<String>,
     pub deleting_goal_id: Option<String>,
     pub goal_criteria_goal_id: Option<String>,
     pub goal_criteria_draft: Vec<aiboard_core::GoalCriterion>,
     pub goal_criteria_selected: usize,
+    pub(crate) goal_criterion_editing: bool,
     pub selected_goal_idx: usize,
     pub selected_goal_id: Option<String>,
     pub selected_proposal_category_idx: usize,
@@ -613,6 +623,9 @@ pub struct App {
     pub pending_golden_title: String,
     pub latest_evals: HashMap<String, EvalRun>,
     pub metrics: RsiMetricsSummary,
+    pub metrics_recent_runs: Vec<aiboard_db::ProjectRunRow>,
+    pub metrics_selected_run: usize,
+    pub metrics_failed_only: bool,
     pub memory_node_count: usize,
     pub memory_edge_count: usize,
     pub memory_hubs: Vec<MemoryHub>,
@@ -798,11 +811,15 @@ impl App {
             show_goal_details: false,
             pinned_goal_decision: None,
             pending_goal_title: String::new(),
+            pending_goal_objective: String::new(),
+            pending_goal_scope: String::new(),
+            pending_goal_out_of_scope: String::new(),
             editing_goal_id: None,
             deleting_goal_id: None,
             goal_criteria_goal_id: None,
             goal_criteria_draft: Vec::new(),
             goal_criteria_selected: 0,
+            goal_criterion_editing: false,
             selected_goal_idx: 0,
             selected_goal_id: None,
             selected_proposal_category_idx: 0,
@@ -811,6 +828,9 @@ impl App {
             pending_golden_title: String::new(),
             latest_evals: HashMap::new(),
             metrics: RsiMetricsSummary::default(),
+            metrics_recent_runs: Vec::new(),
+            metrics_selected_run: 0,
+            metrics_failed_only: false,
             memory_node_count: 0,
             memory_edge_count: 0,
             memory_hubs: Vec::new(),
@@ -1314,8 +1334,14 @@ impl App {
             InputMode::EditTaskTitle
                 | InputMode::EditTaskDescription
                 | InputMode::NewGoalTitle
+                | InputMode::NewGoalObjective
+                | InputMode::NewGoalScope
+                | InputMode::NewGoalOutOfScope
                 | InputMode::NewGoalVerifyCmd
                 | InputMode::EditGoalTitle
+                | InputMode::EditGoalObjective
+                | InputMode::EditGoalScope
+                | InputMode::EditGoalOutOfScope
                 | InputMode::EditGoalVerifyCmd
                 | InputMode::GoalCriterionAdd
                 | InputMode::PlanStepEdit
@@ -1606,6 +1632,14 @@ impl App {
             }
         }
         self.metrics = self.db.metrics_summary()?;
+        self.metrics_recent_runs = self
+            .db
+            .list_recent_runs_for_project(&self.active_project_id, 40)
+            .unwrap_or_default();
+        let filtered_run_len = self.filtered_metrics_runs().len();
+        if self.metrics_selected_run >= filtered_run_len {
+            self.metrics_selected_run = filtered_run_len.saturating_sub(1);
+        }
         if let Ok(graph) = GraphMemory::load(&self.db, Some(&self.active_project_id)) {
             self.memory_node_count = graph.node_count();
             self.memory_edge_count = graph.edge_count();
@@ -2699,7 +2733,15 @@ impl App {
                 }
                 true
             }
-            ActiveTab::RsiMetrics => false,
+            ActiveTab::RsiMetrics => {
+                let count = self.filtered_metrics_runs().len();
+                if is_up {
+                    self.metrics_selected_run = self.metrics_selected_run.saturating_sub(1);
+                } else if self.metrics_selected_run + 1 < count {
+                    self.metrics_selected_run += 1;
+                }
+                true
+            }
         }
     }
 
@@ -3022,12 +3064,36 @@ impl App {
                 self.handle_new_goal_title_key(key);
                 return;
             }
+            InputMode::NewGoalObjective => {
+                self.handle_goal_authoring_field_key(key, false, 0);
+                return;
+            }
+            InputMode::NewGoalScope => {
+                self.handle_goal_authoring_field_key(key, false, 1);
+                return;
+            }
+            InputMode::NewGoalOutOfScope => {
+                self.handle_goal_authoring_field_key(key, false, 2);
+                return;
+            }
             InputMode::NewGoalVerifyCmd => {
                 self.handle_new_goal_verify_cmd_key(key);
                 return;
             }
             InputMode::EditGoalTitle => {
                 self.handle_edit_goal_title_key(key);
+                return;
+            }
+            InputMode::EditGoalObjective => {
+                self.handle_goal_authoring_field_key(key, true, 0);
+                return;
+            }
+            InputMode::EditGoalScope => {
+                self.handle_goal_authoring_field_key(key, true, 1);
+                return;
+            }
+            InputMode::EditGoalOutOfScope => {
+                self.handle_goal_authoring_field_key(key, true, 2);
                 return;
             }
             InputMode::EditGoalVerifyCmd => {
@@ -3123,7 +3189,7 @@ impl App {
                 ActiveTab::Chat => self.handle_chat_tab_key(key),
                 ActiveTab::Memory => self.handle_memory_tab_key(key),
                 ActiveTab::Files => self.handle_files_tab_key(key),
-                ActiveTab::RsiMetrics => {}
+                ActiveTab::RsiMetrics => self.handle_metrics_tab_key(key),
             },
         }
     }
@@ -3761,8 +3827,7 @@ impl App {
                 self.clear_input();
                 self.pending_goal_title.clear();
                 self.input_mode = InputMode::NewGoalTitle;
-                self.status_message =
-                    "New Goal-Driven RSI — Step 1/2: Enter goal title".to_string();
+                self.status_message = "New Goal — enter title".to_string();
             }
             KeyCode::Char('p') => {
                 if let Some(flags) = &self.goal_flags {
@@ -4447,7 +4512,15 @@ impl App {
                 }) => {
                     self.goal_live_phase = Some(format!(
                         "iter {iteration} {}",
-                        if passed { "PASS" } else { "FAIL" }
+                        if passed {
+                            "PASS"
+                        } else if summary.starts_with("MANUAL PENDING:")
+                            || summary.starts_with("Manual baseline")
+                        {
+                            "MANUAL"
+                        } else {
+                            "FAIL"
+                        }
                     ));
                     self.append_goal_live_output(&format!(
                         "\n=== Iter {iteration}: {} ===\n",
@@ -4541,9 +4614,16 @@ impl App {
             self.status_message = "Goal no longer available".into();
             return;
         };
-        let project_root = self.project_root_for(&goal.project_id);
+        let project_root = match crate::goal_preflight::root(&self.db, &goal) {
+            Ok(path) => path,
+            Err(err) => {
+                self.status_message = format!("Preflight blocked: {err}");
+                return;
+            }
+        };
         let quota_label = self.inline_provider_limits(&goal.agent, &goal.model);
-        let preflight = run_goal_preflight(&project_root, &goal, Some(&quota_label));
+        let preflight =
+            crate::goal_preflight::check(&self.db, &project_root, &goal, Some(&quota_label));
         if !preflight.can_start() {
             self.status_message = format!("Preflight blocked: {}", preflight.errors.join(" | "));
             return;
@@ -4609,20 +4689,109 @@ impl App {
                     return;
                 }
                 self.pending_goal_title = title;
+                self.pending_goal_objective.clear();
+                self.pending_goal_scope.clear();
+                self.pending_goal_out_of_scope.clear();
                 self.new_goal_start_immediately = false;
-                let root = self.project_root_for(&self.active_project_id);
-                let detected = crate::chat::detect_default_verify_cmd(&root)
-                    .unwrap_or("")
-                    .to_string();
-                self.set_input(detected);
-                self.input_mode = InputMode::NewGoalVerifyCmd;
-                self.status_message = if self.input_buffer.is_empty() {
-                    "Verify command: Not configured (type cmd or `manual`, or Enter to Save draft)"
-                        .to_string()
-                } else {
-                    "New Goal — Step 2/2: Verify command (Tab toggles Save goal vs Save & start)"
-                        .to_string()
+                self.clear_input();
+                self.input_mode = InputMode::NewGoalObjective;
+                self.status_message =
+                    "New Goal — Objective (required) · Enter next · Esc cancel".into();
+            }
+            _ => {
+                self.edit_input_key(key);
+            }
+        }
+    }
+
+    fn handle_goal_authoring_field_key(&mut self, key: KeyEvent, editing: bool, field: u8) {
+        match key.code {
+            KeyCode::Esc => {
+                let (previous, value) = match (editing, field) {
+                    (false, 0) => (InputMode::NewGoalTitle, self.pending_goal_title.clone()),
+                    (false, 1) => (
+                        InputMode::NewGoalObjective,
+                        self.pending_goal_objective.clone(),
+                    ),
+                    (false, _) => (InputMode::NewGoalScope, self.pending_goal_scope.clone()),
+                    (true, 0) => (InputMode::EditGoalTitle, self.pending_goal_title.clone()),
+                    (true, 1) => (
+                        InputMode::EditGoalObjective,
+                        self.pending_goal_objective.clone(),
+                    ),
+                    (true, _) => (InputMode::EditGoalScope, self.pending_goal_scope.clone()),
                 };
+                if field == 0 {
+                    self.clear_input();
+                    self.input_mode = if editing {
+                        InputMode::GoalDecision
+                    } else {
+                        InputMode::Normal
+                    };
+                    self.editing_goal_id = None;
+                    self.status_message = if editing {
+                        "Cancelled editing Goal"
+                    } else {
+                        "Cancelled new Goal"
+                    }
+                    .into();
+                } else {
+                    self.set_input(value);
+                    self.input_mode = previous;
+                    self.status_message = "Returned to previous Goal field".into();
+                }
+            }
+            KeyCode::Enter => {
+                let value = self.input_buffer.trim().to_string();
+                match field {
+                    0 => {
+                        if value.is_empty() {
+                            self.status_message = "Error: Goal objective cannot be empty".into();
+                            return;
+                        }
+                        self.pending_goal_objective = value;
+                        self.set_input(self.pending_goal_scope.clone());
+                        self.input_mode = if editing {
+                            InputMode::EditGoalScope
+                        } else {
+                            InputMode::NewGoalScope
+                        };
+                        self.status_message =
+                            "Goal scope (optional) · Enter next · Esc back".into();
+                    }
+                    1 => {
+                        self.pending_goal_scope = value;
+                        self.set_input(self.pending_goal_out_of_scope.clone());
+                        self.input_mode = if editing {
+                            InputMode::EditGoalOutOfScope
+                        } else {
+                            InputMode::NewGoalOutOfScope
+                        };
+                        self.status_message =
+                            "Goal out of scope (optional) · Enter next · Esc back".into();
+                    }
+                    _ => {
+                        self.pending_goal_out_of_scope = value;
+                        let root = self.project_root_for(&self.active_project_id);
+                        let detected = self
+                            .editing_goal_id
+                            .as_deref()
+                            .and_then(|id| self.goals.iter().find(|g| g.id == id))
+                            .map(|g| g.verify_cmd.clone())
+                            .unwrap_or_else(|| {
+                                crate::chat::detect_default_verify_cmd(&root)
+                                    .unwrap_or("")
+                                    .to_string()
+                            });
+                        self.set_input(detected);
+                        self.input_mode = if editing {
+                            InputMode::EditGoalVerifyCmd
+                        } else {
+                            InputMode::NewGoalVerifyCmd
+                        };
+                        self.status_message = "Goal verify command · Tab switches save action · Enter next · Esc back".into();
+                    }
+                }
             }
             _ => {
                 self.edit_input_key(key);
@@ -4633,10 +4802,10 @@ impl App {
     fn handle_new_goal_verify_cmd_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
-                let prev = self.pending_goal_title.clone();
+                let prev = self.pending_goal_out_of_scope.clone();
                 self.set_input(prev);
-                self.input_mode = InputMode::NewGoalTitle;
-                self.status_message = "Back to Goal title".to_string();
+                self.input_mode = InputMode::NewGoalOutOfScope;
+                self.status_message = "Back to Goal out of scope".to_string();
             }
             KeyCode::Tab => {
                 self.new_goal_start_immediately = !self.new_goal_start_immediately;
@@ -4660,14 +4829,16 @@ impl App {
                     .db
                     .get_project_defaults(&self.active_project_id)
                     .unwrap_or_else(|_| (self.chat_agent.clone(), self.chat_model.clone()));
-                let goal = Goal::new(
+                let mut goal = Goal::new(
                     self.active_project_id.clone(),
                     self.pending_goal_title.clone(),
-                    self.pending_goal_title.clone(),
+                    self.pending_goal_objective.clone(),
                     verify_cmd,
                     default_agent,
                     default_model,
                 );
+                goal.scope = self.pending_goal_scope.clone();
+                goal.out_of_scope = self.pending_goal_out_of_scope.clone();
                 match self.db.insert_goal(&goal) {
                     Ok(()) => {
                         self.reload_or_report();
@@ -4694,6 +4865,9 @@ impl App {
                 }
                 self.clear_input();
                 self.pending_goal_title.clear();
+                self.pending_goal_objective.clear();
+                self.pending_goal_scope.clear();
+                self.pending_goal_out_of_scope.clear();
                 self.new_goal_start_immediately = false;
                 self.input_mode = InputMode::Normal;
             }
@@ -4719,21 +4893,19 @@ impl App {
                     return;
                 }
                 self.pending_goal_title = title;
-                self.new_goal_start_immediately = false;
-                let root = self.project_root_for(&self.active_project_id);
-                let existing_verify = self
+                let existing = self
                     .editing_goal_id
                     .as_deref()
                     .and_then(|id| self.goals.iter().find(|g| g.id == id))
-                    .map(|g| g.verify_cmd.clone())
-                    .unwrap_or_else(|| {
-                        crate::chat::detect_default_verify_cmd(&root)
-                            .unwrap_or("")
-                            .to_string()
-                    });
-                self.set_input(existing_verify);
-                self.input_mode = InputMode::EditGoalVerifyCmd;
-                self.status_message = "Edit Goal — Step 2/2: Verify command".to_string();
+                    .cloned();
+                if let Some(goal) = existing {
+                    self.pending_goal_objective = goal.objective;
+                    self.pending_goal_scope = goal.scope;
+                    self.pending_goal_out_of_scope = goal.out_of_scope;
+                    self.set_input(self.pending_goal_objective.clone());
+                    self.input_mode = InputMode::EditGoalObjective;
+                    self.status_message = "Edit Goal — Objective · Enter next · Esc cancel".into();
+                }
             }
             _ => {
                 self.edit_input_key(key);
@@ -4744,42 +4916,49 @@ impl App {
     fn handle_edit_goal_verify_cmd_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
-                let prev = self.pending_goal_title.clone();
+                let prev = self.pending_goal_out_of_scope.clone();
                 self.set_input(prev);
-                self.input_mode = InputMode::EditGoalTitle;
-                self.status_message = "Back to Goal title".to_string();
+                self.input_mode = InputMode::EditGoalOutOfScope;
+                self.status_message = "Back to Goal out of scope".to_string();
             }
             KeyCode::Enter => {
                 let verify_cmd = self.input_buffer.trim().to_string();
-                if let Some(goal_id) = self.editing_goal_id.take() {
+                if let Some(goal_id) = self.editing_goal_id.clone() {
                     let title = self.pending_goal_title.clone();
-                    // Preserve existing Objective when editing Title (S49 AC40)!
-                    let existing_objective = self
-                        .goals
-                        .iter()
-                        .find(|g| g.id == goal_id)
-                        .map(|g| g.objective.clone())
+                    let expected_state_version = self
+                        .pinned_goal_decision
+                        .as_ref()
+                        .filter(|pinned| pinned.goal_id == goal_id)
+                        .map(|pinned| pinned.state_version)
                         .or_else(|| {
-                            self.db
-                                .get_goal(&goal_id)
-                                .ok()
-                                .flatten()
-                                .map(|g| g.objective)
+                            self.goals
+                                .iter()
+                                .find(|g| g.id == goal_id)
+                                .map(|g| g.state_version)
                         })
-                        .unwrap_or_else(|| title.clone());
-                    match self.db.update_goal_details(
-                        &goal_id,
-                        &title,
-                        &existing_objective,
-                        &verify_cmd,
-                    ) {
-                        Ok(()) => {
+                        .unwrap_or_default();
+                    let update = GoalSpecUpdate {
+                        goal_id: &goal_id,
+                        title: &title,
+                        objective: &self.pending_goal_objective,
+                        scope: &self.pending_goal_scope,
+                        out_of_scope: &self.pending_goal_out_of_scope,
+                        verify_cmd: &verify_cmd,
+                        reason: "tui_goal_authoring",
+                    };
+                    match self
+                        .db
+                        .update_goal_spec_at_version(&update, expected_state_version)
+                    {
+                        Ok(Some(updated)) => {
                             self.reload_or_report();
-                            if let Some(updated) = self.goals.iter().find(|g| g.id == goal_id) {
-                                self.pinned_goal_decision =
-                                    Some(PinnedGoalDecision::from_goal(updated));
-                            }
+                            self.pinned_goal_decision =
+                                Some(PinnedGoalDecision::from_goal(&updated));
                             self.status_message = format!("Updated Goal `{title}`");
+                        }
+                        Ok(None) => {
+                            self.status_message =
+                                "Goal changed while editing; reload it and retry".into()
                         }
                         Err(err) => {
                             self.status_message = format!("Error: Failed to update Goal — {err}");
@@ -4814,9 +4993,19 @@ impl App {
             }
             KeyCode::Char('a') | KeyCode::Char('n') => {
                 self.clear_input();
+                self.goal_criterion_editing = false;
                 self.input_mode = InputMode::GoalCriterionAdd;
                 self.status_message =
                     "New Acceptance Criterion — type title & press Enter (Esc cancel)".into();
+            }
+            KeyCode::Char('e') => {
+                if let Some(criterion) = self.goal_criteria_draft.get(self.goal_criteria_selected) {
+                    self.set_input(criterion.title.clone());
+                    self.goal_criterion_editing = true;
+                    self.input_mode = InputMode::GoalCriterionAdd;
+                    self.status_message =
+                        "Edit Acceptance Criterion — Enter save · Esc cancel".into();
+                }
             }
             KeyCode::Char(' ') => {
                 if let Some(c) = self
@@ -4846,10 +5035,23 @@ impl App {
             }
             KeyCode::Char('s') | KeyCode::Enter => {
                 if let Some(gid) = self.goal_criteria_goal_id.take() {
-                    match self.db.replace_goal_criteria(
+                    let expected_state_version = self
+                        .pinned_goal_decision
+                        .as_ref()
+                        .filter(|pinned| pinned.goal_id == gid)
+                        .map(|pinned| pinned.state_version)
+                        .or_else(|| {
+                            self.goals
+                                .iter()
+                                .find(|goal| goal.id == gid)
+                                .map(|goal| goal.state_version)
+                        })
+                        .unwrap_or_default();
+                    match self.db.replace_goal_criteria_at_version(
                         &gid,
                         &self.goal_criteria_draft,
                         "tui_criteria_edit",
+                        expected_state_version,
                     ) {
                         Ok(Some(updated)) => {
                             self.reload_or_report();
@@ -4876,26 +5078,38 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.clear_input();
+                self.goal_criterion_editing = false;
                 self.input_mode = InputMode::GoalCriteria;
             }
             KeyCode::Enter => {
                 let title = self.input_buffer.trim().to_string();
                 self.clear_input();
                 if !title.is_empty() {
-                    let gid = self.goal_criteria_goal_id.clone().unwrap_or_default();
-                    let pos = self.goal_criteria_draft.len() as i64;
-                    self.goal_criteria_draft
-                        .push(aiboard_core::GoalCriterion::new(
-                            gid,
-                            1,
-                            title,
-                            aiboard_core::CriterionVerifyMethod::Automated,
-                            true,
-                            "",
-                            pos,
-                        ));
-                    self.goal_criteria_selected = self.goal_criteria_draft.len().saturating_sub(1);
+                    if self.goal_criterion_editing {
+                        if let Some(criterion) = self
+                            .goal_criteria_draft
+                            .get_mut(self.goal_criteria_selected)
+                        {
+                            criterion.title = title;
+                        }
+                    } else {
+                        let gid = self.goal_criteria_goal_id.clone().unwrap_or_default();
+                        let pos = self.goal_criteria_draft.len() as i64;
+                        self.goal_criteria_draft
+                            .push(aiboard_core::GoalCriterion::new(
+                                gid,
+                                1,
+                                title,
+                                aiboard_core::CriterionVerifyMethod::Automated,
+                                true,
+                                "",
+                                pos,
+                            ));
+                        self.goal_criteria_selected =
+                            self.goal_criteria_draft.len().saturating_sub(1);
+                    }
                 }
+                self.goal_criterion_editing = false;
                 self.input_mode = InputMode::GoalCriteria;
             }
             _ => {
@@ -5019,7 +5233,12 @@ impl App {
                     }
                     let goal_root = self.project_root_for(&goal.project_id);
                     let quota_label = self.inline_provider_limits(&goal.agent, &goal.model);
-                    let preflight = run_goal_preflight(&goal_root, &goal, Some(&quota_label));
+                    let preflight = crate::goal_preflight::check(
+                        &self.db,
+                        &goal_root,
+                        &goal,
+                        Some(&quota_label),
+                    );
                     if !preflight.can_start() {
                         self.status_message =
                             format!("Preflight blocked: {}", preflight.errors.join(" | "));
@@ -5059,8 +5278,7 @@ impl App {
                 self.clear_input();
                 self.pending_goal_title.clear();
                 self.input_mode = InputMode::NewGoalTitle;
-                self.status_message =
-                    "New Goal-Driven RSI — Step 1/2: Enter goal title".to_string();
+                self.status_message = "New Goal — Enter title".to_string();
             }
             KeyCode::Char('e') => {
                 if let Some(goal) = self.goals.get(self.selected_goal_idx).cloned() {
@@ -5070,7 +5288,7 @@ impl App {
                     self.pending_goal_title.clear();
                     self.set_input(goal.title);
                     self.input_mode = InputMode::EditGoalTitle;
-                    self.status_message = "Edit Goal — Step 1/2: Title / Objective".to_string();
+                    self.status_message = "Edit Goal — enter title".to_string();
                 }
             }
             KeyCode::Char('D') | KeyCode::Delete => {
@@ -5153,8 +5371,7 @@ impl App {
                 self.clear_input();
                 self.pending_goal_title.clear();
                 self.input_mode = InputMode::NewGoalTitle;
-                self.status_message =
-                    "New Goal-Driven RSI — Step 1/2: Enter goal title".to_string();
+                self.status_message = "New Goal — enter title".to_string();
             }
             KeyCode::Char('e') => {
                 if let Some(goal) = self.goals.iter().find(|g| g.id == pinned.goal_id).cloned() {
@@ -5162,7 +5379,7 @@ impl App {
                     self.pending_goal_title.clear();
                     self.set_input(goal.title);
                     self.input_mode = InputMode::EditGoalTitle;
-                    self.status_message = "Edit Goal — Step 1/2: Title / Objective".to_string();
+                    self.status_message = "Edit Goal — enter title".to_string();
                 }
             }
             KeyCode::Char('D') | KeyCode::Delete => {
@@ -5324,18 +5541,21 @@ impl App {
                 self.goal_criteria_selected = 0;
                 self.input_mode = InputMode::GoalCriteria;
                 self.status_message =
-                    "Goal Acceptance Criteria (a add · Space req/opt · m method · d del · s save · Esc back)"
+                    "Goal Acceptance Criteria (a add · e edit · Space req/opt · m method · d del · s save · Esc back)"
                         .into();
             }
             KeyCode::Char('a') => {
-                let goal_project_id = self
-                    .db
-                    .get_goal(&pinned.goal_id)
-                    .ok()
-                    .flatten()
-                    .map(|g| g.project_id)
-                    .unwrap_or_else(|| self.active_project_id.clone());
-                let goal_root = self.project_root_for(&goal_project_id);
+                let Ok(Some(goal)) = self.db.get_goal(&pinned.goal_id) else {
+                    self.status_message = "Goal unavailable. Reopen it before approving.".into();
+                    return;
+                };
+                let goal_root = match crate::goal_preflight::root(&self.db, &goal) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.status_message = format!("Approval blocked: {err}");
+                        return;
+                    }
+                };
                 let outcome_res = if pinned.status.can_complete_merge() {
                     complete_pending_merge_goal(
                         &goal_root,
@@ -5411,7 +5631,12 @@ impl App {
                 if let Ok(Some(goal)) = self.db.get_goal(&pinned.goal_id) {
                     let goal_root = self.project_root_for(&goal.project_id);
                     let quota_label = self.inline_provider_limits(&goal.agent, &goal.model);
-                    let preflight = run_goal_preflight(&goal_root, &goal, Some(&quota_label));
+                    let preflight = crate::goal_preflight::check(
+                        &self.db,
+                        &goal_root,
+                        &goal,
+                        Some(&quota_label),
+                    );
                     if !preflight.can_start() {
                         self.status_message =
                             format!("Preflight blocked: {}", preflight.errors.join(" | "));
@@ -8839,6 +9064,50 @@ impl App {
                         self.files_editor.file_diff_state.scroll.saturating_sub(12);
                 } else {
                     self.files_editor.scroll_row = self.files_editor.scroll_row.saturating_sub(12);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn filtered_metrics_runs(&self) -> Vec<&aiboard_db::ProjectRunRow> {
+        self.metrics_recent_runs
+            .iter()
+            .filter(|row| !self.metrics_failed_only || row.run.status != RunStatus::Passed)
+            .collect()
+    }
+
+    fn handle_metrics_tab_key(&mut self, key: KeyEvent) {
+        let count = self.filtered_metrics_runs().len();
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.metrics_selected_run + 1 < count {
+                    self.metrics_selected_run += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.metrics_selected_run = self.metrics_selected_run.saturating_sub(1);
+            }
+            KeyCode::Char('f') => {
+                self.metrics_failed_only = !self.metrics_failed_only;
+                self.metrics_selected_run = 0;
+                self.status_message = if self.metrics_failed_only {
+                    "Metrics runs filter: Failed only".into()
+                } else {
+                    "Metrics runs filter: All runs".into()
+                };
+            }
+            KeyCode::Enter | KeyCode::Char('o') => {
+                if let Some(row) = self
+                    .filtered_metrics_runs()
+                    .get(self.metrics_selected_run)
+                    .copied()
+                {
+                    let tid = row.run.task_id.clone();
+                    let title = row.task_title.clone();
+                    self.switch_tab(ActiveTab::Board);
+                    self.select_task_by_id(&tid);
+                    self.status_message = format!("Opened task `{title}` on Board");
                 }
             }
             _ => {}

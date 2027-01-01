@@ -1,5 +1,6 @@
 //! Single-source keybinding & Help registry shared by the footer bar and scrollable Help (`?`).
 
+use aiboard_core::ProposalStatus;
 use ratatui::layout::Rect;
 
 use crate::app::{ActiveTab, App, BoardFocus, InputMode};
@@ -147,11 +148,23 @@ pub fn footer_hints(app: &App) -> Vec<KeyHint> {
                 KeyHint::new("a", "Promote"),
                 KeyHint::new("d", "Delete"),
             ],
+            ActiveTab::Proposals
+                if app
+                    .selected_proposal()
+                    .is_some_and(|p| p.status == ProposalStatus::Pending) =>
+            {
+                &[
+                    KeyHint::new("↑↓", "Select"),
+                    KeyHint::new("e", "Eval A/B"),
+                    KeyHint::new("a", "Approve"),
+                    KeyHint::new("d", "Reject"),
+                ]
+            }
             ActiveTab::Proposals => &[
                 KeyHint::new("↑↓", "Select"),
-                KeyHint::new("a", "Approve"),
-                KeyHint::new("d", "Reject"),
-                KeyHint::new("?", "More"),
+                KeyHint::new("n", "New"),
+                KeyHint::new("R", "Retro"),
+                KeyHint::new("u", "Rollback"),
             ],
             ActiveTab::Files if app.files_sidebar_focused => &[
                 KeyHint::new("↑↓", "Select"),
@@ -166,10 +179,10 @@ pub fn footer_hints(app: &App) -> Vec<KeyHint> {
                 KeyHint::new("?", "More"),
             ],
             ActiveTab::RsiMetrics => &[
-                KeyHint::new("1-6", "Tabs"),
+                KeyHint::new("↑↓", "Select Run"),
+                KeyHint::new("Enter", "Open Task"),
+                KeyHint::new("f", "All/Failed"),
                 KeyHint::new("R", "Retro"),
-                KeyHint::new("Ctrl+P", "Palette"),
-                KeyHint::new("?", "More"),
             ],
         },
         _ => &[

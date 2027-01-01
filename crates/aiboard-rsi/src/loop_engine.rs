@@ -95,6 +95,89 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, RsiError> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+fn goal_verified_ref(goal_id: &str) -> String {
+    format!("refs/aiboard/goals/{goal_id}/verified")
+}
+
+/// Creates an immutable-for-this-approval pin. Repeated calls are accepted only for the same SHA.
+fn pin_goal_commit(project_root: &Path, goal_id: &str, sha: &str) -> Result<(), RsiError> {
+    let reference = goal_verified_ref(goal_id);
+    match run_git(project_root, &["rev-parse", "--verify", &reference]) {
+        Ok(existing) if existing == sha => Ok(()),
+        Ok(existing) => Err(RsiError::Git(format!(
+            "verified commit pin `{reference}` changed from `{sha}` to `{existing}`"
+        ))),
+        Err(_) => run_git(
+            project_root,
+            &["update-ref", &reference, sha, &"0".repeat(40)],
+        )
+        .map(|_| ())
+        .map_err(|e| RsiError::Git(format!("could not pin verified commit `{sha}`: {e}"))),
+    }
+}
+
+fn ensure_goal_branch_pinned(
+    project_root: &Path,
+    goal_id: &str,
+    sha: &str,
+) -> Result<String, RsiError> {
+    let branch = format!("goal/{goal_id}");
+    match run_git(
+        project_root,
+        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+    ) {
+        Ok(existing) if existing == sha => {}
+        Ok(existing) => {
+            return Err(RsiError::Git(format!(
+                "branch `{branch}` moved from pinned verified commit `{sha}` to `{existing}`; refusing to overwrite it"
+            )));
+        }
+        Err(_) => {
+            run_git(project_root, &["branch", &branch, sha]).map_err(|e| {
+                RsiError::Git(format!(
+                    "could not create branch `{branch}` at verified commit `{sha}`: {e}"
+                ))
+            })?;
+        }
+    }
+    pin_goal_commit(project_root, goal_id, sha)?;
+    Ok(branch)
+}
+
+fn cleanup_goal_worktree(project_root: &Path, worktree: &str) -> String {
+    match run_git(project_root, &["worktree", "remove", worktree]) {
+        Ok(_) => {
+            let _ = run_git(project_root, &["worktree", "prune"]);
+            "worktree cleaned up".to_string()
+        }
+        Err(error) => {
+            format!("worktree `{worktree}` retained to preserve any uncommitted edits: {error}")
+        }
+    }
+}
+
+fn goal_brief(db: &Database, goal: &Goal) -> Result<String, RsiError> {
+    let criteria = db.list_goal_criteria(&goal.id, goal.goal_revision)?;
+    let mut brief = format!(
+        "{}\nScope: {}\nOut of scope: {}",
+        goal.objective, goal.scope, goal.out_of_scope
+    );
+    for criterion in criteria {
+        brief.push_str(&format!(
+            "\n- [{} / {}] {} {}",
+            if criterion.required {
+                "required"
+            } else {
+                "optional"
+            },
+            criterion.verify_method.as_str(),
+            criterion.title,
+            criterion.evidence_hint
+        ));
+    }
+    Ok(escape_xml_text(&brief))
+}
+
 fn escape_xml_text(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -203,6 +286,11 @@ impl GoalLoopEngine {
             return Ok(goal);
         }
 
+        if goal.status.can_complete_merge() {
+            return Err(RsiError::GoalTransitionRejected(
+                "Complete the pending merge before rerunning this goal.".into(),
+            ));
+        }
         let lease_owner = new_id("lease");
         if !db.acquire_goal_lease(goal_id, &lease_owner)? {
             return Err(RsiError::LeaseUnavailable(goal_id.to_string()));
@@ -274,21 +362,22 @@ impl GoalLoopEngine {
             worktree: worktree.to_string_lossy().to_string(),
         });
 
-        let mut prior_sigs: Vec<(String, String)> = db
+        let current_verifications = db
             .list_goal_verifications(&goal.id, goal.resume_epoch)?
             .into_iter()
-            .filter(|v| !v.verify_passed)
-            .map(|v| (v.tree_hash, v.error_sig))
+            .filter(|v| !v.stale && v.goal_revision == goal.goal_revision)
+            .collect::<Vec<_>>();
+        let mut prior_sigs: Vec<(String, String)> = current_verifications
+            .iter()
+            .filter(|v| !v.manual_pending && (!v.verify_passed || v.heldout_passed == Some(false)))
+            .map(|v| (v.tree_hash.clone(), v.error_sig.clone()))
             .collect();
         let mut last_verify_summary = String::new();
         let mut latest_sig: Option<(String, String)> = None;
         let mut verified_green = false;
 
         // Phase 0: Baseline verification (Iteration 0) ONLY if no verifications exist yet in this epoch
-        if db
-            .list_goal_verifications(&goal.id, goal.resume_epoch)?
-            .is_empty()
-        {
+        if current_verifications.is_empty() {
             on_event(GoalLoopEvent::Phase {
                 goal_id: goal.id.clone(),
                 iteration: 0,
@@ -316,8 +405,8 @@ impl GoalLoopEngine {
                 last_verify_summary = format!(
                     "{last_verify_summary} (baseline green — running Iteration 1 to implement objective)"
                 );
-            } else {
-                latest_sig = Some((tree_hash, error_sig));
+            } else if !goal.verify_config().is_manual() || heldout_ok == Some(false) {
+                latest_sig = Some((tree_hash.clone(), error_sig));
             }
         }
 
@@ -347,6 +436,7 @@ impl GoalLoopEngine {
                             GoalStatus::VerifiedComplete
                         }
                     }
+                    LoopStopReason::ManualReview => GoalStatus::AwaitingFinalSignOff,
                     LoopStopReason::UserPaused => GoalStatus::PausedUser,
                     LoopStopReason::UserCancelled => GoalStatus::Cancelled,
                     LoopStopReason::MaxIterations | LoopStopReason::MaxWallClock => {
@@ -367,7 +457,7 @@ impl GoalLoopEngine {
                     return Err(RsiError::LeaseUnavailable(goal.id.clone()));
                 }
                 goal.state_version += 1;
-                let _ = db.insert_goal_audit_event(&GoalAuditInput {
+                db.insert_goal_audit_event(&GoalAuditInput {
                     goal_id: &goal.id,
                     actor: "loop_engine",
                     action: "stop",
@@ -375,7 +465,7 @@ impl GoalLoopEngine {
                     to_status: target_status.as_str(),
                     state_version: goal.state_version,
                     detail: reason.as_str(),
-                });
+                })?;
                 on_event(GoalLoopEvent::Stopped {
                     goal_id: goal.id.clone(),
                     status: target_status,
@@ -409,7 +499,7 @@ impl GoalLoopEngine {
                  <untrusted_last_verification>\n{}\n</untrusted_last_verification>\n\n\
                  <untrusted_memory>\n{}\n</untrusted_memory>\n",
                 goal.budget.max_iterations,
-                escape_xml_text(&goal.objective),
+                goal_brief(db, goal)?,
                 escape_xml_text(&last_verify_summary),
                 escape_xml_text(&mem_ctx),
             );
@@ -550,6 +640,7 @@ impl GoalLoopEngine {
                     &outcome.output,
                 );
                 let rec = GoalVerification {
+                    manual_pending: false,
                     id: 0,
                     goal_id: goal.id.clone(),
                     goal_revision: goal.goal_revision,
@@ -639,16 +730,21 @@ impl GoalLoopEngine {
             last_verify_summary = summary.clone();
             goal.current_iteration = iter;
 
-            if passed && heldout_ok.unwrap_or(true) {
+            let manual_pending = goal.verify_config().is_manual() && heldout_ok.unwrap_or(true);
+            if manual_pending {
+                goal.status = GoalStatus::AwaitingFinalSignOff;
+                goal.stop_reason = Some(LoopStopReason::ManualReview.as_str().to_string());
+                goal.verified_tree_hash = Some(tree_hash.clone());
+            } else if passed && heldout_ok.unwrap_or(true) {
                 goal.consecutive_failures = 0;
-                goal.verified_tree_hash = Some(tree_hash);
+                goal.verified_tree_hash = Some(tree_hash.clone());
                 verified_green = true;
             } else {
                 goal.consecutive_failures += 1;
                 if heldout_ok == Some(false) {
                     goal.heldout_failures += 1;
                 }
-                latest_sig = Some((tree_hash, error_sig));
+                latest_sig = Some((tree_hash.clone(), error_sig));
             }
 
             if !db.update_goal_fenced(goal, lease_owner)? {
@@ -661,6 +757,24 @@ impl GoalLoopEngine {
                 passed: verified_green,
                 summary,
             });
+            if manual_pending {
+                db.insert_goal_audit_event(&GoalAuditInput {
+                    goal_id: &goal.id,
+                    actor: "loop_engine",
+                    action: "manual_review_pending",
+                    from_status: GoalStatus::Active.as_str(),
+                    to_status: GoalStatus::AwaitingFinalSignOff.as_str(),
+                    state_version: goal.state_version,
+                    detail: &last_verify_summary,
+                })?;
+                on_event(GoalLoopEvent::Stopped {
+                    goal_id: goal.id.clone(),
+                    status: GoalStatus::AwaitingFinalSignOff,
+                    reason: LoopStopReason::ManualReview,
+                    detail: last_verify_summary,
+                });
+                return Ok(());
+            }
         }
     }
 
@@ -673,36 +787,84 @@ impl GoalLoopEngine {
         db: &Database,
     ) -> Result<(bool, Option<bool>, String, String, String), RsiError> {
         if goal.verify_config().is_manual() {
+            let remaining_secs = goal
+                .budget
+                .max_wall_clock_secs
+                .saturating_sub(started.elapsed().as_secs())
+                .max(1);
+            let heldout = if let Some(cmd) = goal
+                .heldout_verify_cmd
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(
+                    VerificationRunner::run_verify_cmd(
+                        worktree,
+                        "heldout",
+                        cmd,
+                        Duration::from_secs(remaining_secs),
+                        true,
+                        cancel_flag,
+                    )
+                    .map_err(|e| RsiError::Git(format!("heldout verify error: {e}")))?,
+                )
+            } else {
+                None
+            };
             let tree_hash = git_workspace_fingerprint(worktree)
                 .map_err(|e| RsiError::Git(format!("fingerprint error: {e}")))?;
-            let summary = if iteration_index == 0 {
-                "Manual verification configured — baseline recorded; worker will run before human review"
-                    .to_string()
+            let summary = if let Some(check) = heldout.as_ref().filter(|v| !v.passed) {
+                check.summary.clone()
+            } else if iteration_index == 0 {
+                "Manual baseline: human verification pending; worker has not run".to_string()
             } else {
-                "Manual verification required — inspect diff & evidence before approving"
-                    .to_string()
+                format!(
+                    "MANUAL PENDING: inspect diff and evidence before approving{}",
+                    heldout
+                        .as_ref()
+                        .map(|v| format!(" | {}", v.summary))
+                        .unwrap_or_default()
+                )
             };
-            let passed = iteration_index > 0;
+            let passed = false;
+            let heldout_passed = heldout.as_ref().map(|v| v.passed);
+            let (tests_run, tests_failed) = heldout
+                .as_ref()
+                .map(|v| (v.tests_run, v.tests_failed))
+                .unwrap_or((None, None));
             let rec = GoalVerification {
+                manual_pending: iteration_index > 0 && heldout_passed != Some(false),
                 id: 0,
                 goal_id: goal.id.clone(),
                 goal_revision: goal.goal_revision,
                 resume_epoch: goal.resume_epoch,
                 iteration_index,
                 verify_passed: passed,
-                heldout_passed: None,
+                heldout_passed,
                 a2a_verdict: A2aVerdict::Skipped,
                 tree_hash: tree_hash.clone(),
-                error_sig: String::new(),
+                error_sig: heldout
+                    .as_ref()
+                    .map(|v| v.error_sig.clone())
+                    .unwrap_or_default(),
                 summary: summary.clone(),
-                duration_ms: 0,
+                duration_ms: heldout.as_ref().map(|v| v.duration_ms).unwrap_or(0),
                 stale: false,
-                tests_run: None,
-                tests_failed: None,
+                tests_run,
+                tests_failed,
                 created_at: Utc::now(),
             };
             db.insert_goal_verification(&rec)?;
-            return Ok((passed, None, tree_hash, String::new(), summary));
+            return Ok((
+                passed,
+                heldout_passed,
+                tree_hash,
+                heldout
+                    .as_ref()
+                    .map(|v| v.error_sig.clone())
+                    .unwrap_or_default(),
+                summary,
+            ));
         }
         let remaining_secs = goal
             .budget
@@ -720,7 +882,8 @@ impl GoalLoopEngine {
         )
         .map_err(|e| RsiError::Git(format!("verify error: {e}")))?;
 
-        let (heldout_passed, final_err_sig, final_summary, total_ms) = if v_main.passed
+        let (heldout_passed, final_err_sig, final_summary, total_ms, heldout_counts) = if v_main
+            .passed
             && let Some(heldout_cmd) = goal
                 .heldout_verify_cmd
                 .as_deref()
@@ -735,10 +898,10 @@ impl GoalLoopEngine {
                 cancel_flag,
             )
             .map_err(|e| RsiError::Git(format!("heldout verify error: {e}")))?;
-            let sig = if v_ho.passed {
-                String::new()
-            } else {
+            let sig = if !v_ho.passed {
                 v_ho.error_sig
+            } else {
+                String::new()
             };
             let sum = if v_ho.passed {
                 format!("{} | {}", v_main.summary, v_ho.summary)
@@ -750,16 +913,25 @@ impl GoalLoopEngine {
                 sig,
                 sum,
                 v_main.duration_ms + v_ho.duration_ms,
+                (v_ho.tests_run, v_ho.tests_failed),
             )
         } else {
-            (None, v_main.error_sig, v_main.summary, v_main.duration_ms)
+            (
+                None,
+                v_main.error_sig.clone(),
+                v_main.summary.clone(),
+                v_main.duration_ms,
+                (None, None),
+            )
         };
 
         let tree_hash = git_workspace_fingerprint(worktree)
             .map_err(|e| RsiError::Git(format!("fingerprint error: {e}")))?;
 
-        let (tests_run, tests_failed) = parse_test_counts(&final_summary);
+        let tests_run = add_optional_counts(v_main.tests_run, heldout_counts.0);
+        let tests_failed = add_optional_counts(v_main.tests_failed, heldout_counts.1);
         let rec = GoalVerification {
+            manual_pending: false,
             id: 0,
             goal_id: goal.id.clone(),
             goal_revision: goal.goal_revision,
@@ -790,7 +962,7 @@ impl GoalLoopEngine {
 }
 
 /// Human approval transition with CAS (`state_version` + `verified_tree_hash`) and VaG lesson admission.
-pub fn approve_goal(
+fn approve_goal(
     db: &Database,
     goal_id: &str,
     expected_state_version: i64,
@@ -918,35 +1090,44 @@ pub fn run_goal_preflight(
     }
 }
 
-/// Parses test counts `(tests_run, tests_failed)` from common Cargo/pytest/vitest summaries.
-pub fn parse_test_counts(output: &str) -> (Option<i64>, Option<i64>) {
-    // Cargo format: `test result: ok. 12 passed; 0 failed;`
-    let lower = output.to_ascii_lowercase();
-    let extract_before = |keyword: &str| -> Option<i64> {
-        let idx = lower.find(keyword)?;
-        let prefix = lower[..idx].trim_end();
-        let num_str = prefix.rsplit(|c: char| !c.is_ascii_digit()).next()?;
-        if num_str.is_empty() {
-            None
-        } else {
-            num_str.parse::<i64>().ok()
-        }
-    };
-    let passed = extract_before(" passed");
-    let failed = extract_before(" failed");
-    match (passed, failed) {
-        (Some(p), Some(f)) => (Some(p + f), Some(f)),
-        (Some(p), None) => (Some(p), Some(0)),
-        (None, Some(f)) => (Some(f), Some(f)),
-        (None, None) => (None, None),
+fn add_optional_counts(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
+
+pub use aiboard_runner::verify::parse_test_counts;
 
 #[derive(Debug, Clone)]
 pub struct GoalApproveOutcome {
     pub goal: Goal,
     pub merge_summary: String,
     pub pending_merge_branch: Option<String>,
+}
+
+fn verification_is_approvable(
+    goal: &Goal,
+    verification: &GoalVerification,
+    expected_tree_hash: &str,
+) -> bool {
+    verification.goal_revision == goal.goal_revision
+        && !verification.stale
+        && verification.tree_hash == expected_tree_hash
+        && verification.iteration_index > 0
+        && verification.heldout_passed != Some(false)
+        && (goal
+            .heldout_verify_cmd
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            || verification.heldout_passed == Some(true))
+        && if goal.verify_config().is_manual() {
+            verification.manual_pending
+        } else {
+            goal.verify_config().is_configured() && verification.verify_passed
+        }
 }
 
 /// Approves a Goal (CAS + revision + live-fingerprint verified) AND merges its worktree changes
@@ -964,8 +1145,15 @@ pub fn approve_and_merge_goal(
     note: &str,
 ) -> Result<GoalApproveOutcome, RsiError> {
     ensure_not_worker_subprocess()?;
+    if !project_root.is_dir() {
+        return Err(RsiError::Git(format!(
+            "project workspace `{}` is missing — refusing to approve",
+            project_root.display()
+        )));
+    }
 
     // 1. Re-read fresh Goal from DB & verify CAS + non-stale verification BEFORE touching Git or DB!
+    let approval_lock = db.begin_goal_approval()?;
     let current = db
         .get_goal(goal_id)?
         .ok_or_else(|| RsiError::GoalNotFound(goal_id.to_string()))?;
@@ -988,10 +1176,7 @@ pub fn approve_and_merge_goal(
     }
     let verifs = db.list_goal_verifications(goal_id, current.resume_epoch)?;
     match verifs.last() {
-        Some(latest)
-            if latest.verify_passed
-                && !latest.stale
-                && latest.goal_revision == current.goal_revision => {}
+        Some(latest) if verification_is_approvable(&current, latest, expected_tree_hash) => {}
         Some(latest) => {
             return Err(RsiError::GoalTransitionRejected(format!(
                 "goal `{goal_id}` latest verification is invalid/stale (passed={}, stale={}, verified rev {}, current rev {}) — re-run verification before approving",
@@ -1006,35 +1191,28 @@ pub fn approve_and_merge_goal(
         }
     }
 
-    // 2. Non-git or no-worktree path -> verify live fingerprint (if folder exists) then approve directly
-    let Some(wt_str) = current.worktree_path.as_deref() else {
-        let updated = approve_goal(
-            db,
-            goal_id,
-            expected_state_version,
-            expected_tree_hash,
-            actor,
-            note,
-        )?;
-        return Ok(GoalApproveOutcome {
-            goal: updated,
-            merge_summary: "Approved (no worktree attached)".to_string(),
-            pending_merge_branch: None,
-        });
-    };
+    let wt_str = current.worktree_path.as_deref().ok_or_else(|| {
+        RsiError::GoalTransitionRejected(
+            "Missing workspace path; verify again before approval".into(),
+        )
+    })?;
     let wt_path = PathBuf::from(wt_str);
     if current.pre_run_base_sha.as_deref() == Some("non-git") || wt_path == project_root {
-        if wt_path.is_dir() {
-            let live_fp = git_workspace_fingerprint(&wt_path)
-                .map_err(|e| RsiError::Git(format!("fingerprint error: {e}")))?;
-            if live_fp != expected_tree_hash {
-                return Err(RsiError::GoalTransitionRejected(format!(
-                    "files in `{}` changed after verification (expected {}, got {}) — re-verify before approving",
-                    wt_path.display(),
-                    expected_tree_hash,
-                    live_fp
-                )));
-            }
+        if !wt_path.is_dir() {
+            return Err(RsiError::Git(format!(
+                "project workspace `{}` is missing — cannot verify live files before approval",
+                wt_path.display()
+            )));
+        }
+        let live_fp = git_workspace_fingerprint(&wt_path)
+            .map_err(|e| RsiError::Git(format!("fingerprint error: {e}")))?;
+        if live_fp != expected_tree_hash {
+            return Err(RsiError::GoalTransitionRejected(format!(
+                "files in `{}` changed after verification (expected {}, got {}) — re-verify before approving",
+                wt_path.display(),
+                expected_tree_hash,
+                live_fp
+            )));
         }
         let updated = approve_goal(
             db,
@@ -1044,6 +1222,7 @@ pub fn approve_and_merge_goal(
             actor,
             note,
         )?;
+        approval_lock.commit()?;
         return Ok(GoalApproveOutcome {
             goal: updated,
             merge_summary: "Approved (changes already saved in non-git project folder)".to_string(),
@@ -1106,11 +1285,11 @@ pub fn approve_and_merge_goal(
             actor,
             note,
         )?;
-        let _ = run_git(project_root, &["worktree", "remove", "--force", wt_str]);
-        let _ = run_git(project_root, &["worktree", "prune"]);
+        approval_lock.commit()?;
+        let cleanup = cleanup_goal_worktree(project_root, wt_str);
         return Ok(GoalApproveOutcome {
             goal: updated,
-            merge_summary: "No file changes to merge; worktree cleaned up".to_string(),
+            merge_summary: format!("No file changes to merge; {cleanup}"),
             pending_merge_branch: None,
         });
     }
@@ -1128,11 +1307,8 @@ pub fn approve_and_merge_goal(
             !path.is_empty() && path != ".aiboard/" && !path.starts_with(".aiboard/")
         });
     if root_dirty {
-        run_git(project_root, &["branch", "-f", &branch_name, &wt_head]).map_err(|e| {
-            RsiError::Git(format!(
-                "failed to create branch `{branch_name}` (worktree `{wt_str}` preserved): {e}"
-            ))
-        })?;
+        ensure_goal_branch_pinned(project_root, &current.id, &wt_head)
+            .map_err(|e| RsiError::Git(format!("{e} (worktree `{wt_str}` preserved)")))?;
         let pending = db
             .transition_goal_cas(&GoalTransitionRequest {
                 goal_id,
@@ -1151,6 +1327,7 @@ pub fn approve_and_merge_goal(
                     "goal `{goal_id}` state changed concurrently while creating branch `{branch_name}`"
                 ))
             })?;
+        approval_lock.commit()?;
         return Ok(GoalApproveOutcome {
             goal: pending,
             merge_summary: format!(
@@ -1176,20 +1353,20 @@ pub fn approve_and_merge_goal(
                 actor,
                 note,
             )?;
-            let _ = run_git(project_root, &["worktree", "remove", "--force", wt_str]);
-            let _ = run_git(project_root, &["worktree", "prune"]);
+            approval_lock.commit()?;
+            let cleanup = cleanup_goal_worktree(project_root, wt_str);
             let short_sha: String = wt_head.chars().take(7).collect();
             Ok(GoalApproveOutcome {
                 goal: updated,
                 merge_summary: format!(
-                    "Merged worktree ({short_sha}) into main checkout & cleaned up worktree"
+                    "Merged worktree ({short_sha}) into main checkout; {cleanup}"
                 ),
                 pending_merge_branch: None,
             })
         }
         Err(err) => {
             let _ = run_git(project_root, &["cherry-pick", "--abort"]);
-            run_git(project_root, &["branch", "-f", &branch_name, &wt_head]).map_err(|be| {
+            ensure_goal_branch_pinned(project_root, &current.id, &wt_head).map_err(|be| {
                 RsiError::Git(format!(
                     "cherry-pick failed ({err}) and branch save failed ({be}); worktree `{wt_str}` preserved"
                 ))
@@ -1212,6 +1389,7 @@ pub fn approve_and_merge_goal(
                         "goal `{goal_id}` state changed concurrently after merge conflict"
                     ))
                 })?;
+            approval_lock.commit()?;
             Ok(GoalApproveOutcome {
                 goal: pending,
                 merge_summary: format!(
@@ -1233,6 +1411,13 @@ pub fn complete_pending_merge_goal(
     note: &str,
 ) -> Result<GoalApproveOutcome, RsiError> {
     ensure_not_worker_subprocess()?;
+    if !project_root.is_dir() {
+        return Err(RsiError::Git(format!(
+            "project workspace `{}` is missing — cannot resume merge",
+            project_root.display()
+        )));
+    }
+    let approval_lock = db.begin_goal_approval()?;
     let current = db
         .get_goal(goal_id)?
         .ok_or_else(|| RsiError::GoalNotFound(goal_id.to_string()))?;
@@ -1248,23 +1433,53 @@ pub fn complete_pending_merge_goal(
             expected_state_version, current.state_version
         )));
     }
-    if current.verified_tree_hash.is_none() {
+    let Some(verified_tree_hash) = current.verified_tree_hash.as_deref() else {
         return Err(RsiError::GoalTransitionRejected(format!(
             "goal `{goal_id}` verification was invalidated — re-verify before completing merge"
         )));
-    }
+    };
     let verifs = db.list_goal_verifications(goal_id, current.resume_epoch)?;
-    if let Some(latest) = verifs.last()
-        && (!latest.verify_passed || latest.stale || latest.goal_revision != current.goal_revision)
+    if !verifs
+        .last()
+        .is_some_and(|latest| verification_is_approvable(&current, latest, verified_tree_hash))
     {
         return Err(RsiError::GoalTransitionRejected(format!(
             "goal `{goal_id}` verification is stale or failed — re-verify before completing merge"
         )));
     }
     let branch_name = format!("goal/{}", current.id);
+    let pinned_sha = run_git(
+        project_root,
+        &["rev-parse", "--verify", &goal_verified_ref(goal_id)],
+    )
+    .map_err(|e| {
+        RsiError::Git(format!(
+            "PendingMerge has no durable verified commit pin; branch `{branch_name}` preserved: {e}"
+        ))
+    })?;
+    let branch_sha = run_git(
+        project_root,
+        &["rev-parse", "--verify", &format!("refs/heads/{branch_name}")],
+    )
+    .map_err(|e| RsiError::Git(format!(
+        "PendingMerge branch `{branch_name}` is missing; verified commit `{pinned_sha}` remains pinned: {e}"
+    )))?;
+    if branch_sha != pinned_sha {
+        return Err(RsiError::Git(format!(
+            "PendingMerge branch `{branch_name}` moved from pinned verified commit `{pinned_sha}` to `{branch_sha}`; refusing to merge"
+        )));
+    }
+    let worktree = current.worktree_path.as_deref().ok_or_else(|| {
+        RsiError::GoalTransitionRejected("Missing workspace path; cannot resume merge".into())
+    })?;
+    if !Path::new(worktree).is_dir() {
+        return Err(RsiError::Git(format!(
+            "worktree `{worktree}` is missing; verified commit `{pinned_sha}` remains pinned and branch `{branch_name}` is preserved"
+        )));
+    }
     let already_merged = run_git(
         project_root,
-        &["merge-base", "--is-ancestor", &branch_name, "HEAD"],
+        &["merge-base", "--is-ancestor", &pinned_sha, "HEAD"],
     )
     .is_ok();
     if !already_merged {
@@ -1282,9 +1497,9 @@ pub fn complete_pending_merge_goal(
         }
         let base_sha = current.pre_run_base_sha.as_deref().unwrap_or("");
         let range = if !base_sha.is_empty() {
-            format!("{base_sha}..{branch_name}")
+            format!("{base_sha}..{pinned_sha}")
         } else {
-            branch_name.clone()
+            pinned_sha.clone()
         };
         if let Err(err) = run_git(project_root, &["cherry-pick", &range]) {
             let _ = run_git(project_root, &["cherry-pick", "--abort"]);
@@ -1297,7 +1512,7 @@ pub fn complete_pending_merge_goal(
         .transition_goal_cas(&GoalTransitionRequest {
             goal_id,
             expected_state_version,
-            expected_tree_hash: None,
+            expected_tree_hash: Some(verified_tree_hash),
             new_status: GoalStatus::VerifiedComplete,
             bump_resume_epoch: false,
             actor,
@@ -1318,15 +1533,28 @@ pub fn complete_pending_merge_goal(
             note,
         );
     }
-    if let Some(wt_str) = updated.worktree_path.as_deref() {
-        let _ = run_git(project_root, &["worktree", "remove", "--force", wt_str]);
-        let _ = run_git(project_root, &["worktree", "prune"]);
+    approval_lock.commit()?;
+    let cleanup = updated
+        .worktree_path
+        .as_deref()
+        .map(|wt_str| cleanup_goal_worktree(project_root, wt_str))
+        .unwrap_or_else(|| "no worktree to clean up".to_string());
+    if run_git(
+        project_root,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch_name}"),
+        ],
+    )
+    .is_ok_and(|sha| sha == pinned_sha)
+    {
+        let _ = run_git(project_root, &["branch", "-d", &branch_name]);
     }
-    let _ = run_git(project_root, &["branch", "-D", &branch_name]);
     Ok(GoalApproveOutcome {
         goal: updated,
         merge_summary: format!(
-            "Merged `{branch_name}` into main checkout & marked VerifiedComplete"
+            "Merged `{branch_name}` into main checkout & marked VerifiedComplete; {cleanup}"
         ),
         pending_merge_branch: None,
     })
@@ -1456,6 +1684,81 @@ mod tests {
                 .join(&goal.id)
                 .exists()
         );
+    }
+
+    #[test]
+    fn manual_verify_stays_pending_until_approval_and_runs_heldout() {
+        let repo = init_git_repo();
+        let db = Database::open_in_memory().expect("db");
+        let mut goal = Goal::new(
+            "proj-1",
+            "Manual review",
+            "Edit status",
+            "manual",
+            "agy",
+            "",
+        );
+        goal.heldout_verify_cmd = Some("grep -q '^ok$' status.txt".to_string());
+        db.insert_goal(&goal).expect("insert");
+
+        let runner = ScriptedRunner {
+            action: Box::new(|req| {
+                fs::write(req.cwd.join("status.txt"), "ok\n").expect("worker edit");
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 9,
+                    output: "edited".to_string(),
+                })
+            }),
+        };
+        let mut events = Vec::new();
+        let after = GoalLoopEngine::run_goal(
+            repo.path(),
+            &db,
+            &goal.id,
+            &runner,
+            GoalControlFlags::default(),
+            |event| events.push(event),
+        )
+        .expect("run goal");
+
+        assert_eq!(after.status, GoalStatus::AwaitingFinalSignOff);
+        assert_eq!(after.stop_reason.as_deref(), Some("manual_review"));
+        let records = db
+            .list_goal_verifications(&goal.id, after.resume_epoch)
+            .expect("verifications");
+        let latest = records.last().expect("latest verification");
+        assert_eq!(latest.iteration_index, 1);
+        assert!(!latest.verify_passed);
+        assert!(latest.manual_pending);
+        assert_eq!(latest.heldout_passed, Some(true));
+        assert!(latest.summary.starts_with("MANUAL PENDING:"));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            GoalLoopEvent::Stopped {
+                reason: LoopStopReason::ManualReview,
+                ..
+            }
+        )));
+        assert!(
+            approve_and_merge_goal(
+                repo.path(),
+                &db,
+                &goal.id,
+                after.state_version,
+                latest.tree_hash.as_str(),
+                "human",
+                "reviewed"
+            )
+            .is_ok()
+        );
+        let checks = db
+            .list_goal_verifications(&goal.id, after.resume_epoch)
+            .expect("verified");
+        let signed = checks.last().expect("signed");
+        assert!(signed.verify_passed);
+        assert!(!signed.manual_pending);
     }
 
     #[test]
@@ -1704,6 +2007,137 @@ mod tests {
     }
 
     #[test]
+    fn approve_rejects_missing_non_git_project_directory() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let project = temp.path().join("project");
+        fs::create_dir(&project).expect("project dir");
+        let db = Database::open_in_memory().expect("db");
+        let goal = Goal::new(
+            "proj-1",
+            "Write report",
+            "Create report.md",
+            "test -f report.md",
+            "agy",
+            "",
+        );
+        db.insert_goal(&goal).expect("insert goal");
+        let runner = ScriptedRunner {
+            action: Box::new(|req| {
+                fs::write(req.cwd.join("report.md"), "verified\n").expect("write report");
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 10,
+                    output: "done".into(),
+                })
+            }),
+        };
+        let after = GoalLoopEngine::run_goal(
+            &project,
+            &db,
+            &goal.id,
+            &runner,
+            GoalControlFlags::default(),
+            |_| {},
+        )
+        .expect("run goal");
+        let retained = temp.path().join("retained-project");
+        fs::rename(&project, &retained).expect("move project away");
+
+        let result = approve_and_merge_goal(
+            &project,
+            &db,
+            &goal.id,
+            after.state_version,
+            after.verified_tree_hash.as_deref().expect("tree hash"),
+            "human",
+            "approved",
+        );
+        assert!(result.is_err());
+        assert!(retained.join("report.md").is_file());
+        assert_eq!(
+            db.get_goal(&goal.id).expect("load").expect("goal").status,
+            GoalStatus::AwaitingFinalSignOff
+        );
+    }
+
+    #[test]
+    fn pending_merge_retains_and_reports_uncommitted_worktree_edits() {
+        let dir = init_git_repo();
+        let db = Database::open_in_memory().expect("db");
+        let goal = Goal::new(
+            "proj-default",
+            "Add feature",
+            "Create feature.txt",
+            "test -f feature.txt",
+            "agy",
+            "",
+        );
+        db.insert_goal(&goal).expect("insert");
+        let runner = ScriptedRunner {
+            action: Box::new(|req| {
+                fs::write(req.cwd.join("feature.txt"), "verified\n").expect("write feature");
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 10,
+                    output: "done".into(),
+                })
+            }),
+        };
+        let after = GoalLoopEngine::run_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            &runner,
+            GoalControlFlags::default(),
+            |_| {},
+        )
+        .expect("run");
+        let worktree = PathBuf::from(after.worktree_path.as_deref().expect("worktree"));
+        fs::write(dir.path().join("app.txt"), "dirty main\n").expect("dirty main");
+        let pending = approve_and_merge_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            after.state_version,
+            after.verified_tree_hash.as_deref().expect("tree"),
+            "human",
+            "approved",
+        )
+        .expect("pending merge");
+        fs::write(worktree.join("later-edit.txt"), "keep this edit\n")
+            .expect("edit worktree after pin");
+        fs::remove_file(dir.path().join("app.txt")).expect("clean main");
+
+        let completed = complete_pending_merge_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            pending.goal.state_version,
+            "human",
+            "complete verified merge",
+        )
+        .expect("complete merge");
+        assert_eq!(completed.goal.status, GoalStatus::VerifiedComplete);
+        assert!(
+            completed
+                .merge_summary
+                .contains("retained to preserve any uncommitted edits")
+        );
+        assert!(
+            completed
+                .merge_summary
+                .contains(worktree.to_str().expect("worktree path"))
+        );
+        assert_eq!(
+            fs::read_to_string(worktree.join("later-edit.txt")).expect("read retained edit"),
+            "keep this edit\n"
+        );
+        assert!(worktree.is_dir());
+    }
+
+    #[test]
     fn approve_and_merge_rejects_post_verify_edit_and_uses_pending_merge_when_main_dirty() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         run_git(dir.path(), &["init"]).expect("git init");
@@ -1801,6 +2235,222 @@ mod tests {
     }
 
     #[test]
+    fn pending_merge_rejects_a_moved_branch_without_merging_new_tip() {
+        let dir = init_git_repo();
+        let db = Database::open_in_memory().expect("db");
+        let goal = Goal::new(
+            "proj-default",
+            "Add pinned feature",
+            "Create feature.txt",
+            "test -f feature.txt",
+            "agy",
+            "",
+        );
+        db.insert_goal(&goal).expect("insert");
+        let runner = ScriptedRunner {
+            action: Box::new(|req| {
+                fs::write(req.cwd.join("feature.txt"), "verified\n").expect("write feature");
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 10,
+                    output: "done".into(),
+                })
+            }),
+        };
+        let after = GoalLoopEngine::run_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            &runner,
+            GoalControlFlags::default(),
+            |_| {},
+        )
+        .expect("run");
+        fs::write(dir.path().join("app.txt"), "dirty main\n").expect("dirty main");
+        let pending = approve_and_merge_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            after.state_version,
+            after.verified_tree_hash.as_deref().expect("tree"),
+            "human",
+            "approved",
+        )
+        .expect("pending merge");
+        let ref_name = goal_verified_ref(&goal.id);
+        let pinned = run_git(dir.path(), &["rev-parse", &ref_name]).expect("pin");
+        let moved_to = run_git(dir.path(), &["rev-parse", "HEAD"]).expect("head");
+        run_git(
+            dir.path(),
+            &["branch", "-f", &format!("goal/{}", goal.id), &moved_to],
+        )
+        .expect("move goal branch");
+        fs::write(dir.path().join("app.txt"), "clean again\n").expect("clean root edit");
+
+        let resumed = complete_pending_merge_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            pending.goal.state_version,
+            "human",
+            "done",
+        );
+        assert!(resumed.is_err());
+        assert_eq!(
+            run_git(dir.path(), &["rev-parse", &ref_name]).expect("pin remains"),
+            pinned
+        );
+        assert_eq!(
+            run_git(dir.path(), &["rev-parse", &format!("goal/{}", goal.id)]).expect("branch"),
+            moved_to
+        );
+        assert!(!dir.path().join("feature.txt").exists());
+    }
+
+    #[test]
+    fn cherry_pick_conflict_can_be_resolved_and_resumed_from_pinned_branch() {
+        let dir = init_git_repo();
+        let db = Database::open_in_memory().expect("db");
+        let goal = Goal::new(
+            "proj-default",
+            "Add shared feature",
+            "Create feature.txt",
+            "test -f feature.txt",
+            "agy",
+            "",
+        );
+        db.insert_goal(&goal).expect("insert");
+        let runner = ScriptedRunner {
+            action: Box::new(|req| {
+                fs::write(req.cwd.join("feature.txt"), "agent version\n").expect("write feature");
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 10,
+                    output: "done".into(),
+                })
+            }),
+        };
+        let after = GoalLoopEngine::run_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            &runner,
+            GoalControlFlags::default(),
+            |_| {},
+        )
+        .expect("run");
+        fs::write(dir.path().join("feature.txt"), "human version\n").expect("human version");
+        run_git(dir.path(), &["add", "feature.txt"]).expect("add human version");
+        run_git(dir.path(), &["commit", "-m", "human feature"]).expect("commit human version");
+
+        let pending = approve_and_merge_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            after.state_version,
+            after.verified_tree_hash.as_deref().expect("tree"),
+            "human",
+            "approved",
+        )
+        .expect("pending after conflict");
+        assert_eq!(pending.goal.status, GoalStatus::PendingMerge);
+        assert!(pending.pending_merge_branch.is_some());
+        assert!(goal_verified_ref(&goal.id).starts_with("refs/aiboard/goals/"));
+
+        let branch = format!("goal/{}", goal.id);
+        assert!(run_git(dir.path(), &["merge", &branch]).is_err());
+        fs::write(dir.path().join("feature.txt"), "resolved version\n").expect("resolve");
+        run_git(dir.path(), &["add", "feature.txt"]).expect("stage resolution");
+        run_git(dir.path(), &["commit", "-m", "resolve goal merge"]).expect("commit resolution");
+
+        let completed = complete_pending_merge_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            pending.goal.state_version,
+            "human",
+            "resolved and reviewed",
+        )
+        .expect("resume merge");
+        assert_eq!(completed.goal.status, GoalStatus::VerifiedComplete);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("feature.txt"))
+                .expect("read")
+                .trim(),
+            "resolved version"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approval_commit_failure_preserves_worktree_and_goal_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = init_git_repo();
+        let hooks = dir.path().join("hooks");
+        fs::create_dir_all(&hooks).expect("hooks dir");
+        let hook = hooks.join("pre-commit");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("hook");
+        let mut permissions = fs::metadata(&hook).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&hook, permissions).expect("chmod");
+        run_git(
+            dir.path(),
+            &["config", "core.hooksPath", hooks.to_str().expect("path")],
+        )
+        .expect("configure hook");
+        let db = Database::open_in_memory().expect("db");
+        let goal = Goal::new(
+            "proj-default",
+            "Add file",
+            "Create file",
+            "test -f feature.txt",
+            "agy",
+            "",
+        );
+        db.insert_goal(&goal).expect("insert");
+        let runner = ScriptedRunner {
+            action: Box::new(|req| {
+                fs::write(req.cwd.join("feature.txt"), "verified\n").expect("write feature");
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 10,
+                    output: "done".into(),
+                })
+            }),
+        };
+        let after = GoalLoopEngine::run_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            &runner,
+            GoalControlFlags::default(),
+            |_| {},
+        )
+        .expect("run");
+        let worktree = PathBuf::from(after.worktree_path.as_deref().expect("worktree"));
+        let outcome = approve_and_merge_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            after.state_version,
+            after.verified_tree_hash.as_deref().expect("tree"),
+            "human",
+            "approved",
+        );
+        assert!(outcome.is_err());
+        assert!(worktree.is_dir());
+        assert!(worktree.join("feature.txt").is_file());
+        assert_eq!(
+            db.get_goal(&goal.id).expect("load").expect("goal").status,
+            GoalStatus::AwaitingFinalSignOff
+        );
+    }
+
+    #[test]
     fn preflight_blocks_unconfigured_verify_and_parses_test_counts() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let goal = Goal::new("proj-default", "No verify", "Obj", "", "agy", "");
@@ -1818,5 +2468,123 @@ mod tests {
             parse_test_counts("3 failed, 7 passed in 0.42s"),
             (Some(10), Some(3))
         );
+        assert_eq!(
+            parse_test_counts(
+                "test result: ok. 14 passed; 0 failed; 0 ignored;\ntest result: FAILED. 3 passed; 2 failed; 0 ignored;"
+            ),
+            (Some(19), Some(2))
+        );
+    }
+
+    #[test]
+    fn worker_receives_only_current_criteria_with_escaped_scope() {
+        let db = Database::open_in_memory().expect("db");
+        let mut goal = Goal::new("p", "title", "add login", "manual", "agy", "");
+        goal.scope = "web & desktop".into();
+        goal.out_of_scope = "mobile".into();
+        db.insert_goal(&goal).expect("insert");
+        for title in ["old text", "login <works>"] {
+            let criterion = aiboard_core::GoalCriterion::new(
+                &goal.id,
+                goal.goal_revision,
+                title,
+                aiboard_core::CriterionVerifyMethod::Manual,
+                true,
+                "check UI",
+                0,
+            );
+            goal = db
+                .replace_goal_criteria(&goal.id, &[criterion], "update")
+                .expect("save")
+                .expect("goal");
+        }
+        let brief = goal_brief(&db, &goal).expect("brief");
+        assert!(brief.contains("web &amp; desktop"));
+        assert!(brief.contains("Out of scope: mobile"));
+        assert!(brief.contains("[required / manual] login &lt;works&gt; check UI"));
+        assert!(!brief.contains("old text"));
+    }
+
+    #[test]
+    fn revised_goal_gets_new_baseline_in_same_epoch_with_real_counts() {
+        let dir = tempfile::tempdir().expect("temp");
+        let db = Database::open_in_memory().expect("db");
+        let goal = Goal::new("p", "title", "old", "true", "agy", "");
+        db.insert_goal(&goal).expect("insert");
+        let runner = ScriptedRunner {
+            action: Box::new(|_| {
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 1,
+                    output: "done".into(),
+                })
+            }),
+        };
+        let run = || {
+            GoalLoopEngine::run_goal(
+                dir.path(),
+                &db,
+                &goal.id,
+                &runner,
+                GoalControlFlags::default(),
+                |_| {},
+            )
+            .expect("run")
+        };
+        let first = run();
+        db.update_goal_details(&goal.id,"title","new","printf 'test result: ok. 4 passed; 0 failed;\\ntest result: ok. 6 passed; 0 failed;\\n'").expect("edit");
+        let second = run();
+        assert_eq!(first.resume_epoch, second.resume_epoch);
+        let checks = db
+            .list_goal_verifications(&goal.id, second.resume_epoch)
+            .expect("read");
+        let baselines = checks
+            .iter()
+            .filter(|v| v.iteration_index == 0)
+            .collect::<Vec<_>>();
+        assert_eq!(baselines.len(), 2);
+        assert!(baselines[0].stale);
+        assert_eq!(baselines[1].goal_revision, second.goal_revision);
+        assert_eq!(baselines[1].tests_run, Some(10));
+        assert_eq!(baselines[1].tests_failed, Some(0));
+    }
+
+    #[test]
+    fn manual_review_never_overrides_a_failing_heldout_check() {
+        let dir = tempfile::tempdir().expect("temp");
+        let db = Database::open_in_memory().expect("db");
+        let mut goal = Goal::new("p", "title", "objective", "manual", "agy", "");
+        goal.heldout_verify_cmd = Some("exit 2".into());
+        goal.budget.max_iterations = 1;
+        db.insert_goal(&goal).expect("insert");
+        let runner = ScriptedRunner {
+            action: Box::new(|_| {
+                Ok(RunOutcome {
+                    status: RunStatus::Passed,
+                    exit_code: Some(0),
+                    duration_ms: 1,
+                    output: "done".into(),
+                })
+            }),
+        };
+        let after = GoalLoopEngine::run_goal(
+            dir.path(),
+            &db,
+            &goal.id,
+            &runner,
+            GoalControlFlags::default(),
+            |_| {},
+        )
+        .expect("run");
+        assert!(!after.status.can_approve());
+        let checks = db
+            .list_goal_verifications(&goal.id, after.resume_epoch)
+            .expect("checks");
+        let last = checks.last().expect("worker verification");
+        assert_eq!(last.heldout_passed, Some(false));
+        assert!(!last.manual_pending);
+        assert!(!last.verify_passed);
+        assert!(!last.error_sig.is_empty());
     }
 }

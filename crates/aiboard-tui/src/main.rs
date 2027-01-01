@@ -5,6 +5,7 @@ mod clipboard;
 mod code_editor;
 mod diff_view;
 mod file_tree;
+mod goal_preflight;
 mod goal_ui;
 mod jobs;
 mod key_registry;
@@ -358,6 +359,22 @@ fn handle_goal_cli(
     db: &Database,
     action: GoalAction,
 ) -> Result<()> {
+    // A CLI-only workspace may never have initialized the TUI's default project.
+    if matches!(
+        &action,
+        GoalAction::Create { .. }
+            | GoalAction::Run { .. }
+            | GoalAction::Resume { .. }
+            | GoalAction::Approve { .. }
+    ) {
+        ensure_not_worker_subprocess()?;
+        let root = project_root.canonicalize()?;
+        let name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Project");
+        db.ensure_default_project(name, &root.to_string_lossy())?;
+    }
     match action {
         GoalAction::Status { goal_id } => {
             if let Some(id) = goal_id {
@@ -387,8 +404,24 @@ fn handle_goal_cli(
                 let vers = db.list_goal_verifications(&goal.id, goal.resume_epoch)?;
                 for v in vers {
                     println!(
-                        "  - iter {}: pass={} sig={} {}",
-                        v.iteration_index, v.verify_passed, v.error_sig, v.summary
+                        "  - iter {}: {} sig={} {}",
+                        v.iteration_index,
+                        if v.stale {
+                            "STALE"
+                        } else if v.manual_pending {
+                            "MANUAL"
+                        } else if v.verify_passed && v.heldout_passed != Some(false) {
+                            "PASS"
+                        } else if goal.verify_config().is_manual()
+                            && v.iteration_index == 0
+                            && v.heldout_passed != Some(false)
+                        {
+                            "BASELINE"
+                        } else {
+                            "FAIL"
+                        },
+                        v.error_sig,
+                        v.summary
                     );
                 }
             } else {
@@ -440,9 +473,13 @@ fn handle_goal_cli(
         }
         GoalAction::Run { goal_id } => {
             ensure_not_worker_subprocess()?;
+            let goal = db
+                .get_goal(&goal_id)?
+                .ok_or_else(|| anyhow::anyhow!("goal not found: {goal_id}"))?;
+            let root = goal_preflight::cli(db, &goal)?;
             let runner = SubprocessRunner;
             let final_goal = GoalLoopEngine::run_goal(
-                project_root,
+                &root,
                 db,
                 &goal_id,
                 &runner,
@@ -482,6 +519,7 @@ fn handle_goal_cli(
             let g = db
                 .get_goal(&goal_id)?
                 .ok_or_else(|| anyhow::anyhow!("goal not found: {goal_id}"))?;
+            goal_preflight::cli(db, &g)?;
             let updated = transition_goal_human(
                 db,
                 &GoalTransitionRequest {
@@ -533,11 +571,7 @@ fn handle_goal_cli(
             let existing = db
                 .get_goal(&goal_id)?
                 .ok_or_else(|| anyhow::anyhow!("goal not found: {goal_id}"))?;
-            let resolved_root = db
-                .get_project(&existing.project_id)?
-                .map(|p| PathBuf::from(p.root_path))
-                .filter(|p| p.is_dir())
-                .unwrap_or_else(|| project_root.to_path_buf());
+            let resolved_root = goal_preflight::root(db, &existing)?;
             let outcome = if existing.status.can_complete_merge() {
                 complete_pending_merge_goal(&resolved_root, db, &goal_id, version, "human", &note)?
             } else {
